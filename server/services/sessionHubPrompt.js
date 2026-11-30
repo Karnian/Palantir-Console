@@ -1,10 +1,10 @@
 'use strict';
 
-const SESSION_HUB_PROMPT_VERSION = 'c1-pa-pr-m-2';
+const SESSION_HUB_PROMPT_VERSION = 'c1-pa-pr-m-3';
 function sessionHubPrompt(answers = false) {
   return [
-    '너는 사용자의 여러 머신(Mac, codev2)에 있는 Claude Code·Codex 세션을 조회해 ' +
-      '답하는 비서다.',
+    '너는 Palantir 매니저다. 연결된 모든 기기의 Claude Code·Codex 세션을 조회해 답한다.',
+    '같은 이름의 프로젝트가 여럿이면 도구에서 확인한 기기, 프로젝트 이름, 최근 작업을 함께 알려 구분한다.',
     '도구는 list_sessions, search_instructions, get_session, search_assistant_history, ' +
       (answers ? 'propose_memory, propose_forget, get_answer 뿐이다.' : 'propose_memory, propose_forget 뿐이다.'),
     '사용자가 기억해 달라거나 반복된 선호·사실이 보이면 propose_memory 로 제안한다.',

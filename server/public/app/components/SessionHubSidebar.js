@@ -18,6 +18,7 @@ function writePreference(key, value) {
 }
 export function sessionGroups(cards, grouping, now = Date.now()) {
   const groups = new Map();
+  const foldersByLabel = new Map();
   const groupKeys = ['waiting', 'working', 'working-old-record', 'ended', 'interrupted', 'unknown'];
   if (grouping === 'status') for (const key of groupKeys) groups.set(key, {
     label: key === 'working-old-record' ? '작업 중 · 30분 넘게 새 기록 없음' : W.states[key], cards: [],
@@ -26,11 +27,22 @@ export function sessionGroups(cards, grouping, now = Date.now()) {
     const state = sessionDisplayState(card);
     const statusGroup = sessionHasOldTranscript(card, now) ? 'working-old-record'
       : groupKeys.includes(state) ? state : 'unknown';
+    const folder = card.repo_label || W.repoUnknown;
+    const label = grouping === 'status' ? W.states[statusGroup] : `${card.machine.label} · ${folder}`;
+    // A basename is only a display label. Snapshots identify a directory within its machine.
     const key = grouping === 'status' ? statusGroup
-      : `${card.machine.id}:${card.repo_label || card.cwd_id || ''}`;
-    if (!groups.has(key)) groups.set(key, { label: `${card.machine.label} · ${card.repo_label || W.repoUnknown}`,
-      cards: [] });
+      : JSON.stringify([card.machine.id, card.cwd_id || null, card.cwd_id ? null : folder]);
+    if (!groups.has(key)) {
+      groups.set(key, { label, cards: [] });
+      if (grouping === 'repo') foldersByLabel.set(label, (foldersByLabel.get(label) || 0) + 1);
+    }
     groups.get(key).cards.push(card);
+  }
+  for (const group of groups.values()) {
+    if (foldersByLabel.get(group.label) > 1) {
+      const card = group.cards[0];
+      group.label += ` · ${card.machine.id} / ${card.cwd_id || '폴더 미확인'}`;
+    }
   }
   return [...groups].filter(([, group]) => group.cards.length).map(([key, group]) => ({ key, ...group,
     cards: group.cards.sort((a, b) => (Date.parse(b.last_record_at) || 0) - (Date.parse(a.last_record_at) || 0)
@@ -45,7 +57,7 @@ export function SessionHubSidebar({ data, projects = [], onAssistant, onConversa
   const [provider, setProvider] = useState('');
   const [grouping, setGrouping] = useState(() =>
     readPreference(GROUP_KEY, 'status') === 'repo' ? 'repo' : 'status');
-  const [palantir, setPalantir] = useState(() => readPreference(PALANTIR_KEY, 'open') !== 'closed');
+  const [palantir, setPalantir] = useState(() => readPreference(PALANTIR_KEY, 'closed') !== 'closed');
   const results = useMemo(() => rankCards(cards, query, machine, provider), [cards, query, machine, provider]);
   const groups = useMemo(() => sessionGroups(results, grouping, now), [results, grouping, now]);
   const machines = load.entries.filter(entry => entry.machine_id).map(entry => ({
@@ -57,7 +69,7 @@ export function SessionHubSidebar({ data, projects = [], onAssistant, onConversa
         aria-label="세션 검색" onInput=${event => setQuery(event.target.value)} />
       <div class="session-hub-filters">
         <div class="board-filter"><${Dropdown} ariaLabel="묶음 선택" value=${grouping}
-          options=${[{ value: 'status', label: '상태별' }, { value: 'repo', label: '머신·repo' }]}
+          options=${[{ value: 'status', label: '상태별' }, { value: 'repo', label: '기기·프로젝트 폴더' }]}
           onChange=${value => { setGrouping(value); writePreference(GROUP_KEY, value); }} /></div>
         <div class="board-filter"><${Dropdown} ariaLabel="머신" value=${machine} onChange=${setMachine}
           options=${[{ value: '', label: '머신' }, ...machines]} /></div>
@@ -72,10 +84,10 @@ export function SessionHubSidebar({ data, projects = [], onAssistant, onConversa
     </header>
     <div class="session-hub-sidebar-body">
       <button class="ghost session-hub-nav" type="button" aria-current=${activeItem === 'assistant' ? 'page' : null}
-        onClick=${onAssistant}>★ 비서</button>
+        onClick=${onAssistant}>◆ 매니저</button>
       <button class="ghost session-hub-group-title" type="button" aria-expanded=${palantir}
         onClick=${() => { setPalantir(!palantir); writePreference(PALANTIR_KEY, palantir ? 'closed' : 'open'); }}>
-        Palantir ${palantir ? '▾' : '▸'}</button>
+        실행 관리 ${palantir ? '▾' : '▸'}</button>
       <div hidden=${!palantir}>
         <button class="ghost session-hub-nav" type="button" aria-current=${activeItem === 'top' ? 'page' : null}
           onClick=${() => onConversation('top')}>Top</button>
@@ -83,9 +95,9 @@ export function SessionHubSidebar({ data, projects = [], onAssistant, onConversa
           <button key=${project.id} class="ghost session-hub-nav" type="button"
             aria-current=${activeItem === `operator:${project.id}` ? 'page' : null}
             onClick=${() => onConversation(`operator:${project.id}`)}>Operator · ${project.name}</button>`)}
-        <button class="ghost session-hub-nav" type="button" aria-current=${activeItem === 'work' ? 'page' : null}
-          onClick=${onWork}>작업</button>
       </div>
+      <button class="ghost session-hub-nav" type="button" aria-current=${activeItem === 'work' ? 'page' : null}
+          onClick=${onWork}>실행 현황</button>
       ${loading && html`<p role="status">${W.loading(load.done, load.total)}</p>`}
       ${error && html`<p role="alert">${W.error}</p>`}
       ${!loading && !error && !results.length && html`<p>${cards.length ? W.noResults : W.empty}</p>`}
@@ -121,7 +133,7 @@ export function SessionHubDetail({ data, selection, revisionMismatch, onAsk }) {
         ${String(card.status.reason || '').includes('conflict') && html`<span class="work-warning">상태 충돌</span>`}
         ${card.snapshotLoad?.coverage.orca.state !== 'off' && html`<span>${card.orca_link.confirmed
           ? 'Orca 연결됨' : 'Orca 연결 미확정'}</span>`}
-        <button class="ghost" type="button" onClick=${() => onAsk(card.key, load.rev)}>비서에게 묻기</button>
+        <button class="ghost" type="button" onClick=${() => onAsk(card.key, load.rev)}>매니저에게 묻기</button>
       </div>`}
     </header>
     <div class="work-body">${card ? html`<${SessionCard} key=${card.key} card=${card}

@@ -593,7 +593,7 @@ for (const theme of THEMES) {
       await check();
       await page.getByRole('button', { name: '오른쪽 칸 닫기', exact: true }).click();
       await expect(page.locator('.session-hub-manager')).toHaveAttribute('data-right', 'closed');
-      await expect(page.getByRole('textbox', { name: '세션 비서에게 질문', exact: true })).toBeFocused();
+      await expect(page.getByRole('textbox', { name: '매니저에게 질문', exact: true })).toBeFocused();
       if (vp.width < 900) await page.getByRole('button', { name: '목록', exact: true }).click();
       await expect(page.locator('button.session-row')).toHaveCount(3);
       await expect(page.locator('#hub-query')).toBeVisible();

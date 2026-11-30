@@ -101,7 +101,7 @@ test('real app preserves the off work board and navigation; active hub redirects
   assert.ok(env.root.querySelector('.session-hub-chat'));
   assert.equal(env.root.querySelectorAll('.session-hub-sidebar button.session-row').length, 2);
   const chat = env.root.querySelector('.session-hub-chat');
-  const work = () => Array.from(env.root.querySelectorAll('.session-hub-nav')).find(node => node.textContent === '작업');
+  const work = () => Array.from(env.root.querySelectorAll('.session-hub-nav')).find(node => node.textContent === '실행 현황');
   work().click(); await flushEffects();
   assert.equal(env.window.location.hash, '#manager/all-sessions');
   assert.ok(env.root.querySelector('.manager-grid-side'));
@@ -243,7 +243,7 @@ test('same-route navigation and links restore the session sidebar', async t => {
   loadAppShell(env);
   env.window.location.hash = 'manager/all-sessions';
   env.render(env.h(env.context.App), env.root); await flushEffects(); await flushEffects(); await flushEffects();
-  const work = () => Array.from(env.root.querySelectorAll('.session-hub-nav')).find(node => node.textContent === '작업');
+  const work = () => Array.from(env.root.querySelectorAll('.session-hub-nav')).find(node => node.textContent === '실행 현황');
   const link = env.document.createElement('a');
   link.href = '#manager/all-sessions'; link.textContent = '목록으로 이동'; env.document.body.append(link);
   for (const enter of [() => env.context.navigate('manager/all-sessions'), () => link.click()]) {
@@ -360,7 +360,7 @@ for (const success of [true, false]) {
     assert.equal(submit.disabled, success);
     if (success) { enter(); submit.click(); await flushEffects(); }
     else assert.equal(env.root.querySelector('[role="alert"]').textContent,
-      '세션 비서 요청을 처리하지 못했습니다. 다시 시도해 주세요.');
+      '매니저 요청을 처리하지 못했습니다. 다시 시도해 주세요.');
     assert.equal(calls.filter(call => call.url.endsWith('/message')).length, 1);
   });
 }
@@ -731,7 +731,7 @@ test('inactive ManagerView preserves original DOM; active defaults to assistant 
   env.root.querySelector('button.session-evidence').click(); await flushEffects();
   assert.equal(env.root.querySelector('.manager-view').dataset.pane, 'right');
   assert.equal(env.root.querySelectorAll('.work-event').length, 2);
-  Array.from(env.root.querySelectorAll('button')).find(button => button.textContent === '작업').click();
+  Array.from(env.root.querySelectorAll('button')).find(button => button.textContent === '실행 현황').click();
   await flushEffects(); assert.ok(env.root.querySelector('.manager-grid-side'));
 });
 
@@ -812,7 +812,7 @@ test('chat shares Top bubbles, groups tool calls without JSON, maps errors and h
   assert.ok(!env.root.textContent.includes('SECRET'));
   assert.ok(!env.root.textContent.includes('session_hub_socket_path_too_long'));
   assert.ok(env.root.querySelector('.manager-status-badge.idle'));
-  assert.equal(env.context.sessionHubErrorText('ENOENT'), '세션 비서를 시작하지 못했습니다(ENOENT).');
+  assert.equal(env.context.sessionHubErrorText('ENOENT'), '매니저를 시작하지 못했습니다(ENOENT).');
   const input = env.root.querySelector('textarea');
   input.value = '질문'; input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
   await flushEffects();
@@ -944,7 +944,7 @@ test('automatic start never sends after a cancelled start or after the chat unmo
   };
   await ask(); pendingStart.resolve(response({ ...idle, version: 2 })); await flushEffects();
   assert.equal(env.root.querySelector('textarea').value, '보관할 질문');
-  assert.equal(env.root.querySelector('[role="alert"]').textContent, '세션 비서를 먼저 시작해 주세요.');
+  assert.equal(env.root.querySelector('[role="alert"]').textContent, '매니저를 먼저 시작해 주세요.');
   env.render(null, env.root); pendingStart = deferred(); await ask();
   const signal = calls.at(-1).opts.signal;
   env.render(null, env.root); assert.equal(signal.aborted, true);
@@ -1103,7 +1103,7 @@ test('right pane starts closed and every selection opens it without remounting t
     ['.session-row', 'session', '.session-hub-detail'],
     ['.session-evidence', 'session', '.session-hub-detail'],
     ['Top', 'manager', '[data-target="top"]'],
-    ['작업', 'work', '.manager-grid-side'],
+    ['실행 현황', 'work', '.manager-grid-side'],
   ];
   for (const width of [1440, 1100, 390]) {
     env.window.innerWidth = width; env.window.dispatchEvent(new env.window.Event('resize'));
@@ -1166,16 +1166,19 @@ test('three panes, grouping preferences and Palantir details preserve assistant 
     [alpha.sessions[1].key, alpha.sessions[0].key, beta.sessions[0].key]);
   rows()[0].click(); await flushEffects();
   assert.ok(env.root.querySelector('.session-hub-detail').textContent.includes('상태 충돌'));
-  Array.from(env.root.querySelectorAll('button')).find(node => node.textContent === '비서에게 묻기').click();
+  Array.from(env.root.querySelectorAll('button')).find(node => node.textContent === '매니저에게 묻기').click();
   await flushEffects(); assert.ok(input.value.includes(`[[session:${alpha.sessions[1].key}@${REV}]]`));
   assert.equal(env.document.activeElement, input);
   const nav = label => Array.from(env.root.querySelectorAll('.session-hub-nav'))
     .find(node => node.textContent === label);
+  const executionControls = env.root.querySelector('button.session-hub-group-title');
+  assert.equal(executionControls.getAttribute('aria-expanded'), 'false');
+  executionControls.click(); await flushEffects();
   for (const [label, target] of [['Top', 'top'], ['Operator · Project', 'operator:p']]) {
     nav(label).click(); await flushEffects();
     assert.equal(env.root.querySelector('.session-hub-panel-side [data-target]').dataset.target, target);
   }
-  nav('작업').click(); await flushEffects();
+  nav('실행 현황').click(); await flushEffects();
   env.root.querySelector('.manager-grid-side').click(); await flushEffects();
   assert.equal(env.root.querySelector('.session-hub-panel-side [data-target]').dataset.target, 'top');
   for (const width of [1400, 1100, 800]) {
@@ -1187,7 +1190,7 @@ test('three panes, grouping preferences and Palantir details preserve assistant 
   assert.equal(streams.length, 1); assert.ok(!streams[0].closed);
   const grouping = env.root.querySelector('[aria-label="묶음 선택, 상태별"]');
   grouping.click(); await flushEffects();
-  Array.from(env.root.querySelectorAll('[role="option"]')).find(node => node.textContent === '머신·repo').click();
+  Array.from(env.root.querySelectorAll('[role="option"]')).find(node => node.textContent === '기기·프로젝트 폴더').click();
   await flushEffects(); assert.equal(env.window.localStorage.getItem('session-hub-grouping'), 'repo');
   assert.equal(env.root.querySelectorAll('.session-hub-group h2').length, 3);
   const choose = async (label, option) => {
@@ -1207,10 +1210,10 @@ test('three panes, grouping preferences and Palantir details preserve assistant 
   const search = env.root.querySelector('#hub-query');
   search.value = '로그인리다'; search.dispatchEvent(new env.window.Event('input', { bubbles: true }));
   await flushEffects(); assert.equal(rows().length, 1);
-  nav('★ 비서').click(); await flushEffects(); assert.equal(env.document.activeElement, input);
+  nav('◆ 매니저').click(); await flushEffects(); assert.equal(env.document.activeElement, input);
   env.render(null, env.root); assert.ok(streams[0].closed);
   env.render(env.h(env.context.ManagerView, props), env.root); await flushEffects(); await flushEffects();
-  assert.equal(env.root.querySelector('[aria-label="묶음 선택, 머신·repo"]').dataset.value, 'repo');
+  assert.equal(env.root.querySelector('[aria-label="묶음 선택, 기기·프로젝트 폴더"]').dataset.value, 'repo');
   assert.equal(env.root.querySelector('button.session-hub-group-title').getAttribute('aria-expanded'), 'false');
   const storage = env.window.Storage.prototype;
   storage.getItem = () => { throw new Error('blocked'); };
@@ -1218,13 +1221,26 @@ test('three panes, grouping preferences and Palantir details preserve assistant 
   env.render(null, env.root); env.render(env.h(env.context.ManagerView, props), env.root);
   await flushEffects(); await flushEffects();
   env.root.querySelector('[aria-label="묶음 선택, 상태별"]').click(); await flushEffects();
-  Array.from(env.root.querySelectorAll('[role="option"]')).find(node => node.textContent === '머신·repo').click();
-  await flushEffects(); assert.ok(env.root.querySelector('[aria-label="묶음 선택, 머신·repo"]'));
+  Array.from(env.root.querySelectorAll('[role="option"]')).find(node => node.textContent === '기기·프로젝트 폴더').click();
+  await flushEffects(); assert.ok(env.root.querySelector('[aria-label="묶음 선택, 기기·프로젝트 폴더"]'));
   assert.ok(!calls.some(call => /router|conversations/.test(call.url)));
   const css = fs.readFileSync(path.join(publicRoot, 'styles.css'), 'utf8');
   assert.match(css, /@media \(min-width: 900px\) and \(max-width: 1279px\)/);
   assert.match(css, /@media \(max-width: 899px\)/);
   assert.match(css, /\.session-hub-panel-side\s*\{\s*position: absolute/);
+});
+
+test('project groups distinguish matching folder names by machine and directory identity', t => {
+  const env = setup(t);
+  const card = (machine, cwd, key) => ({ machine: { id: machine, label: machine }, cwd_id: cwd, key,
+    repo_label: 'docs', status: { state: 'working', source: 'orca' } });
+  const groups = env.context.sessionGroups([
+    card('MacBook', 'cwd-a', 'one'), card('MacBook', 'cwd-a', 'two'),
+    card('MacBook', 'cwd-b', 'three'), card('ocr1', 'cwd-a', 'four'),
+  ], 'repo');
+  assert.deepEqual(Array.from(groups, group => Array.from(group.cards, card => card.key)),
+    [['one', 'two'], ['three'], ['four']]);
+  assert.equal(new Set(groups.map(group => group.label)).size, 3);
 });
 
 test('R1 old transcript is a working subgroup with observation age, never a new state', t => {
@@ -1565,7 +1581,7 @@ test('R1 real ManagerChat keeps draft, image and sending lock across right pane 
   Object.defineProperty(file, 'files', { value: [new env.window.File(['image'], 'test.png', { type: 'image/png' })] });
   file.dispatchEvent(new env.window.Event('change', { bubbles: true })); await flushEffects();
   assert.equal(chat.querySelectorAll('.manager-image-preview').length, 1);
-  await nav('작업');
+  await nav('실행 현황');
   const wrapper = chat.closest('.session-hub-manager-chat');
   assert.ok(wrapper?.hidden); assert.equal(wrapper.getAttribute('aria-hidden'), 'true');
   assert.ok(wrapper.hasAttribute('inert'));
@@ -1582,7 +1598,7 @@ test('R1 real ManagerChat keeps draft, image and sending lock across right pane 
 test('R1 drawer asking assistant closes the drawer and focuses its draft', async t => {
   const { env } = await r1Manager(t); env.window.innerWidth = 1100;
   env.root.querySelector('.session-row').click(); await flushEffects();
-  Array.from(env.root.querySelectorAll('button')).find(node => node.textContent === '비서에게 묻기').click();
+  Array.from(env.root.querySelectorAll('button')).find(node => node.textContent === '매니저에게 묻기').click();
   await flushEffects();
   assert.equal(env.root.querySelector('.session-hub-manager').dataset.right, 'closed');
   const input = env.root.querySelector('.session-hub-chat textarea');
@@ -1671,7 +1687,7 @@ test('R2 active ManagerView accepts only manager targets from props and callback
   };
   await render('operator:p1'); await render('hub'); await render(undefined);
   change('hub'); await flushEffects(); change('hub:invalid'); await flushEffects();
-  Array.from(env.root.querySelectorAll('.session-hub-nav')).find(node => node.textContent === '작업').click();
+  Array.from(env.root.querySelectorAll('.session-hub-nav')).find(node => node.textContent === '실행 현황').click();
   await flushEffects(); env.root.querySelector('.manager-grid-side').click(); await flushEffects();
   await render('operator:'); await render('operator:p2'); change('top'); await flushEffects();
   await render('hub', false); change('hub'); await flushEffects();
@@ -1848,7 +1864,7 @@ for (const action of ['picker', 'reset']) test(
       assert.equal(nav('Operator · Project 1').getAttribute('aria-current'), null);
     }
     assert.equal(env.root.querySelector('.manager-chat-side'), chat);
-    nav('작업').click(); await flushEffects(); assert.equal(nav('작업').getAttribute('aria-current'), 'page');
+    nav('실행 현황').click(); await flushEffects(); assert.equal(nav('실행 현황').getAttribute('aria-current'), 'page');
     assert.ok(!calls.some(call => /^\/api\/conversations\/hub/.test(decodeURIComponent(call.url))));
   });
 
@@ -3028,14 +3044,14 @@ async function mobileAnswerManager(t, view, mediaOptions) {
   await flushEffects(); await flushEffects();
   const manager = env.root.querySelector('.session-hub-manager');
   if (view === 'session') env.root.querySelector('button.session-evidence').click();
-  else Array.from(env.root.querySelectorAll('.session-hub-nav')).find(node => node.textContent === '작업').click();
+  else Array.from(env.root.querySelectorAll('.session-hub-nav')).find(node => node.textContent === '실행 현황').click();
   await flushEffects(); await flushEffects();
   const segment = label => Array.from(manager.querySelectorAll('.session-hub-segments button'))
     .find(node => node.textContent === label);
   return { ...env, manager, pending, requests, segment, media, epoch: () => epoch };
 }
 
-for (const [view, destination] of [['session', '비서'], ['session', '목록'], ['work', '비서']]) test(
+for (const [view, destination] of [['session', '매니저'], ['session', '목록'], ['work', '매니저']]) test(
   `mobile answer epoch: ${view} leaving detail for ${destination} discards loaded and pending answers`, async t => {
     const fx = await mobileAnswerManager(t, view);
     const panel = fx.root.querySelector('.session-hub-panel-side');
@@ -3062,7 +3078,7 @@ for (const [view, destination] of [['session', '비서'], ['session', '목록'],
     fx.segment(destination).click(); await flushEffects(20);
     assert.equal(panel.querySelectorAll('.work-answer').length, 0, 'leaving detail must remove every answer region');
     assert.equal(fx.epoch(), 1);
-    assert.equal(fx.manager.dataset.pane, destination === '비서' ? 'chat' : 'sidebar');
+    assert.equal(fx.manager.dataset.pane, destination === '매니저' ? 'chat' : 'sidebar');
     assert.equal(panel.querySelector(view === 'session' ? '.session-hub-detail' : '.work-board'), detail,
       'pane visibility must preserve the owning detail DOM');
     assert.equal(fx.root.querySelector('.session-hub-chat'), chat);
@@ -3077,7 +3093,7 @@ for (const [view, destination] of [['session', '비서'], ['session', '목록'],
     for (const toggle of toggles) assert.equal(toggle.getAttribute('aria-expanded'), 'false');
     assert.equal(panel.querySelectorAll('.work-answer').length, 0);
     assert.equal(fx.requests.length, 2, 'returning to detail must not request answers');
-    fx.segment('비서').click(); await flushEffects(20);
+    fx.segment('매니저').click(); await flushEffects(20);
     assert.equal(fx.epoch(), 2);
     fx.root.querySelector('button.session-evidence').click(); await flushEffects(20);
     assert.equal(fx.epoch(), 2, 'openSession from chat must not advance the epoch');
@@ -3114,7 +3130,7 @@ async function assertManagerAnswersDiscarded(fx, { panel, detail, toggles }) {
 test('mobile answer epoch: ask assistant hides narrow detail and discards answers', async t => {
   const fx = await mobileAnswerManager(t, 'session');
   const opened = await openManagerAnswers(fx);
-  Array.from(opened.detail.querySelectorAll('button')).find(node => node.textContent === '비서에게 묻기').click();
+  Array.from(opened.detail.querySelectorAll('button')).find(node => node.textContent === '매니저에게 묻기').click();
   await flushEffects(20);
   assert.equal(fx.manager.dataset.pane, 'chat');
   await assertManagerAnswersDiscarded(fx, opened);
@@ -3128,7 +3144,7 @@ for (const legacy of [false, true]) test(
   `mobile answer epoch: shrinking a wide chat pane hides detail (${legacy ? 'addListener' : 'change event'})`, async t => {
     const fx = await mobileAnswerManager(t, 'session', { narrow: false, legacy });
     const opened = await openManagerAnswers(fx);
-    fx.segment('비서').click(); await flushEffects(20);
+    fx.segment('매니저').click(); await flushEffects(20);
     assert.equal(fx.manager.dataset.pane, 'chat');
     assert.equal(fx.epoch(), 0, 'pane changes on desktop must not advance the epoch');
     assert.equal(opened.panel.querySelectorAll('.work-answer').length, 2);
@@ -3145,7 +3161,7 @@ test('mobile answer epoch: widening visible detail and wide pane changes preserv
   const fx = await mobileAnswerManager(t, 'session');
   const opened = await openManagerAnswers(fx);
   fx.media.change(false); await flushEffects(20);
-  for (const destination of ['비서', '목록', '상세']) {
+  for (const destination of ['매니저', '목록', '상세']) {
     fx.segment(destination).click(); await flushEffects(20);
     assert.equal(fx.epoch(), 0);
     assert.equal(opened.panel.querySelectorAll('.work-answer').length, 2);
@@ -3163,7 +3179,7 @@ test('mobile answer epoch: widening visible detail and wide pane changes preserv
 test('mobile answer epoch: missing matchMedia keeps narrow false', async t => {
   const fx = await mobileAnswerManager(t, 'session', { absent: true });
   const opened = await openManagerAnswers(fx);
-  fx.segment('비서').click(); await flushEffects(20);
+  fx.segment('매니저').click(); await flushEffects(20);
   assert.equal(fx.epoch(), 0);
   assert.equal(opened.panel.querySelectorAll('.work-answer').length, 2);
   assert.equal(fx.requests[1].options.signal.aborted, false);

@@ -555,7 +555,7 @@ for (const mode of ['session-env', 'hub-env', 'override']) test(`answers off ${m
   const argv = fx.processFx.calls.at(-1).argv;
   assert.equal(argv[argv.indexOf('--allowedTools') + 1].includes('get_answer'), false);
   assert.equal(argv[argv.indexOf('--append-system-prompt') + 1].includes('get_answer'), false);
-  assert.equal(fx.hub.state().promptVersion, 'c1-pa-pr-m-2');
+  assert.equal(fx.hub.state().promptVersion, 'c1-pa-pr-m-3');
   for (let i = 0; i < 31; i++) await fx.list();
   const currentToken = fx.hub.current(), current = fx.hub.current;
   let tokenChecks = 0, managerChecks = 0;
@@ -582,7 +582,7 @@ test('app seals answers on after env mutation and service options cannot overrid
   assert.equal((await fx.get(fx.url(0, rev))).status, 200);
   const argv = fx.processFx.calls.at(-1).argv;
   assert.ok(argv[argv.indexOf('--allowedTools') + 1].includes('get_answer'));
-  assert.equal(fx.hub.state().promptVersion, 'c1-pa-pr-m-2a');
+  assert.equal(fx.hub.state().promptVersion, 'c1-pa-pr-m-3a');
 });
 
 async function closeHostServer(server) {

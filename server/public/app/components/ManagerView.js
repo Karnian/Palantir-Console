@@ -150,7 +150,7 @@ function AssistantLayout({ projects, initialTarget, initialPanel, chat, grid,
   return html`<div class="manager-view session-hub-manager" data-view="manager"
     data-pane=${mobilePane} data-right=${right || 'closed'}>
     <div class="session-hub-segments" role="group" aria-label="매니저 화면">
-      ${[['sidebar', '목록'], ['chat', '비서'], ['right', '상세']].map(([pane, label]) => html`
+      ${[['sidebar', '목록'], ['chat', '매니저'], ['right', '상세']].map(([pane, label]) => html`
         <button key=${pane} class="ghost" type="button" aria-pressed=${mobilePane === pane}
           disabled=${pane === 'right' && !right}
           onClick=${() => setMobilePane(pane)}>${label}</button>`)}
@@ -169,7 +169,7 @@ function AssistantLayout({ projects, initialTarget, initialPanel, chat, grid,
       <${AnswerEpochContext.Provider} value=${answerEpoch}>
       <header class="session-hub-right-header">
         <span>${right === 'session' ? '세션 상세'
-          : right === 'manager' ? 'Palantir' : right === 'work' ? '작업' : '상세'}</span>
+          : right === 'manager' ? 'Palantir' : right === 'work' ? '실행 현황' : '상세'}</span>
         <button class="ghost" type="button" onClick=${close} aria-label="오른쪽 칸 닫기">×</button>
       </header>
       ${right === 'session' && html`<${SessionHubDetail} data=${data} selection=${selection}

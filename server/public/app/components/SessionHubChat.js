@@ -58,37 +58,37 @@ export function renderSessionMarkdown(text, panel, onOpenSession, evidence = [])
 }
 
 const hubErrorLabels = {
-  session_hub_start_failed: '세션 비서를 시작하지 못했습니다. 다시 시도해 주세요.',
-  session_hub_failed: '세션 비서 요청을 처리하지 못했습니다. 다시 시도해 주세요.',
-  session_hub_off: '세션 비서가 비활성화되어 있습니다.',
-  session_hub_managed_settings: '관리자 설정이 적용되어 세션 비서를 사용할 수 없습니다.',
-  session_hub_hooks_detected: '설정된 훅을 발견해 세션 비서를 중지했습니다.',
+  session_hub_start_failed: '매니저를 시작하지 못했습니다. 다시 시도해 주세요.',
+  session_hub_failed: '매니저 요청을 처리하지 못했습니다. 다시 시도해 주세요.',
+  session_hub_off: '매니저가 비활성화되어 있습니다.',
+  session_hub_managed_settings: '관리자 설정이 적용되어 매니저를 사용할 수 없습니다.',
+  session_hub_hooks_detected: '설정된 훅을 발견해 매니저를 중지했습니다.',
   session_hub_binary_unavailable: 'Claude 실행 파일을 찾지 못했습니다.',
-  session_hub_unsafe_storage: '세션 비서 저장 공간의 권한을 확인해 주세요.',
-  session_hub_unsafe_cwd: '세션 비서의 작업 경로를 안전하게 준비하지 못했습니다.',
-  session_hub_unexpected_paths: '세션 비서의 저장 경로 확인에 실패했습니다.',
+  session_hub_unsafe_storage: '매니저 저장 공간의 권한을 확인해 주세요.',
+  session_hub_unsafe_cwd: '매니저의 작업 경로를 안전하게 준비하지 못했습니다.',
+  session_hub_unexpected_paths: '매니저의 저장 경로 확인에 실패했습니다.',
   session_hub_unexpected_pgid: '조회 도구의 실행 상태를 확인하지 못했습니다.',
-  session_hub_storage_failed: '세션 비서 대화를 기록하지 못했습니다.',
-  session_hub_cleanup_failed: '세션 비서 정리를 완료하지 못했습니다.',
-  session_hub_output_too_large: '답변이 너무 커서 세션 비서를 중지했습니다.',
-  session_hub_process_exited: '세션 비서가 종료되었습니다. 다시 시작해 주세요.',
+  session_hub_storage_failed: '매니저 대화를 기록하지 못했습니다.',
+  session_hub_cleanup_failed: '매니저 정리를 완료하지 못했습니다.',
+  session_hub_output_too_large: '답변이 너무 커서 매니저를 중지했습니다.',
+  session_hub_process_exited: '매니저가 종료되었습니다. 다시 시작해 주세요.',
   session_hub_turn_timeout: '조회 시간이 초과되었습니다. 다시 시작해 주세요.',
   session_hub_turn_failed: '세션 조회에 실패했습니다. 다시 시도해 주세요.',
   session_hub_mcp_lost: '조회 도구 연결이 끊겼습니다. 다시 시작해 주세요.',
   session_hub_socket_path_too_long:
     '조회 도구의 연결 경로가 너무 깁니다. 임시 경로를 확인해 주세요.',
   session_hub_not_listening: '서버가 아직 준비되지 않았습니다. 잠시 후 다시 시도하세요.',
-  session_hub_not_running: '세션 비서를 먼저 시작해 주세요.',
+  session_hub_not_running: '매니저를 먼저 시작해 주세요.',
   session_hub_busy: '진행 중인 작업이 끝난 뒤 다시 시도하세요.',
-  session_hub_closed: '세션 비서가 종료되었습니다. 서버를 다시 시작해 주세요.',
+  session_hub_closed: '매니저가 종료되었습니다. 서버를 다시 시작해 주세요.',
   turn_in_progress: '답변이 끝난 뒤 다시 전송해 주세요.',
   thread_not_active: '대화가 바뀌었습니다. 다시 읽어 주세요.',
   request_conflict: '전송한 질문과 내용이 다릅니다. 새 질문으로 보내 주세요.',
-  reap_failed: '세션 비서 프로세스를 중지하지 못했습니다.',
+  reap_failed: '매니저 프로세스를 중지하지 못했습니다.',
   invalid_message: '질문 내용을 확인해 주세요.',
 };
 export function sessionHubErrorText(code) {
-  return hubErrorLabels[code] || `세션 비서를 시작하지 못했습니다(${String(code || 'unknown')}).`;
+  return hubErrorLabels[code] || `매니저를 시작하지 못했습니다(${String(code || 'unknown')}).`;
 }
 export function sessionToolSummary(message, panel) {
   let args;
@@ -508,13 +508,14 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
     if (event.isComposing || composing.current || event.keyCode === 229) return;
     if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); send(); }
   };
-  return html`<section class="session-hub-chat" aria-label="세션 비서 채팅">
+  return html`<section class="session-hub-chat" aria-label="매니저 채팅">
     <header class="manager-chat-header">
       <div class="session-hub-chat-title">
         <span class="session-status-dot ${state.turnInProgress || localTransition
           ? 'working' : running ? 'ended' : 'unknown'}"
           aria-hidden="true" />
-        <span>세션 비서</span>
+        <span>매니저</span>
+        <span class="work-label">전체 작업공간</span>
         <span class="manager-status-badge ${state.turnInProgress ? 'running' : 'idle'}" role="status">
           ${synchronizing ? '재동기화 중'
             : state.turnInProgress ? '답변 중' : statusLabels[localTransition || state.state] || '오류'}</span>
@@ -569,7 +570,7 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
         const node = event.currentTarget;
         atBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 40;
         if (node.scrollTop < 40) { atBottom.current = false; void loadOlder(); }
-      }} tabindex="0" role="log" aria-label="세션 비서 대화">
+      }} tabindex="0" role="log" aria-label="매니저 대화">
       ${notice && html`<p class="session-hub-note" role="status">${notice}</p>`}
       ${sendNotice && html`<p class="session-hub-note" role="status">${sendNotice}</p>`}
       ${!windowMessages.length && html`<p class="session-hub-empty">
@@ -607,7 +608,7 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
       <div ref=${messagesEnd} />
     </div>
     <form class="session-hub-input" onSubmit=${event => { event.preventDefault(); send(); }}>
-      <textarea ref=${inputRef} aria-label="세션 비서에게 질문" value=${text} rows="2" disabled=${disabled || readOnly}
+      <textarea ref=${inputRef} aria-label="매니저에게 질문" value=${text} rows="2" disabled=${disabled || readOnly}
         onKeyDown=${handleKeyDown} oncompositionstart=${() => { composing.current = true; }}
         oncompositionend=${() => { composing.current = false; }}
         placeholder="모든 세션에 대해 물어보세요" onInput=${event => {
