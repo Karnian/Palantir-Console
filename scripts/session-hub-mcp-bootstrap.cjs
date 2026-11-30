@@ -25,6 +25,6 @@ socket.on('data', chunk => {
   const answers = credentials.answers;
   for (const key of Object.keys(process.env)) delete process.env[key];
   Object.assign(process.env, env);
-  const input = require('./session-hub-mcp.cjs').runStdio({ env, answers });
+  const input = require('./session-hub-mcp.cjs').runStdio({ env, answers, managerWork: credentials.managerWork === true });
   input.once('close', () => socket.end());
 });

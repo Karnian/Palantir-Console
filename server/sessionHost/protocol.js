@@ -46,7 +46,7 @@ function createProtocol({ stream, core, capability, hostBootId, sdkVersion = nul
       else if (message.type === 'lookup') result = await core.lookup(message.request_key);
       else if (message.type === 'snapshot') result = await core.snapshot(message.session_id);
       else if (message.type === 'transcript') result = await core.transcript(message.session_id, message.before_seq, message.limit);
-      else if (message.type === 'list') result = await core.listSessions();
+      else if (message.type === 'list') result = await core.listSessions(message.cwd);
       else if (message.type === 'settings_preview') result = await core.settingsPreview(message.cwd);
       else if (message.type === 'chunk') result = await core.chunk(message.session_id, message.source, message.id_or_seq, message.offset);
       else result = await core.eventsSince(message.seq, { maxBytes: message.max_bytes });

@@ -26,9 +26,9 @@ function createSessionHubOffGate(active) {
 function brokerGet(req) {
   const raw = String(req.originalUrl || req.url).split('?')[0];
   // Express also accepts a trailing slash and case-insensitive route literals.
-  if (req.method === 'POST' && raw === '/api/session-hub/memory/proposals') return true;
+  if (req.method === 'POST' && ['/api/session-hub/memory/proposals','/api/session-hub/work/proposals'].includes(raw)) return true;
   return req.method === 'GET'
-    && (raw === '/api/session-hub/history/search'
+    && (raw === '/api/session-hub/work/targets' || raw === '/api/session-hub/history/search'
       || /^\/api\/session-hub\/answers\/[^/]+\/[^/]+\/?$/i.test(raw)
       || /^\/api\/session-hub\/(?:sessions(?:\/[^/]+)?|search)\/?$/i.test(raw));
 }

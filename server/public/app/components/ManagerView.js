@@ -5,6 +5,7 @@
 // they do NOT need window bridges (only ManagerView is bridged via main.js).
 
 import { ManagerChat, managerProfileAuthState } from './ManagerChat.js';
+import { ManagerWorkDetail, ManagerInventory } from './ManagerWork.js';
 import { SessionHubChat } from './SessionHubChat.js';
 import { SessionHubSidebar, SessionHubDetail } from './SessionHubSidebar.js';
 import { useSessionSnapshots } from '../lib/hooks/useSessionSnapshots.js';
@@ -91,6 +92,16 @@ function AssistantLayout({ projects, initialTarget, initialPanel, chat, grid,
     if (previousDetailVisible.current && !detailVisible) setAnswerEpoch(value => value + 1);
     previousDetailVisible.current = detailVisible;
   }, [detailVisible]);
+  const [workSelection, setWorkSelection] = useState(null);
+  const [workContext, setWorkContext] = useState(null);
+  useEffect(() => {
+    if (right === 'owned' && (workSelection?.thread !== workContext?.thread || workSelection?.readOnly !== workContext?.readOnly)) {
+      setRight(null); setMobilePane('chat'); setActiveItem('assistant');
+    }
+  }, [workContext]);
+  const openWork = selection => {
+    setWorkSelection(selection); setActiveItem(selection.work.id); setRight('owned'); setMobilePane('right');
+  };
   const [selection, setSelection] = useState(null);
   const [revisionMismatch, setRevisionMismatch] = useState(false);
   const [draft, setDraft] = useState(null);
@@ -155,7 +166,7 @@ function AssistantLayout({ projects, initialTarget, initialPanel, chat, grid,
           disabled=${pane === 'right' && !right}
           onClick=${() => setMobilePane(pane)}>${label}</button>`)}
     </div>
-    <${SessionHubSidebar} data=${data} projects=${projects} onAssistant=${close}
+    <${SessionHubSidebar} inventory=${workContext && html`<${ManagerInventory} context=${workContext} onOpen=${openWork} />`} data=${data} projects=${projects} onAssistant=${close}
       onConversation=${openConversation} onWork=${() => {
         setActiveItem('work'); setRight('work'); setMobilePane('right');
       }}
@@ -163,15 +174,17 @@ function AssistantLayout({ projects, initialTarget, initialPanel, chat, grid,
       onOpenSession=${openSession} revisionMismatch=${revisionMismatch} />
     <div class="session-hub-chat-side">
       <${SessionHubChat} panel=${panel} onOpenSession=${openSession} draft=${draft}
-        onRevisionMismatch=${setRevisionMismatch} />
+        onRevisionMismatch=${setRevisionMismatch} onWorkContext=${setWorkContext} onOpenWork=${openWork} />
     </div>
     <div class="session-hub-panel-side" hidden=${!right}>
       <${AnswerEpochContext.Provider} value=${answerEpoch}>
       <header class="session-hub-right-header">
-        <span>${right === 'session' ? '세션 상세'
+        <span>${right === 'session' || right === 'owned' ? '세션 상세'
           : right === 'manager' ? 'Palantir' : right === 'work' ? '실행 현황' : '상세'}</span>
         <button class="ghost" type="button" onClick=${close} aria-label="오른쪽 칸 닫기">×</button>
       </header>
+      ${right === 'owned' && workSelection && html`<${ManagerWorkDetail} key=${[workSelection.thread,workSelection.work.node,workSelection.work.id,workSelection.incarnation].join('/')}
+        selection=${workSelection} />`}
       ${right === 'session' && html`<${SessionHubDetail} data=${data} selection=${selection}
         revisionMismatch=${revisionMismatch} onAsk=${(key, rev) =>
           focusAssistant(`이 세션 [[session:${key}@${rev}]] 지금 상태와 원래 목적 알려줘`)} />`}

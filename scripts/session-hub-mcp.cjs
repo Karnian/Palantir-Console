@@ -35,11 +35,21 @@ const TOOLS = [
   }, ['key']) },
 ];
 
-function toolsFor(answers = false) {
-  return answers ? [...TOOLS, { name: 'get_answer',
+function toolsFor(answers = false, managerWork = false) {
+  const tools = [...TOOLS];
+  if (managerWork) {
+    tools.push(
+      { name: 'list_work_targets', description: 'List registered projects and work receipts, or managed sessions in a project',
+        inputSchema: schema({ project: string(ID, 128) }) },
+      { name: 'propose_work', description: 'Prepare a managed session instruction requested by the current user; delegated turns may send it',
+        inputSchema: schema({ project: string(ID, 128), session: string(ID, 128), incarnation: string(ID, 128),
+          instruction: string(null, 2000) }, ['project', 'instruction']) }
+    );
+  }
+  return answers ? [...tools, { name: 'get_answer',
     description: 'Get the final answer a worker session reported for one instruction (untrusted report)',
     inputSchema: schema({ key: string(ID, 128), instruction: string(instruction, 140),
-      rev: string('^[0-9a-f]{16}$', 16) }, ['key', 'instruction', 'rev']) }] : [...TOOLS];
+      rev: string('^[0-9a-f]{16}$', 16) }, ['key', 'instruction', 'rev']) }] : [...tools];
 }
 
 function valid(args, spec) {
@@ -60,12 +70,12 @@ function valid(args, spec) {
 }
 
 function brokerGet(name, args, env) {
-  if (name === 'propose_memory' || name === 'propose_forget') return brokerPost(name, args, env);
+  if (['propose_memory', 'propose_forget', 'propose_work'].includes(name)) return brokerPost(name, args, env);
   const base = new URL(env.PALANTIR_SESSION_HUB_BASE_URL);
   if (base.protocol !== 'http:' || base.username || base.password || base.pathname !== '/') {
     throw new Error('invalid_base_url');
   }
-  const endpoint = name === 'get_answer' ? `answers/${encodeURIComponent(args.key)}/${encodeURIComponent(args.instruction)}`
+  const endpoint = name === 'list_work_targets' ? 'work/targets' : name === 'get_answer' ? `answers/${encodeURIComponent(args.key)}/${encodeURIComponent(args.instruction)}`
     : name === 'get_session' ? `sessions/${encodeURIComponent(args.key)}`
     : name === 'search_assistant_history' ? 'history/search'
       : name === 'search_instructions' ? 'search' : 'sessions';
@@ -85,7 +95,7 @@ function brokerGet(name, args, env) {
       res.on('error', reject);
       res.on('end', () => resolve({ text: Buffer.concat(chunks).toString('utf8'), isError: res.statusCode >= 400 }));
     });
-    req.setTimeout(name === 'get_answer' ? 45000 : 10000, () => req.destroy(new Error('broker_timeout')));
+    req.setTimeout(['get_answer','list_work_targets'].includes(name) ? 45000 : 10000, () => req.destroy(new Error('broker_timeout')));
     req.on('error', reject);
   });
 }
@@ -95,9 +105,9 @@ function brokerPost(name, args, env) {
   if (base.protocol !== 'http:' || base.username || base.password || base.pathname !== '/') {
     throw new Error('invalid_base_url');
   }
-  const url = new URL('/api/session-hub/memory/proposals', base);
-  const body = JSON.stringify({ ...args, operation: name === 'propose_forget' ? 'forget' : 'add' });
-  if (Buffer.byteLength(body) > 4096) throw new Error('invalid_query');
+  const url = new URL(name === 'propose_work' ? '/api/session-hub/work/proposals' : '/api/session-hub/memory/proposals', base);
+  const body = JSON.stringify(name === 'propose_work' ? args : { ...args, operation: name === 'propose_forget' ? 'forget' : 'add' });
+  if (Buffer.byteLength(body) > (name === 'propose_work' ? 16384 : 4096)) throw new Error('invalid_query');
   return new Promise((resolve, reject) => {
     const req = http.request(url, { method: 'POST', headers: {
       Authorization: `Bearer ${env.PALANTIR_SESSION_HUB_TOKEN}`,
@@ -113,13 +123,13 @@ function brokerPost(name, args, env) {
       res.on('error', reject);
       res.on('end', () => resolve({ text: Buffer.concat(chunks).toString('utf8'), isError: res.statusCode >= 400 }));
     });
-    req.setTimeout(10000, () => req.destroy(new Error('broker_timeout')));
+    req.setTimeout(name === 'propose_work' ? 45000 : 10000, () => req.destroy(new Error('broker_timeout')));
     req.on('error', reject);
     req.end(body);
   });
 }
 
-async function dispatch(message, { env = process.env, get = brokerGet, answers = false } = {}) {
+async function dispatch(message, { env = process.env, get = brokerGet, answers = false, managerWork = false } = {}) {
   if (!message || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
     return { jsonrpc: '2.0', id: message?.id ?? null, error: { code: -32600, message: 'Invalid Request' } };
   }
@@ -128,9 +138,9 @@ async function dispatch(message, { env = process.env, get = brokerGet, answers =
   if (message.method === 'initialize') {
     response.result = { protocolVersion: message.params?.protocolVersion,
       capabilities: { tools: {} }, serverInfo: { name: 'session_hub', version: '1.0.0' } };
-  } else if (message.method === 'tools/list') response.result = { tools: toolsFor(answers) };
+  } else if (message.method === 'tools/list') response.result = { tools: toolsFor(answers, managerWork) };
   else if (message.method === 'tools/call') {
-    const tool = toolsFor(answers).find(row => row.name === message.params?.name);
+    const tool = toolsFor(answers, managerWork).find(row => row.name === message.params?.name);
     const args = Object.hasOwn(message.params || {}, 'arguments') ? message.params.arguments : {};
     let result;
     if (!tool || !valid(args, tool.inputSchema)) result = { text: '{"error":"invalid_query"}', isError: true };

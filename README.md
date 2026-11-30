@@ -7,8 +7,15 @@
 > **Direction (revised 2026-10-20, [direction brief](docs/specs/instruction-centric-direction-brief.md) §0.2)**
 > - Sessions started elsewhere (a terminal, Orca, ...) are **observed only**. Palantir does not send them instructions. Observation moves to the vendors' official hooks in SH2–SH3.
 > - **Orca is an optional integration and is off by default.** The core paths (observing sessions, status, instructions) work without Orca installed.
-> - **Available today**: observing sessions by reading each machine's Claude Code and Codex transcripts, and querying them from chat (session assistant). Not built yet: the session host that launches sessions and takes instructions from chat (SH1), and hooks collection (SH2–SH3). The order is SH0–SH5 in brief §0.2.10.
+> - The Manager can inspect Claude Code and Codex transcripts. With work delegation enabled it can also send instructions to owned Claude sessions in registered projects on connected nodes.
 > - The 3-tier delegation below (Top → Operator → Worker) is **dormant**. The code stays and is not deleted, but no new features go into it.
+
+## Delegate across devices
+
+In an active authenticated session hub, set `PALANTIR_MANAGER_WORK=1` and restart the console. Send a message to review a proposal or use **작업 맡기기** to deliver an instruction to a matching owned session. For a new session, review its project settings and start it from the card. If startup takes longer, continue from the ready card. Use **관리 세션** to browse registered projects, open a session, or send a follow-up. The Manager thread retains each instruction, receipt, pending decision and correlated result.
+
+Install the same release and lockfile dependencies on each SSH execution node. Register its project directory within its Fleet exposed roots. Set the node's `node_prefix` to its Node binary directory when needed for noninteractive SSH. Configure `PALANTIR_MANAGER_PEERS` on the console with Fleet node IDs and remote absolute bridge paths, for example `{"ocr1":"/opt/palantir_console/scripts/manager-peer.cjs"}`. Each host uses its own `runtime/session-host` and verified Claude Max login. The owned host supports the pinned macOS arm64 and Linux x64 glibc binaries. External Claude and Codex transcripts remain available in the observed sessions list.
+
 
 ```
 Main Manager (Top)          ← oversees all projects and Operators

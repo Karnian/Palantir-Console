@@ -25,17 +25,20 @@ const PRIVATE_BYTES = 1024 * 1024;
 const LINE_LIMIT = 1024 * 1024;
 const repoRoot = path.resolve(__dirname, '../..');
 
-function sessionHubArgv(configPath, { answers = false } = {}) {
+function sessionHubArgv(configPath, { answers = false, managerWork = false } = {}) {
+  const tools = [...TOOL_NAMES, ...(answers ? ['get_answer'] : []),
+    ...(managerWork ? ['list_work_targets', 'propose_work'] : [])];
   return ['--print', '--output-format', 'stream-json', '--input-format', 'stream-json', '--verbose',
     '--include-hook-events', '--tools', '', '--setting-sources', '', '--settings', '{"disableAllHooks":true}',
     '--disable-slash-commands', '--strict-mcp-config', '--mcp-config', configPath, '--allowedTools',
-    [...TOOL_NAMES, ...(answers ? ['get_answer'] : [])].map(name => `mcp__session_hub__${name}`).join(','),
+    tools.map(name => `mcp__session_hub__${name}`).join(','),
     '--permission-mode', 'default',
-    '--append-system-prompt', sessionHubPrompt(answers)];
+    '--append-system-prompt', sessionHubPrompt(answers, managerWork)];
 }
 
 function createSessionHubService(options = {}) {
   const answers = options.answers === true;
+  const managerWork = options.managerWork === true;
   const io = options.fs || fsp;
   const env = options.env || process.env;
   const home = options.home || env.HOME || os.homedir();
@@ -128,7 +131,7 @@ function createSessionHubService(options = {}) {
     if (!turn || turn.generation !== generation || turn.user.thread_id !== boundThread) {
       throw fail('turn_not_active');
     }
-    return Object.freeze({ generation, thread_id: boundThread, turn_id: turn.user.turn_id, token });
+    return Object.freeze({ generation, thread_id: boundThread, turn_id: turn.user.turn_id, ...(managerWork ? { delegate: turn.delegate === true } : {}), token });
   }
   function currentScope(handle) {
     if (!handle || typeof handle !== 'object' || !token || state !== 'running' || !turn
@@ -195,7 +198,7 @@ function createSessionHubService(options = {}) {
       catch (err) { storageFailed(err); }
     }
     return { state, epoch, version, generation, error, disabled, turnInProgress: !!turn,
-      promptVersion: sessionHubPromptVersion(answers), thread_id: activeThread,
+      ...(managerWork ? { manager_work: true } : {}), promptVersion: sessionHubPromptVersion(answers, managerWork), thread_id: activeThread,
       transcripts_remaining: transcriptsRemaining, messages: cachedMessages, memory: memoryState };
   }
   function publish() {
@@ -372,7 +375,7 @@ function createSessionHubService(options = {}) {
           socket.setTimeout(0);
           options.onMcpProcess?.({ pid: hello.pid, pgid: Number(actual), kind: 'mcp' });
           socket.write(`${JSON.stringify({ PALANTIR_SESSION_HUB_TOKEN: token,
-            PALANTIR_SESSION_HUB_BASE_URL: getBaseUrl(), answers })}\n`);
+            PALANTIR_SESSION_HUB_BASE_URL: getBaseUrl(), answers, ...(managerWork ? { managerWork } : {}) })}\n`);
           // Keep this one connection as MCP liveness evidence; close only the listener to forbid reconnection.
           socketServer.close(() => {});
         }).catch(() => {
@@ -527,7 +530,7 @@ function createSessionHubService(options = {}) {
       if (state !== 'starting' || gen !== generation) return snapshot();
       const binary = resolveBinary();
       if (!binary.executable) throw fail('session_hub_binary_unavailable', 503);
-      const argv = sessionHubArgv(configPath, { answers });
+      const argv = sessionHubArgv(configPath, { answers, managerWork });
       const spawnOptions = { detached: true, cwd, env: spawnEnv() };
       token = crypto.randomBytes(32).toString('hex');
       guard({ command: binary.path, source: 'session-hub' });
@@ -604,7 +607,7 @@ function createSessionHubService(options = {}) {
       if (permanent || state !== 'running') throw fail('session_hub_not_running');
       const reserved = store.reserve(payload);
       const gen = generation;
-      turn = { ...reserved, generation: gen, raw: '', content: '', lastCommit: Date.now() - 2000 };
+      turn = { ...reserved, delegate: managerWork && payload.delegate === true, generation: gen, raw: '', content: '', lastCommit: Date.now() - 2000 };
       partialTimer = setInterval(() => {
         if (live(gen) && turn?.generation === gen) persistPartial();
       }, 2000);

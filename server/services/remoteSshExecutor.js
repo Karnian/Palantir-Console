@@ -2328,6 +2328,23 @@ function createRemoteSshNodeExecutor(node, {
   return {
     exec,
     spawnInteractive,
+    async managerWork(bridge, request) {
+      // bridge is supplied only by operator configuration, never by the browser or model.
+      if (!path.posix.isAbsolute(bridge) || /[\0\r\n]/.test(bridge)) throw new Error('invalid_peer');
+      const canonical = (await assertWithinRoots(request.directory)).canonical;
+      if (canonical !== request.directory) throw new Error('project_binding_changed');
+      const runtime = await resolveNodeRuntime();
+      const cleanBootEnv = WRAPPER_NODE_BOOT_ENV_KEYS.map(key => `${key}=''`).join(' ');
+      const result = await runRemoteScript(`${cleanBootEnv} exec ${shq(runtime)} ${shq(bridge)}`, {
+        input: JSON.stringify(request), timeoutMs: 15000, maxBuffer: 256 * 1024,
+      });
+      if (result.code !== 0) throw new Error('peer_unavailable');
+      const envelope = JSON.parse(result.stdout);
+      if (envelope.error || !Object.hasOwn(envelope, 'value')) {
+        throw Object.assign(new Error('peer_request_failed'), { code: envelope.error || 'peer_unavailable' });
+      }
+      return envelope.value;
+    },
     readClaudeOAuthUsage,
     readClaudeVersion,
     spawnWorker,

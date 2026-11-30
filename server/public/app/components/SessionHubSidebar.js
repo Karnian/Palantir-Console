@@ -49,7 +49,7 @@ export function sessionGroups(cards, grouping, now = Date.now()) {
       || a.key.localeCompare(b.key)),
   }));
 }
-export function SessionHubSidebar({ data, projects = [], onAssistant, onConversation, onWork, onOpenSession,
+export function SessionHubSidebar({ data, projects = [], inventory, onAssistant, onConversation, onWork, onOpenSession,
   revisionMismatch = false, activeItem = 'assistant' }) {
   const { load, cards, loading, error, now, reload } = data;
   const [query, setQuery] = useState('');
@@ -85,6 +85,7 @@ export function SessionHubSidebar({ data, projects = [], onAssistant, onConversa
     <div class="session-hub-sidebar-body">
       <button class="ghost session-hub-nav" type="button" aria-current=${activeItem === 'assistant' ? 'page' : null}
         onClick=${onAssistant}>◆ 매니저</button>
+      ${inventory}
       <button class="ghost session-hub-group-title" type="button" aria-expanded=${palantir}
         onClick=${() => { setPalantir(!palantir); writePreference(PALANTIR_KEY, palantir ? 'closed' : 'open'); }}>
         실행 관리 ${palantir ? '▾' : '▸'}</button>

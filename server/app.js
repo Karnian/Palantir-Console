@@ -1211,6 +1211,7 @@ function createApp(options = {}) {
   const dbPath = options.dbPath || process.env.PALANTIR_DB || path.join(__dirname, 'palantir.db');
   const { db, migrate, close: closeDb } = createDatabase(dbPath);
   migrate();
+  const managerWorkEnabled = options.managerWorkEnabled ?? process.env.PALANTIR_MANAGER_WORK === '1';
   const sessionHubService = sessionHubActive ? createSessionHubService({
     baseUrl: () => {
       const address = lastServer?.address();
@@ -1219,7 +1220,7 @@ function createApp(options = {}) {
       return `http://${host.includes(':') ? `[${host}]` : host}:${address.port}`;
     },
     ...options.sessionHubServiceOptions,
-    answers: sessionHubAnswers,
+    answers: sessionHubAnswers, managerWork: managerWorkEnabled,
     store: options.sessionHubServiceOptions?.store || createAssistantStore(db),
     ...(options.sessionHubManagedPaths ? { managedPaths: options.sessionHubManagedPaths } : {}),
     ...(options.sessionHubResolveClaudeBinary ? { resolveBinary: options.sessionHubResolveClaudeBinary } : {}),
@@ -1965,6 +1966,13 @@ function createApp(options = {}) {
   app.use('/api/owned-sessions', createOwnedSessionsRouter({ service: ownedSessionService }));
   app.use('/api/session-hub/snapshots', createSnapshotRefreshRouter({ service: snapshotRefreshService }));
   if (sessionHubService) {
+    if (managerWorkEnabled) {
+      const { createManagerWork } = require('./services/managerWork');
+      const { createManagerWorkRouter } = require('./routes/managerWork');
+      const peers = options.managerWorkPeers ?? JSON.parse(process.env.PALANTIR_MANAGER_PEERS || '{}');
+      const work = createManagerWork({ db, nodeService, owned: ownedSessionService, peers });
+      app.use('/api/session-hub/work', createManagerWorkRouter({ work, hub: sessionHubService }));
+    }
     app.use('/api/session-hub/chat', createSessionHubChatRouter({ service: sessionHubService }));
     app.use('/api/session-hub/memory', createSessionHubMemoryRouter({
       memory: assistantMemory, service: sessionHubService, provider: sessionHubTokenProvider,

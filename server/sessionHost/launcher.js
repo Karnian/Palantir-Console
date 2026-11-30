@@ -154,7 +154,7 @@ function createClient({ runtimeDir, timeoutMs = 2000, onDisconnect = () => {} })
     snapshot: session_id => request('snapshot', { session_id }),
     transcript: (session_id, before_seq, limit = 50) => request('transcript', { session_id, before_seq, limit }),
     chunk: (session_id, source, id_or_seq, offset = 0) => request('chunk', { session_id, source, id_or_seq, offset }),
-    list: () => request('list', {}),
+    list: cwd => request('list', cwd === undefined ? {} : { cwd }),
     settingsPreview: cwd => request('settings_preview', { cwd }),
     eventsSince: (seq, options = {}) => request('events_since', { seq,
       ...(options.maxBytes !== undefined ? { max_bytes: options.maxBytes } : {}) }),

@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
 const launcher = require('../sessionHost/launcher');
-const { createPsIdentityProbe } = require('../sessionHost/psIdentity');
+const { createPlatformIdentityProbe } = require('../sessionHost/psIdentity');
 const { isWithinRoot } = require('../utils/pathGuard');
 const POLL_MS = 500;
 const MAX_BODY_BYTES = 512 * 1024;
@@ -32,7 +32,7 @@ function validateCwd(cwd) {
     return real;
   } catch { throw failure('invalid_cwd'); }
 }
-function lockStatus(runtimeDir, identityProbe = createPsIdentityProbe()) {
+function lockStatus(runtimeDir, identityProbe = createPlatformIdentityProbe()) {
   const file = path.join(runtimeDir, 'host.lock');
   if (!fs.existsSync(file)) return { held: false };
   let db;
@@ -176,7 +176,7 @@ function createOwnedSessionService({ runtimeDir = path.resolve(process.cwd(), 'r
   function observe(result) {
     const session = result.state?.session;
     if (session && ['deleting', 'deleted'].includes(session.state)) purgeSession(session.id);
-    if (result.sessions) {
+    if (result.sessions && !result.project_scope) {
       const visible = new Set(result.sessions.map(row => row.id));
       for (const row of result.sessions) if (['deleting', 'deleted'].includes(row.state)) purgeSession(row.id);
       for (const entry of [...cache.values()]) if (entry.sessionId && !visible.has(entry.sessionId)) purgeSession(entry.sessionId);
@@ -295,7 +295,8 @@ function createOwnedSessionService({ runtimeDir = path.resolve(process.cwd(), 'r
       try { await writable(true, true); return { host: 'running', host_boot_id: bootId }; }
       catch (error) { return unavailable('list', error); }
     },
-    list: () => read('list', host => host.list()),
+    list: cwd => cwd === undefined ? read('list', host => host.list()) :
+      read('project-list:' + validateCwd(cwd), async host => ({ ...await host.list(cwd), project_scope: true })),
     snapshot: id => read(`snapshot:${id}`, host => host.snapshot(id)),
     transcript: (id, before, limit) => read(`transcript:${id}`, host => host.transcript(id, before, limit)),
     async chunk(sessionId, source, ref, offset) {

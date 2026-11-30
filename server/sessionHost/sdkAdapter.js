@@ -10,12 +10,14 @@ const { validateDecision } = require('./decisionValidation');
 const { assertSpawnAllowed } = require('../utils/spawnGuard');
 const { checkSpawnOptionsSync } = require('./argvCheck');
 const { buildChildEnv, assertChildEnv } = require('./spawnEnv');
-const { createPsIdentityProbe } = require('./psIdentity');
+const { createPlatformIdentityProbe } = require('./psIdentity');
 
 function failure(code) {
   return Object.assign(new Error(code), { code });
 }
 function bundledExecutable() {
+  if (!(process.platform === 'darwin' && process.arch === 'arm64') &&
+      !(process.platform === 'linux' && process.arch === 'x64')) throw failure('unsupported_host_platform');
   return require.resolve(`${pin.executablePackage}/claude`);
 }
 function inputQueue() {
@@ -44,7 +46,7 @@ function inputFingerprint(input) {
   return createHash('sha256').update(canonical).digest('hex');
 }
 function createSdkAdapter({ sdk, executablePath = bundledExecutable(), executableSha256 = pin.cliSha256,
-  cliVersion = pin.cliVersion, baseEnv = process.env, identityProbe = createPsIdentityProbe({ pinnedPath: executablePath }),
+  cliVersion = pin.cliVersion, baseEnv = process.env, identityProbe = createPlatformIdentityProbe({ pinnedPath: executablePath }),
   hashFileSync, spawn = childProcess.spawn, extraArgs, testHooks = {} } = {}) {
   const envSnapshot = Object.freeze(Object.assign(Object.create(null), baseEnv));
   const fixedHome = envSnapshot.HOME;
@@ -97,7 +99,8 @@ function createSdkAdapter({ sdk, executablePath = bundledExecutable(), executabl
     } else if (message.type === 'result') {
       emit(id, 'result', {
         user_message_uuids: Array.isArray(message.user_message_uuids) ? message.user_message_uuids : [],
-        is_error: message.is_error, subtype: message.subtype
+        is_error: message.is_error, subtype: message.subtype,
+        ...(typeof message.result === 'string' ? { result_preview: message.result.slice(0, 800) } : {})
       });
     } else if (message.type === 'rate_limit_event') {
       emit(id, 'rate_limit', { rate_limit_info: message.rate_limit_info });

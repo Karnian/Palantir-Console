@@ -1,0 +1,456 @@
+'use strict';
+const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
+const { createHash, randomUUID } = require('node:crypto');
+const { managerHostCall, error } = require('./managerWorkHost');
+const { validateCwd } = require('./ownedSessionService');
+const { redactSecrets } = require('./memorySanitize');
+const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const { initializationDeadlineMs } = require('../sessionHost/pin');
+const terminal = new Set(['finished', 'failed']);
+function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.now }) {
+  if (
+    !peers ||
+    typeof peers !== 'object' ||
+    Array.isArray(peers) ||
+    Object.entries(peers).some(
+      ([id, script]) =>
+        id === 'local' ||
+        !/^[A-Za-z0-9:_-]{1,128}$/.test(id) ||
+        typeof script !== 'string' ||
+        !path.posix.isAbsolute(script) ||
+        /[\x00-\x1f\x7f]/.test(script)
+    )
+  ) {
+    throw error('invalid_manager_peers', 400);
+  }
+  // Start the host's receipt TTL on first submission, even for a proposal reviewed days later.
+  function requestKey(row, step, create = false) {
+    const name = JSON.stringify(step);
+    if (create) {
+      db.prepare(
+        'INSERT INTO manager_work_requests(work_id,step,request_key) VALUES(?,?,?) ON CONFLICT(work_id,step) DO NOTHING'
+      ).run(row.id, name, `rk_${clock()}_${hash([row.id, step]).slice(0, 32)}`);
+    }
+    const request = db
+      .prepare('SELECT request_key FROM manager_work_requests WHERE work_id=? AND step=?')
+      .get(row.id, name);
+    if (!request) throw error('receipt_unavailable');
+    return request.request_key;
+  }
+  const catalog = db.prepare(`SELECT p.id, p.name, p.directory, n.id AS node, n.name AS machine, n.kind,
+    n.ssh_host, n.ssh_user, n.ssh_port, n.exposed_roots, n.node_prefix, n.cordoned, n.reachable, n.last_heartbeat_at, n.can_execute, n.files_only
+    FROM projects p JOIN nodes n ON n.id=coalesce(p.node_id,'local') WHERE p.directory IS NOT NULL ORDER BY p.name,p.id`);
+  const get = (id) => db.prepare('SELECT * FROM manager_work WHERE id=?').get(id);
+  const list = (thread) =>
+    db
+      .prepare('SELECT * FROM manager_work WHERE thread_id=? ORDER BY created_at DESC,rowid DESC LIMIT 100')
+      .all(thread);
+  const active = (thread) => {
+    if (
+      thread !==
+      db
+        .prepare(
+          'SELECT t.id AS thread_id FROM assistant_active_thread a JOIN assistant_threads t ON t.id=a.thread_id WHERE singleton=1 AND t.deleting=0 AND t.archived_at IS NULL'
+        )
+        .get()?.thread_id
+    )
+      throw error('thread_not_active');
+  };
+  const allowed = (p) =>
+    p.can_execute &&
+    !p.files_only &&
+    (p.node === 'local' || (p.kind === 'ssh' && Object.hasOwn(peers, p.node)));
+  const targets = () =>
+    catalog
+      .all()
+      .filter(allowed)
+      .map((p) => ({
+        project: p.id,
+        name: p.name,
+        directory: p.directory,
+        node: p.node,
+        machine: p.machine,
+        cordoned: !!p.cordoned,
+      }));
+  function projectBinding(p, directory) {
+    return hash([
+      p.node,
+      p.ssh_host,
+      p.ssh_user,
+      p.ssh_port,
+      p.exposed_roots,
+      p.node_prefix,
+      peers[p.node],
+      p.directory,
+      directory,
+    ]);
+  }
+  async function resolve(project) {
+    const p = catalog.all().find((p) => p.id === project);
+    if (!p || !allowed(p)) throw error('project_unavailable', 404);
+    const executor = p.node === 'local' ? null : nodeService.pickExecutor(p.node);
+    const directory = executor ? await executor.assertWithinRoots(p.directory) : validateCwd(p.directory);
+    const binding = projectBinding(p, directory);
+    return {
+      p,
+      directory,
+      binding,
+      call: (data) =>
+        executor
+          ? executor.managerWork(peers[p.node], { ...data, directory })
+          : managerHostCall(owned, { ...data, directory }),
+    };
+  }
+  async function bound(row) {
+    const endpoint = await resolve(row.project_id);
+    if (endpoint.binding !== row.binding) throw error('project_binding_changed');
+    return endpoint;
+  }
+  async function sessions(project) {
+    const endpoint = await resolve(project);
+    return { binding: endpoint.binding, sessions: await endpoint.call({ op: 'sessions' }) };
+  }
+  function proposal(handle, endpoint, spec) {
+    active(handle.thread_id);
+    const target = hash([endpoint.binding, spec.project, spec.session || null, spec.incarnation || null]);
+    if (handle.turn_id.startsWith('direct-')) {
+      const previous = db
+        .prepare('SELECT * FROM manager_work WHERE thread_id=? AND turn_id=?')
+        .get(handle.thread_id, handle.turn_id);
+      if (previous && (previous.target !== target || previous.instruction !== spec.instruction))
+        throw error('request_conflict');
+    }
+    const existing = db
+      .prepare('SELECT * FROM manager_work WHERE thread_id=? AND turn_id=? AND target=? AND instruction=?')
+      .get(handle.thread_id, handle.turn_id, target, spec.instruction);
+    if (existing) return existing;
+    if (
+      db
+        .prepare('SELECT count(*) AS n FROM manager_work WHERE thread_id=? AND turn_id=?')
+        .get(handle.thread_id, handle.turn_id).n >= 12
+    )
+      throw error('proposal_limit', 429);
+    const id = randomUUID();
+    db.prepare(
+      `INSERT INTO manager_work (id,thread_id,turn_id,project_id,node_id,binding,directory,project_name,node_name,
+      target,session_id,incarnation_id,instruction,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+    ).run(
+      id,
+      handle.thread_id,
+      handle.turn_id,
+      spec.project,
+      endpoint.p.node,
+      endpoint.binding,
+      endpoint.directory,
+      endpoint.p.name,
+      endpoint.p.machine,
+      target,
+      spec.session || null,
+      spec.incarnation || null,
+      spec.instruction,
+      clock()
+    );
+    return get(id);
+  }
+  async function propose(handle, spec, recheck, listedBinding) {
+    if (
+      typeof spec?.instruction !== 'string' ||
+      !spec.instruction.trim() ||
+      Buffer.byteLength(spec.instruction) > 8000 ||
+      !!spec.session !== !!spec.incarnation
+    )
+      throw error('invalid_request', 400);
+    const endpoint = await resolve(spec.project);
+    if (listedBinding !== endpoint.binding) throw error('project_binding_changed');
+    if (spec.session) {
+      const rows = await endpoint.call({ op: 'sessions' });
+      if (
+        !rows.some(
+          (s) => s.session === spec.session && s.incarnation === spec.incarnation && s.state === 'alive'
+        )
+      )
+        throw error('target_changed');
+    }
+    recheck();
+    return proposal(handle, endpoint, spec);
+  }
+  const update = (row, stage, outcome = null, summary = null) => {
+    const changed = db
+      .prepare('UPDATE manager_work SET stage=?,outcome=?,summary=? WHERE id=? AND stage=?')
+      .run(stage, outcome, summary, row.id, row.stage);
+    if (!changed.changes) throw error('work_changed');
+    return get(row.id);
+  };
+  function absorb(row, phase, receipt) {
+    if (!receipt) return row;
+    if (receipt.deleted) return update(row, 'failed', 'deleted');
+    if (receipt.session && row.session_id && receipt.session !== row.session_id)
+      throw error('target_changed');
+    if (
+      ['failed', 'rejected', 'blocked', 'deleted', 'abandoned', 'cancelled', 'expired'].includes(
+        receipt.state
+      )
+    )
+      return update(row, 'failed', receipt.reason || receipt.state);
+    if (phase === 'start') {
+      if (receipt.state === 'done' && receipt.session && receipt.incarnation) {
+        const change = db
+          .prepare(
+            "UPDATE manager_work SET stage='ready', session_id=?, incarnation_id=? WHERE id=? AND stage='starting'"
+          )
+          .run(receipt.session, receipt.incarnation, row.id);
+        if (!change.changes) throw error('work_changed');
+        return get(row.id);
+      }
+      return row;
+    }
+    if (receipt.incarnation && receipt.incarnation !== row.incarnation_id) throw error('target_changed');
+    if (receipt.outcome || receipt.state === 'completed') {
+      return update(
+        row,
+        receipt.outcome === 'errored' ? 'failed' : 'finished',
+        receipt.outcome || receipt.state,
+        receipt.summary ? redactSecrets(receipt.summary).text : null
+      );
+    }
+    return update(row, 'delivered', receipt.state);
+  }
+  const locks = new Map();
+  async function locked(id, operation) {
+    const previous = locks.get(id);
+    const work = (previous ? previous.catch(() => {}) : Promise.resolve()).then(operation);
+    locks.set(id, work);
+    try {
+      return await work;
+    } finally {
+      if (locks.get(id) === work) locks.delete(id);
+    }
+  }
+  function rowFor(thread, id) {
+    const row = get(id);
+    if (!row || row.thread_id !== thread) throw error('work_not_found', 404);
+    return row;
+  }
+  const inspections = new Map();
+  async function inspect(thread, id) {
+    rowFor(thread, id);
+    if (inspections.has(id)) return inspections.get(id);
+    const reading = readStatus(thread, id);
+    inspections.set(id, reading);
+    try {
+      return await reading;
+    } finally {
+      inspections.delete(id);
+    }
+  }
+  async function readStatus(thread, id) {
+    return locked(id, async () => {
+      let row = rowFor(thread, id);
+      if (
+        !['starting', 'sending', 'delivered'].includes(row.stage) &&
+        !(row.stage === 'finished' && row.outcome === 'outcome_unknown' && !row.summary)
+      )
+        return { work: row };
+      const endpoint = await bound(row);
+      const phase = row.stage === 'starting' ? 'start' : 'prompt';
+      const key = requestKey(row, phase);
+      const receipt = await endpoint.call({ op: 'lookup', key });
+      row = absorb(row, phase, receipt);
+      if (row.stage !== 'delivered' || !receipt) return { work: row, unconfirmed: !receipt };
+      const info = await endpoint.call({
+        op: 'detail',
+        session: row.session_id,
+        incarnation: row.incarnation_id,
+        key,
+      });
+      return { work: absorb(row, 'prompt', info.receipt), questions: info.questions };
+    });
+  }
+  async function preview(thread, id) {
+    const row = rowFor(thread, id);
+    active(thread);
+    if (row.session_id || !['proposed', 'starting'].includes(row.stage)) throw error('invalid_stage');
+    const endpoint = await bound(row);
+    const settings = await endpoint.call({ op: 'preview' });
+    return { settings, confirmation: settings.ok ? hash([id, endpoint.binding, settings]) : null };
+  }
+  async function execute(thread, id, confirmation, checkTurn = () => {}) {
+    return locked(id, async () => {
+      let row = rowFor(thread, id);
+      active(thread);
+      if (terminal.has(row.stage) || row.stage === 'delivered') return { work: row };
+      const endpoint = await bound(row);
+      if (endpoint.p.cordoned) throw error('node_cordoned');
+      function checkAdmission() {
+        active(thread);
+        checkTurn();
+        const p = catalog.all().find((item) => item.id === row.project_id);
+        if (!p || !allowed(p) || projectBinding(p, endpoint.directory) !== row.binding)
+          throw error('project_binding_changed');
+        if (p.cordoned) throw error('node_cordoned');
+        if (p.node !== 'local' && p.last_heartbeat_at && !p.reachable) throw error('node_offline');
+      }
+      checkAdmission();
+      async function submit(command) {
+        try {
+          return await endpoint.call(command);
+        } catch (err) {
+          if (
+            ['target_changed', 'invalid_cwd', 'project_binding_changed', 'invalid_request_key'].includes(
+              err.code
+            )
+          )
+            return { acceptance: 'rejected', code: err.code };
+          // Reply loss and failure before acceptance look alike. Preserve the key for lookup.
+          return { acceptance: 'acceptance_unknown' };
+        }
+      }
+      async function sendPrompt() {
+        checkAdmission();
+        const key = requestKey(row, 'prompt', true);
+        row = update(row, 'sending');
+        const result = await submit({
+          op: 'prompt',
+          key,
+          session: row.session_id,
+          incarnation: row.incarnation_id,
+          instruction: row.instruction,
+        });
+        return result.acceptance === 'rejected'
+          ? update(row, 'failed', result.code)
+          : absorb(row, 'prompt', result.result);
+      }
+      const phase = row.session_id ? 'prompt' : 'start';
+      if (['starting', 'sending'].includes(row.stage)) {
+        const key = requestKey(row, phase);
+        const existing = await endpoint.call({ op: 'lookup', key });
+        if (existing) {
+          row = absorb(row, phase, existing);
+          return { work: row.stage === 'ready' ? await sendPrompt() : row };
+        }
+      }
+      if (phase === 'start') {
+        const settings = await endpoint.call({ op: 'preview' });
+        if (!settings.ok || hash([id, endpoint.binding, settings]) !== confirmation)
+          throw error('settings_confirmation_required');
+      }
+      if (phase === 'prompt') return { work: await sendPrompt() };
+      checkAdmission();
+      const key = requestKey(row, 'start', true);
+      row = update(row, 'starting');
+      const result = await submit({ op: 'start', key });
+      if (result.acceptance === 'rejected') return { work: update(row, 'failed', result.code) };
+      row = absorb(row, 'start', result.result);
+      const deadline = Date.now() + initializationDeadlineMs;
+      while (result.acceptance === 'accepted' && row.stage === 'starting' && Date.now() < deadline) {
+        await delay(endpoint.p.node === 'local' ? 500 : 1500);
+        row = absorb(row, 'start', await endpoint.call({ op: 'lookup', key }));
+      }
+      return { work: row.stage === 'ready' ? await sendPrompt() : row };
+    });
+  }
+  async function answer(thread, id, { question, answer, behavior }) {
+    return locked(id, async () => {
+      const row = rowFor(thread, id);
+      active(thread);
+      if (
+        !question ||
+        typeof question !== 'string' ||
+        question.length > 256 ||
+        (!['allow', 'deny'].includes(behavior) &&
+          (!answer || typeof answer !== 'object' || Array.isArray(answer)))
+      )
+        throw error('invalid_answer', 400);
+      if (row.stage !== 'delivered') throw error('invalid_stage');
+      const endpoint = await bound(row);
+      const key = requestKey(row, ['answer', question], true);
+      active(thread);
+      const result = await endpoint.call({
+        op: 'answer',
+        session: row.session_id,
+        incarnation: row.incarnation_id,
+        key,
+        promptKey: requestKey(row, 'prompt'),
+        question,
+        answer,
+        behavior,
+      });
+      if (result.acceptance === 'rejected' || result.result?.state === 'rejected')
+        throw error(result.code || result.result.reason || 'answer_rejected');
+      return result;
+    });
+  }
+  async function conversation(thread, id, before) {
+    const row = rowFor(thread, id);
+    if (!row.session_id) throw error('invalid_stage');
+    return (await bound(row)).call({
+      op: 'conversation',
+      session: row.session_id,
+      incarnation: row.incarnation_id,
+      before,
+    });
+  }
+  async function directTarget(project, { binding, session, incarnation }) {
+    const endpoint = await resolve(project);
+    if (endpoint.binding !== binding) throw error('project_binding_changed');
+    const listed = await endpoint.call({ op: 'sessions' });
+    if (
+      !listed.some(
+        (item) => item.session === session && item.incarnation === incarnation && item.state === 'alive'
+      )
+    )
+      throw error('target_changed');
+    return { project_id: project, session_id: session, incarnation_id: incarnation, binding };
+  }
+  async function directConversation(project, scope, before) {
+    const target = await directTarget(project, scope);
+    return (await bound(target)).call({
+      op: 'conversation',
+      session: target.session_id,
+      incarnation: target.incarnation_id,
+      before,
+    });
+  }
+  async function followup(thread, id, body) {
+    return sendFollowup(thread, rowFor(thread, id), body);
+  }
+  async function directFollowup(thread, project, scope, body) {
+    active(thread);
+    return sendFollowup(thread, await directTarget(project, scope), body);
+  }
+  async function sendFollowup(thread, parent, { instruction, request_id }) {
+    if (
+      !parent.session_id ||
+      typeof instruction !== 'string' ||
+      !instruction.trim() ||
+      Buffer.byteLength(instruction) > 8000 ||
+      typeof request_id !== 'string' ||
+      !/^[a-zA-Z0-9_-]{12,100}$/.test(request_id)
+    )
+      throw error('invalid_request', 400);
+    const endpoint = await bound(parent);
+    const row = proposal({ thread_id: thread, turn_id: 'direct-' + request_id }, endpoint, {
+      project: parent.project_id,
+      session: parent.session_id,
+      incarnation: parent.incarnation_id,
+      instruction,
+    });
+    return execute(thread, row.id);
+  }
+  return {
+    targets,
+    sessions,
+    directConversation,
+    directFollowup,
+    propose,
+    list,
+    inspect,
+    execute,
+    preview,
+    answer,
+    conversation,
+    followup,
+  };
+}
+module.exports = { createManagerWork };

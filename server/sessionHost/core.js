@@ -1634,12 +1634,19 @@ function createHostCore({
     });
   }
 
-  function listSessions() {
+  function listSessions(cwd) {
     return store.read(() => {
-      const sessions = getRows("SELECT id,title,cwd,state,created_at FROM owned_sessions WHERE state!='deleted'").map(session => {
+      const select = "SELECT id,title,cwd,state,created_at FROM owned_sessions WHERE state!='deleted'";
+      const rows = cwd === undefined ? getRows(select) : getRows(select + " AND cwd=? AND state='active'", cwd);
+      const sessions = rows.map(session => {
         const incarnation = getLatestIncarnation(session.id);
         return {
           ...session,
+          ...(cwd === undefined ? {} : {
+            last_instruction: getRow("SELECT substr(json_extract(body,'$'),1,180) AS excerpt FROM deliveries " +
+              "WHERE session_id=? AND kind='prompt' AND json_type(body)='text' ORDER BY rowid DESC LIMIT 1",
+              session.id)?.excerpt || null,
+          }),
           incarnation: incarnation ? {
             id: incarnation.id, state: incarnation.state, has_pid: incarnation.pid !== null, end_reason: incarnation.end_reason
           } : null,

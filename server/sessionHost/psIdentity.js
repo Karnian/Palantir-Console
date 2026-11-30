@@ -225,4 +225,8 @@ function createPsIdentityProbe({ pinnedPath, execFileSync = childProcess.execFil
     }
   };
 }
-module.exports = { createPsIdentityProbe };
+function createPlatformIdentityProbe(options) {
+  if (process.platform === 'linux') return require('./linuxIdentity').createLinuxIdentityProbe(options);
+  return createPsIdentityProbe(options);
+}
+module.exports = { createPsIdentityProbe, createPlatformIdentityProbe };

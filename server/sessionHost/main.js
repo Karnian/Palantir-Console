@@ -2,7 +2,7 @@
 const { EventEmitter } = require('node:events');
 const { startHost } = require('./hostProcess');
 const { loadSdkAdapter, bundledExecutable } = require('./sdkAdapter');
-const { createPsIdentityProbe } = require('./psIdentity');
+const { createPlatformIdentityProbe } = require('./psIdentity');
 function unavailableAdapter() {
   const unavailable = () => { throw new Error('adapter_unavailable'); };
   return { unavailable: true, events: new EventEmitter(), checkSettings: () => Promise.reject(new Error('adapter_unavailable')),
@@ -18,7 +18,7 @@ async function main() {
   let identityProbe = { findMarked: () => ({ status: 'query_failed' }), check: () => 'query_failed' };
   try {
     const executablePath = bundledExecutable();
-    identityProbe = createPsIdentityProbe({ pinnedPath: executablePath });
+    identityProbe = createPlatformIdentityProbe({ pinnedPath: executablePath });
     adapter = await loadSdkAdapter({ executablePath, identityProbe });
   } catch { /* Missing SDK or bundled executable keeps the host available for diagnostics. */ }
   await startHost({ runtimeDir: process.argv[index + 1], adapter, identityProbe });

@@ -2,6 +2,7 @@ import { h } from '../../vendor/preact.module.js';
 import { useEffect, useMemo, useRef, useState } from '../../vendor/hooks.module.js';
 import htm from '../../vendor/htm.module.js';
 import { useAssistantMemory } from '../lib/hooks/useAssistantMemory.js';
+import { ManagerWorkCards } from './ManagerWork.js';
 import { AssistantMemoryProposal } from './AssistantMemory.js';
 import { apiFetch } from '../lib/api.js';
 import { createClientMessageKey } from '../lib/clientMessageKey.js';
@@ -102,6 +103,8 @@ export function sessionToolSummary(message, panel) {
     const filters = [machine, args.provider].filter(Boolean).join(' · ');
     return `세션 목록 조회${filters ? ` · ${filters}` : ''}${page}`;
   }
+  if (name === 'list_work_targets') return args.project ? '프로젝트의 관리 세션 조회' : '프로젝트 및 작업 상태 조회';
+  if (name === 'propose_work') return '관리 세션 작업 요청';
   if (name === 'get_session') {
     const card = panel?.cards?.find(item => item.key === args.key);
     return `세션 열기: ${card ? sessionEvidenceLabel(card) : `세션 ${String(args.key || '').slice(-6)}`}`;
@@ -139,7 +142,7 @@ const messageSignature = message => JSON.stringify([
 ]);
 const statusLabels = { idle: '중지됨', starting: '시작 중', running: '조회 준비됨', closing: '중지 중',
   closed: '종료됨', error: '오류' };
-export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft }) {
+export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft, onOpenWork, onWorkContext }) {
   const [state, setState] = useState(initialState);
   const [threadList, setThreadList] = useState(null);
   const [viewedThread, setViewedThread] = useState(null);
@@ -149,6 +152,9 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
   displayThread.current = viewedThread?.id || state.thread_id;
   const readOnly = !!viewedThread;
   const thread = viewedThread?.id || state.thread_id;
+  useEffect(() => {
+    onWorkContext?.(state.manager_work ? { thread, readOnly: readOnly || !thread } : null);
+  }, [state.manager_work, thread, readOnly]);
   const windowMessages = viewedThread?.messages || state.messages;
   const proposalIds = windowMessages.filter(message => message.memory_proposal_id)
     .map(message => message.memory_proposal_id);
@@ -306,8 +312,8 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
         if (!thread || thread !== currentThread.current) {
           setError('대화가 바뀌었습니다. 다시 보내 주세요.'); return;
         }
-        if (!retry.current || retry.current.text !== body.text) {
-          retry.current = { thread_id: thread, request_id: createClientMessageKey(), text: body.text };
+        if (!retry.current || retry.current.text !== body.text || !!retry.current.delegate !== !!body.delegate) {
+          retry.current = { thread_id: thread, request_id: createClientMessageKey(), text: body.text, ...(body.delegate ? { delegate: true } : {}) };
         } else retry.current = { ...retry.current, thread_id: thread };
         body = retry.current;
       }
@@ -503,7 +509,7 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
   const disabled = busy || synchronizing || transitioning || !!state.disabled;
   const canSend = !readOnly && !disabled && (running || state.state === 'idle' || state.state.startsWith('error'))
     && !state.turnInProgress && !!text.trim();
-  const send = () => { if (canSend) action('message', { text }); };
+  const send = (delegate = false) => { if (canSend) action('message', { text, delegate }); };
   const handleKeyDown = event => {
     if (event.isComposing || composing.current || event.keyCode === 229) return;
     if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); send(); }
@@ -605,6 +611,8 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
           readOnly=${readOnly} onDecision=${memory.decide} />`)}
       ${memory.notice && html`<p class="session-hub-note" role="status">${memory.notice}</p>`}
       ${memory.error && html`<p class="session-hub-error" role="alert">${memory.error}</p>`}
+      ${state.manager_work && thread && html`<${ManagerWorkCards} key=${thread} thread=${thread}
+        readOnly=${readOnly} onOpen=${onOpenWork} version=${state.version} />`}
       <div ref=${messagesEnd} />
     </div>
     <form class="session-hub-input" onSubmit=${event => { event.preventDefault(); send(); }}>
@@ -614,6 +622,8 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
         placeholder="모든 세션에 대해 물어보세요" onInput=${event => {
           inputGeneration.current++; setText(event.target.value);
         }} />
+      ${state.manager_work && html`<button type="button" class="ghost" disabled=${!canSend}
+        onClick=${() => send(true)} title="요청과 일치하는 관리 세션에 지시를 전달합니다">작업 맡기기</button>`}
       <button type="submit" class="primary" disabled=${!canSend}>
         전송</button>
     </form>

@@ -9105,3 +9105,9 @@ input[type="date"]::-webkit-datetime-edit-day-field {
 .owned-tool-preview { line-height: 1.5; max-height: 18em; overflow: hidden; }
 .owned-tool-input { margin-top: 8px; }
 .owned-tool-input summary { cursor: pointer; padding-block: 8px; }
+.manager-work-card { margin-block: 8px; overflow-wrap: anywhere; }
+.manager-work-card pre { white-space: pre-wrap; max-height: 16em; overflow: auto; }
+.manager-work-detail { overflow: auto; min-height: 0; }
+.manager-work-detail .owned-message { white-space: pre-wrap; }
+.manager-work-inventory .session-hub-nav small { display: block; overflow-wrap: anywhere; }
+.manager-work-target { font-size: .85em; overflow-wrap: anywhere; }

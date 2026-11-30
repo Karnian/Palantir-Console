@@ -7,8 +7,24 @@
 > **방향 (2026-10-20 개정, [방향 brief](docs/specs/instruction-centric-direction-brief.md) §0.2)**
 > - 밖에서(터미널·Orca 등) 시작한 세션은 **관측만** 하고 지시하지 않는다. 관측 경로는 벤더 공식 hooks 로 옮겨 간다(SH2~SH3).
 > - **Orca 는 선택 연동이고 기본 꺼짐**이다. 세션 관측·상태·지시의 핵심 경로는 Orca 가 없어도 동작한다.
-> - **지금 되는 것**: 각 머신의 Claude Code·Codex 기록(transcript)을 읽어 세션을 관측하고, 채팅으로 조회한다(세션 비서). 아직 없는 것: 세션을 직접 띄워 채팅으로 지시하는 세션 호스트(SH1), hooks 수집(SH2~SH3). 진행 순서는 brief §0.2.10 의 SH0~SH5.
+> - 매니저는 Claude Code·Codex 기록을 조회하고, 작업 위임을 켜면 등록된 기기와 폴더의 관리형 Claude 세션에 지시를 보낸다.
 > - 아래 3계층(Top → Operator → Worker) 자동 위임은 **휴면**이다. 코드는 남아 있고 지우지 않지만 새 기능 투자는 하지 않는다.
+
+## 매니저에서 기기별 작업 맡기기
+
+세션 허브가 활성화된 콘솔에서 `PALANTIR_MANAGER_WORK=1`을 설정하고 서버를 다시 시작한다. 매니저의 **전송**으로 작업안을 검토하거나 **작업 맡기기**로 요청과 일치하는 기존 관리 세션에 바로 전달한다. 새 세션은 카드에서 기기·폴더·Claude 설정을 확인하고 시작한다. 시작 확인이 오래 걸리면 준비된 카드의 **이 세션에 전달**로 이어간다.
+
+왼쪽 **관리 세션**에서 등록된 기기·프로젝트 폴더를 선택하면 현재 실행 중인 세션을 열 수 있다. 오른쪽 상세에서 보낸 후속 지시도 현재 매니저 대화에 기록된다. 질문·권한 요청은 해당 지시 카드에서 처리한다. 연결이 끊긴 뒤에는 같은 카드로 접수 여부를 확인한다. 카드의 결과는 호스트가 그 지시와 연결한 응답이다.
+
+원격 기기에 같은 버전의 콘솔과 lockfile 의존성을 설치한다. Fleet의 SSH 실행 노드에 프로젝트 폴더를 등록하고 노출 루트에 포함한다. 비대화형 SSH에서 Node를 찾을 수 있도록 노드의 `node_prefix`에 Node 실행 파일이 있는 디렉터리를 지정한다. 콘솔의 `PALANTIR_MANAGER_PEERS`에는 Fleet 노드 ID와 원격 브리지 절대 경로를 등록한다.
+
+```dotenv
+PALANTIR_MANAGER_WORK=1
+PALANTIR_MANAGER_PEERS={"ocr1":"/opt/palantir_console/scripts/manager-peer.cjs"}
+```
+
+예시의 노드 ID와 설치 경로는 실제 등록값으로 바꾼다. 로컬과 원격 호스트는 각 설치의 `runtime/session-host`와 해당 OS 계정의 Claude 로그인을 사용한다. 관리형 실행은 macOS arm64와 Linux x64 glibc용 고정 SDK·CLI, 기본 권한 모드, 기존 Claude Max 계정 검증을 사용한다. Linux에서 재시작 복구 중 프로세스 신원을 확인할 수 없으면 상태를 미확인으로 표시한다. 터미널·Orca에서 따로 연 Claude 및 Codex 세션은 세션 목록에서 조회할 수 있다.
+
 
 ```
 Main Manager (Top)          ← 전체 프로젝트와 Operator을 총괄
