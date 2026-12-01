@@ -49,7 +49,7 @@ export function createControlClient(socketPath) {
 
 export async function shGeneration(settings, status) {
   const owned = status.services?.owned ?? status.services?.ownedSessions ?? status.owned;
-  const reported = owned?.protocol_generation ?? status.services?.protocol_generation;
+  const reported = owned?.host_protocol_generation ?? owned?.protocol_generation ?? status.services?.protocol_generation;
   if (Number.isSafeInteger(reported)) return reported;
   try {
     const capability = fs.readFileSync(path.join(settings.shRuntime, 'capability'), 'utf8').trim();

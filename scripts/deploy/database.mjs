@@ -1,8 +1,9 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { DatabaseSync, backup } from 'node:sqlite';
-import { fail, syncDirectory, syncFile } from './common.mjs';
+import { DeployError, fail, syncDirectory, syncFile } from './common.mjs';
 
 export function acquireLock(file, busyCode, { owner = false } = {}) {
   let db;
@@ -45,9 +46,10 @@ export function planReleaseMigrations(release, file) {
   try {
     const Database = require('better-sqlite3');
     const directory = path.join(release, 'server/db/migrations');
-    const files = fs.readdirSync(directory).filter(name => name.endsWith('.sql')).sort().map(name => ({
-      file: name, version: Number.parseInt(name, 10), sql: fs.readFileSync(path.join(directory, name), 'utf8'),
-    }));
+    const files = fs.readdirSync(directory).filter(name => name.endsWith('.sql')).sort().map(file => {
+      const sql = fs.readFileSync(path.join(directory, file), 'utf8');
+      return { file, version: Number.parseInt(file, 10), sql, checksum: createHash('sha256').update(sql).digest('hex') };
+    });
     db = new Database(canonicalDb(file), { readonly: true, fileMustExist: true });
     const plan = planMigrations(db, files);
     const fields = ['pending', 'missing', 'checksumMismatch', 'checksumNull'];
@@ -56,7 +58,7 @@ export function planReleaseMigrations(release, file) {
       fail(`migration_plan_not_empty (${fields.map(key => `${key}=${plan[key].length}`).join(', ')})`);
     }
   } catch (error) {
-    if (error.constructor.name === 'DeployError') throw error;
+    if (error instanceof DeployError) throw error;
     fail('migration_check_unavailable');
   } finally { db?.close(); }
 }

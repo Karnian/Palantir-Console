@@ -190,7 +190,7 @@ systemctl --user show -p MainPID -p ControlGroup palantir-console.service palant
 
 `Linger=yes`, 앱과 SH1의 `MainPID`가 각각 0보다 큰 값, 서로 다른 `ControlGroup`, 앱의 후보 SHA·`accepting`·`ready`를 확인한다. tailnet 클라이언트에서 공개 health의 동일 SHA·boot ID와 `listenMode=socket`을 확인한다.
 
-**구 unit 복원.** 첫 전환이 admit 전에 실패하면 먼저 `"$node" "$tool" recover`로 intent를 정리한다. DB 복원이 필요한 경우 도구가 복원을 완료했음을 확인한 뒤 다음을 실행한다. `old_units` 변수가 없으면 위에서 출력한 사본 위치를 넣는다. 앱이 이미 accepting이면 유지보수로 변경을 계획하고 이 절차를 자동으로 실행하지 않는다.
+**구 unit 복원.** 첫 전환이 실패하면 `"$node" "$tool" status`로 상태를 확인한다. intent가 남아 있으면 `recover`가 전환을 이어서 완료하거나 롤백할 수 있다. DB 복원이 필요한 경우 `first_cutover_rolled_back` 결과와 `current`가 비어 있는 것을 확인한 뒤 다음을 실행한다. `old_units` 변수가 없으면 위에서 출력한 사본 위치를 넣는다. 앱이 이미 accepting이면 유지보수로 변경을 계획한다.
 
 ```sh
 systemctl --user disable --now palantir-console.socket palantir-session-host.service

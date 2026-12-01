@@ -67,8 +67,12 @@ export async function candidateGeneration(release) {
 export async function withRelease(ctx, sha, { dryRun, noInstall, protectedSha, check }, operation) {
   const { settings, run, git, commandEnv } = ctx;
   const release = path.join(settings.releases, sha);
-  const installed = fs.existsSync(path.join(release, installedMarker));
+  const mark = path.join(release, installedMarker);
+  const existing = fs.lstatSync(release, { throwIfNoEntry: false });
+  if (existing && !existing.isDirectory()) fail('release_worktree_mismatch');
+  const installed = fs.existsSync(mark);
   if (installed) {
+    if (fs.readFileSync(mark, 'utf8').trim() !== sha) fail('release_worktree_mismatch');
     await check?.(release);
     validateProductionConfig(release, settings);
     return operation(release);
@@ -76,7 +80,7 @@ export async function withRelease(ctx, sha, { dryRun, noInstall, protectedSha, c
   if (noInstall) fail('release_not_installed');
   if (!dryRun && sha === protectedSha) fail('active_release_installation_unverified');
 
-  const scratch = fs.mkdtempSync(path.join(tmpdir(), 'palantir-deploy-'));
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), 'palantir-deploy-')));
   const target = dryRun ? path.join(scratch, sha) : release;
   let added = false;
   try {

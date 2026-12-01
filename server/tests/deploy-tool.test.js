@@ -183,6 +183,9 @@ async function fixture(t, options = {}) {
     const action = argv[1];
     if (action === 'show') {
       const name = argv.at(-1);
+      if (argv[2] === '--property=ControlGroup') {
+        return { stdout: options.sharedCgroup ? '/shared' : `/user.slice/${name}` };
+      }
       return { stdout: name === serviceUnit ? unitState : name === socketUnit ? socketState : 'inactive' };
     }
     if (action === 'reset-failed') return {};
@@ -216,6 +219,7 @@ async function fixture(t, options = {}) {
     settings, events, printed, old, release, current, switchTo, acquireLock, beforeRestart, unblock,
     setStatus(value) { status = value; },
     setUnit(value) { unitState = value; },
+    setSocket(value) { socketState = value; },
     state: () => status,
     get history() {
       return fs.readFileSync(settings.history, 'utf8').trim().split('\n').map(line => JSON.parse(line));
@@ -441,7 +445,7 @@ for (const phase of ['committing', 'restarting']) {
     assert.equal((await f.cli(['recover'])).result, 'deployed');
     assert.equal(f.current(), newSha);
     assert.equal(f.state().state, 'accepting');
-    assert.equal(f.history[0].gapEstimated, phase === 'committing');
+    assert.equal(f.history[0].gapEstimated, true);
   });
 }
 
@@ -576,3 +580,24 @@ test('database restore retains WAL and SHM files beside the pre-restore database
     assert.equal(fs.existsSync(file + suffix), false);
   }
 });
+
+for (const sharedCgroup of [false, true]) {
+  test(`first cutover ${sharedCgroup ? 'rejects shared' : 'requires separate'} app and SH1 cgroups`, async t => {
+    const f = await fixture(t, { sharedCgroup });
+    fs.unlinkSync(f.settings.current);
+    f.setStatus(null);
+    f.setUnit('inactive');
+    f.setSocket('inactive');
+    const result = await f.cli(['maintenance', newSha, '--foreground']);
+    if (sharedCgroup) {
+      assert.equal(result.result, 'first_cutover_rolled_back');
+      assert.equal(fs.existsSync(f.settings.current), false);
+      assert.equal(hasCandidateMigration(f.settings.db), false);
+      assert.ok(!ops(f).includes('admit'));
+    } else {
+      assert.equal(result.result, 'deployed');
+      assert.equal(f.state().state, 'accepting');
+      assert.equal(f.current(), newSha);
+    }
+  });
+}

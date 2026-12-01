@@ -74,7 +74,11 @@ class Deployment {
   }
 
   async unitState(unit) {
-    const { stdout } = await this.systemctl('show', '--property=ActiveState', '--value', unit);
+    return this.unitProperty(unit, 'ActiveState');
+  }
+
+  async unitProperty(unit, property) {
+    const { stdout } = await this.systemctl('show', `--property=${property}`, '--value', unit);
     return stdout.trim();
   }
 
@@ -229,14 +233,13 @@ class Deployment {
   }
 
   async admit(intent, status, result) {
-    const openedAt = this.now();
-    this.mark(intent, intent.phase, { admitBootId: status.bootId, openedAt });
+    this.mark(intent, intent.phase, { admitBootId: status.bootId });
     try { await this.control('admit', { deployId: intent.deployId }); }
     catch {
       const latest = await this.availableStatus();
       if (!latest || latest.bootId !== status.bootId || latest.state !== 'accepting') this.manual(intent, latest);
     }
-    this.mark(intent, 'admitted', { result });
+    this.mark(intent, 'admitted', { result, openedAt: this.now() });
     return this.finish(intent, result);
   }
 
@@ -255,7 +258,13 @@ class Deployment {
       return { status, accepting: true };
     }
     if (status?.gitShaFull === intent.to && status.bootId !== intent.oldBootId && status.state === 'held'
-      && (!intent.admitBootId || intent.admitBootId === status.bootId)) return { status };
+      && (!intent.admitBootId || intent.admitBootId === status.bootId)) {
+      // Leave room for the durable rollback write and systemd dispatch before
+      // the app's own admit timer can expire.
+      if (Number.isFinite(intent.startIssuedAt)
+        && this.now() - intent.startIssuedAt + 5000 >= this.settings.admitTimeoutMs) this.manual(intent, status, unit);
+      return { status };
+    }
     if (!status && !intent.admitBootId && ['inactive', 'failed'].includes(unit)) return { status };
     this.manual(intent, status, unit);
   }
@@ -263,7 +272,10 @@ class Deployment {
   async verify(intent) {
     const candidate = await this.waitCandidate(intent, intent.to);
     if (candidate.accepting) return this.alreadyAccepting(intent, 'accepting_unverified');
-    if (candidate.held) return this.admit(intent, candidate.status, 'deployed');
+    if (candidate.held) {
+      if (intent.from !== null || await this.firstCutoverCgroups()) return this.admit(intent, candidate.status, 'deployed');
+      this.print('warning: first_cutover_requires_distinct_app_and_sh1_cgroups');
+    }
     const gate = await this.rollbackGate(intent);
     if (gate.accepting) return this.alreadyAccepting(intent, 'accepting_unverified');
     if (intent.mode === 'maintenance') return this.rollbackMaintenance(intent);
@@ -272,7 +284,7 @@ class Deployment {
 
   async restart(intent) {
     if (currentRelease(this.settings) !== intent.to) this.manual(intent, await this.availableStatus());
-    this.mark(intent, 'restarting');
+    this.mark(intent, 'restarting', { startIssuedAt: this.now() });
     try { await this.systemctl('restart', SERVICE); }
     catch { /* The observed unit and boot state determine whether rollback is allowed. */ }
     return this.verify(intent);
@@ -337,6 +349,12 @@ class Deployment {
     catch { /* Verification checks the resulting boot and unit state. */ }
   }
 
+  async firstCutoverCgroups() {
+    const app = await this.unitProperty(SERVICE, 'ControlGroup');
+    const sh1 = await this.unitProperty(this.settings.shUnit, 'ControlGroup');
+    return Boolean(app && sh1 && app !== sh1);
+  }
+
   async migrate(intent) {
     await this.stop();
     try {
@@ -347,7 +365,7 @@ class Deployment {
       if (intent.phase === 'maintenance_migrating') return this.rollbackMaintenance(intent);
       throw error;
     }
-    this.mark(intent, 'maintenance_starting');
+    this.mark(intent, 'maintenance_starting', { startIssuedAt: this.now() });
     switchRelease(this.settings, intent.to);
     await this.start();
     return this.verify(intent);
@@ -414,13 +432,17 @@ class Deployment {
       case 'restarting':
         if (current !== intent.to) break;
         if (this.isOld(intent, status) && status.state === 'committed' && status.deployId === intent.deployId) {
+          if (!Number.isFinite(intent.closedAt)) this.mark(intent, intent.phase, {
+            closedAt: intent.commitStartedAt ?? this.now(), aborted: status.aborted, gapEstimated: true,
+          });
           return this.restart(intent);
         }
         if (status?.gitShaFull === intent.to && status.state === 'held' && status.bootId !== intent.oldBootId) {
           return this.verify(intent);
         }
         if (!status && ['inactive', 'failed'].includes(unit)) {
-          await this.rollbackGate(intent);
+          const gate = await this.rollbackGate(intent);
+          if (gate.accepting) return this.alreadyAccepting(intent, 'accepting_unverified');
           return this.rollbackRegular(intent);
         }
         break;
@@ -457,6 +479,7 @@ class Deployment {
         break;
       case 'maintenance_starting':
         if (current === intent.from && !status && await this.stopped()) {
+          this.mark(intent, 'maintenance_starting', { startIssuedAt: this.now() });
           switchRelease(this.settings, intent.to);
           await this.start();
           return this.verify(intent);

@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
-import { isIP } from 'node:net';
+import { isIP, SocketAddress } from 'node:net';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { promisify, parseEnv } from 'node:util';
@@ -43,8 +43,11 @@ export function readSettings({ home = homedir(), envFile = process.env.PALANTIR_
   const deployDir = path.join(root, 'deploy');
   const host = overrides.host ?? env.HOST;
   const port = Number(overrides.port ?? env.PORT ?? 4177);
-  if (typeof host !== 'string' || !isIP(host) || host === '0.0.0.0'
-    || (isIP(host) === 6 && new URL(`http://[${host}]`).hostname === '[::]')) fail('wildcard_or_invalid_listen_address');
+  const family = typeof host === 'string' ? isIP(host) : 0;
+  const ipv6 = family === 6 ? new SocketAddress({ address: host, family: 'ipv6' }).address : null;
+  if (!family || host === '0.0.0.0' || ipv6 === '::' || ipv6 === '::ffff:0.0.0.0') {
+    fail('wildcard_or_invalid_listen_address');
+  }
   if (!Number.isInteger(port) || port < 1 || port > 65535) fail('invalid_listen_port');
   const listen = isIP(host) === 6 ? `[${host}]:${port}` : `${host}:${port}`;
   const controlSocket = overrides.controlSocket ?? env.PALANTIR_CONTROL_SOCKET ?? path.join(root, 'run/control.sock');
@@ -52,6 +55,10 @@ export function readSettings({ home = homedir(), envFile = process.env.PALANTIR_
   const shUnit = overrides.shUnit ?? env.PALANTIR_SESSION_HOST_UNIT ?? 'palantir-session-host.service';
   const node = overrides.node ?? env.PALANTIR_DEPLOY_NODE ?? path.join(home, '.local/opt/node/v22.23.4/bin/node');
   const db = env.PALANTIR_DB;
+  const admitTimeoutMs = Number(env.PALANTIR_ADMIT_TIMEOUT_MS ?? 300_000);
+  if (!Number.isInteger(admitTimeoutMs) || admitTimeoutMs < 1 || admitTimeoutMs > 2_147_483_647) {
+    fail('invalid_admit_timeout');
+  }
   if ([envFile, controlSocket, shRuntime, node, ...(db ? [db] : [])].some(file =>
     !path.isAbsolute(file) || /[\u0000-\u001f\u007f"\\%$]/.test(file))) fail('invalid_deploy_path');
   if (!/^[A-Za-z0-9_.@-]+\.service$/.test(shUnit) || shUnit === SERVICE) fail('invalid_session_host_unit');
@@ -62,7 +69,7 @@ export function readSettings({ home = homedir(), envFile = process.env.PALANTIR_
     || (env.PALANTIR_SESSION_HOST_RUNTIME_DIR !== undefined && env.PALANTIR_SESSION_HOST_RUNTIME_DIR !== shRuntime)) {
     fail('conflicting_unit_environment');
   }
-  return { home, envFile, env, root, deployDir, host, port, listen, controlSocket, shRuntime, shUnit, node, db,
+  return { home, envFile, env, root, deployDir, host, port, listen, controlSocket, shRuntime, shUnit, node, db, admitTimeoutMs,
     repo: path.join(home, 'palantir-console'), releases: path.join(root, 'releases'), current: path.join(root, 'current'),
     lock: path.join(deployDir, 'lock.sqlite'), intent: path.join(deployDir, 'intent.json'),
     history: path.join(deployDir, 'history.jsonl') };
