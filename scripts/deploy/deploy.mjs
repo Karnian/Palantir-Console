@@ -84,6 +84,16 @@ class Deployment {
     return stdout.trim();
   }
 
+  async unitDetails(unit) {
+    const { stdout } = await this.systemctl('show', '--all', '--property=ActiveState,SubState,Job', unit);
+    const fields = new Map(stdout.trim().split('\n').map(line => line.split('=', 2)));
+    const active = fields.get('ActiveState');
+    const sub = fields.get('SubState');
+    const job = fields.get('Job');
+    if (!active || !sub || job === undefined || !/^\d*$/.test(job)) fail('unit_state_unverified');
+    return { active, sub, job: Number(job) };
+  }
+
   async verifyUnitEnvironment() {
     const files = await this.unitProperty(SERVICE, 'EnvironmentFiles');
     const match = /^(\/[^\r\n]+) \(ignore_errors=(?:yes|no)\)$/.exec(files);
@@ -377,7 +387,9 @@ class Deployment {
   }
 
   async stopped() {
-    return await this.unitState(SOCKET) === 'inactive' && await this.unitState(SERVICE) === 'inactive';
+    const socket = await this.unitDetails(SOCKET);
+    const service = await this.unitDetails(SERVICE);
+    return [socket, service].every(unit => unit.active === 'inactive' && unit.job === 0);
   }
 
   async stop() {
@@ -515,10 +527,16 @@ class Deployment {
           return this.rollbackRegular(intent);
         }
         break;
-      case 'maintenance_stopping':
+      case 'maintenance_stopping': {
         if (current !== intent.from) break;
-        if (this.isOld(intent, status)) return this.cancel(intent, status);
-        if (!status && await this.stopped()) {
+        const socket = await this.unitDetails(SOCKET);
+        const service = await this.unitDetails(SERVICE);
+        if (socket.job || service.job || [socket, service].some(value => value.active === 'deactivating')) break;
+        if (socket.active === 'active' && ['listening', 'running'].includes(socket.sub)
+          && service.active === 'active' && service.sub === 'running' && this.isOld(intent, status)) {
+          return this.cancel(intent, await this.availableStatus());
+        }
+        if ([socket, service].every(value => value.active === 'inactive') && !await this.availableStatus()) {
           // No migration was started if the backup phase is absent.
           if (fs.existsSync(this.backupPath(intent))) {
             this.mark(intent, 'maintenance_rolling_back', { databaseRestored: true });
@@ -528,6 +546,7 @@ class Deployment {
           return this.migrate(intent);
         }
         break;
+      }
       case 'maintenance_migrating':
         if (current === intent.from && !status && await this.stopped()) return this.rollbackMaintenance(intent);
         break;

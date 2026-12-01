@@ -191,6 +191,13 @@ async function fixture(t, options = {}) {
       if (argv[2] === '--property=EnvironmentFiles') {
         return { stdout: options.unitEnvironment ?? `${envFile} (ignore_errors=no)\n` };
       }
+      if (argv[2] === '--all') {
+        assert.equal(argv[3], '--property=ActiveState,SubState,Job');
+        const active = name === serviceUnit ? unitState : socketState;
+        const state = { active, sub: active === 'active' ? (name === serviceUnit ? 'running' : 'listening') : 'dead',
+          job: '', ...options.unitDetails?.[name] };
+        return { stdout: `ActiveState=${state.active}\nSubState=${state.sub}\nJob=${state.job}\n` };
+      }
       if (argv[2] === '--property=ControlGroup') {
         return { stdout: options.sharedCgroup ? '/shared' : `/user.slice/${name}` };
       }
@@ -252,6 +259,7 @@ const ops = fixture => fixture.events.filter(event => event[0] === 'control').ma
 const ctl = (command, ...fields) => ['control', command, ...fields];
 const show = name => unit('show', '--property=ActiveState', '--value', name);
 const showEnv = unit('show', '--property=EnvironmentFiles', '--value', serviceUnit);
+const details = name => unit('show', '--all', '--property=ActiveState,SubState,Job', name);
 
 test('dry-run with an installed candidate leaves the tree and app untouched', async t => {
   const f = await fixture(t);
@@ -609,7 +617,7 @@ test('maintenance restores database only before admit and preserves previous dat
   try { result = await f.cli(['maintenance', newSha, '--foreground']); }
   finally { mock.mock.restore(); }
   assert.equal(result.result, 'rolled_back');
-  assert.deepEqual(observed, [[oldSha, unit('stop', socketUnit, serviceUnit), show(socketUnit), show(serviceUnit)]]);
+  assert.deepEqual(observed, [[oldSha, unit('stop', socketUnit, serviceUnit), details(socketUnit), details(serviceUnit)]]);
   assert.equal(f.current(), oldSha);
   assert.equal(f.state().state, 'accepting');
   assert.equal(hasCandidateMigration(f.settings.db), false);
@@ -731,3 +739,30 @@ for (const command of ['deploy', 'maintenance']) {
     assert.equal(f.current(), oldSha);
   });
 }
+
+for (const [label, unitDetails] of [
+  ['queued stop', { [serviceUnit]: { job: 42 } }],
+  ['deactivating service', { [serviceUnit]: { active: 'deactivating', sub: 'stop-sigterm' } }],
+  ['inactive socket', { [socketUnit]: { active: 'inactive', sub: 'dead' } }],
+]) {
+  test('maintenance stopping recovery retains intent with a ' + label, async t => {
+    const f = await fixture(t, { unitDetails });
+    f.intent('maintenance_stopping', { mode: 'maintenance' });
+    f.setStatus({ ...f.old, state: 'draining', deployId: 'test-deploy' });
+    await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+    assert.ok(fs.existsSync(f.settings.intent));
+    assert.ok(f.events.some(event => JSON.stringify(event) === JSON.stringify(details(socketUnit))));
+    assert.ok(f.events.some(event => JSON.stringify(event) === JSON.stringify(details(serviceUnit))));
+    assert.ok(!ops(f).includes('cancel'));
+  });
+}
+
+test('maintenance stopping recovery proceeds once both units are inactive', async t => {
+  const f = await fixture(t);
+  f.intent('maintenance_stopping', { mode: 'maintenance' });
+  f.setStatus(null);
+  f.setSocket('inactive');
+  f.setUnit('inactive');
+  assert.equal((await f.cli(['recover'])).result, 'deployed');
+  assert.equal(f.current(), newSha);
+});
