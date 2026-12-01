@@ -49,7 +49,9 @@ async function fixture(t, options = {}) {
     assert.equal(req.headers.authorization, undefined);
     if (options.healthFails && status?.gitShaFull === newSha) return response.writeHead(503).end();
     const { gitShaFull, bootId, state: control, ready } = status ?? {};
-    response.end(JSON.stringify({ status: 'ok', gitShaFull, bootId, control, ready, listenMode: 'socket' }));
+    const reportedBoot = options.wrongBootInAcceptingHealth && gitShaFull === newSha && control === 'accepting'
+      ? 'unverified-http-boot' : bootId;
+    response.end(JSON.stringify({ status: 'ok', gitShaFull, bootId: reportedBoot, control, ready, listenMode: 'socket' }));
   });
   httpServer.listen(0, '127.0.0.1');
   await once(httpServer, 'listening');
@@ -135,9 +137,11 @@ async function fixture(t, options = {}) {
           }
           break;
         case 'admit':
-          assert.deepEqual(Object.keys(message), ['cmd', 'deployId']);
+          assert.deepEqual(Object.keys(message), ['cmd', 'deployId', 'bootId']);
           assert.equal(status.state, 'held');
+          assert.equal(message.bootId, status.bootId);
           status = { ...status, state: 'accepting', deployId: message.deployId };
+          if (options.swapBootAfterAdmit) status.bootId = 'unverified-control-boot';
           response = { ok: true };
           break;
         default: assert.fail('unexpected command ' + message.cmd);
@@ -369,7 +373,8 @@ test('successful deploy follows the exact fake command and control sequence', as
     [f.settings.node, '--permission', '--allow-fs-read=*', f.events[8][3], '--allow-addons',
       path.resolve(__dirname, '../../scripts/deploy/smoke.cjs'), path.join(f.release(newSha), 'server/index.js')],
     ctl('status'), ctl('drain', id, ['deadlineMs', 100_004]), ctl('status'), ctl('commit', id),
-    unit('restart', serviceUnit), ctl('status'), ['probe', '/api/health', 'held'], ctl('status'), ctl('admit', id),
+    unit('restart', serviceUnit), ctl('status'), ['probe', '/api/health', 'held'], ctl('status'),
+    ctl('admit', id, ['bootId', 'boot-1']), ctl('status'), ['probe', '/api/health', 'accepting'],
   ]);
   assert.equal(f.current(), newSha);
   assert.equal(fs.existsSync(f.settings.intent), false);
@@ -388,7 +393,7 @@ test('a held candidate that does not pass verification rolls back and admits old
   assert.deepEqual(f.events.filter(event => ['restart', 'reset-failed'].includes(event[2])), [
     unit('restart', serviceUnit), unit('reset-failed', serviceUnit), unit('restart', serviceUnit),
   ]);
-  assert.equal(ops(f).at(-1), 'admit');
+  assert.deepEqual(ops(f).slice(-2), ['admit', 'status']);
 });
 
 test('an accepting candidate is never rolled back', async t => {
@@ -831,3 +836,20 @@ test('gc holds the deploy lock until worktree removal completes', async t => {
   } finally { resume.resolve(); }
   assert.deepEqual(await gc, { removed: [sha] });
 });
+
+for (const [label, options] of [
+  ['control', { swapBootAfterAdmit: true }],
+  ['public health', { wrongBootInAcceptingHealth: true }],
+]) {
+  test('admit keeps intent if ' + label + ' reports a different boot', async t => {
+    const f = await fixture(t, options);
+    await assert.rejects(f.cli(), /manual_recovery_required/);
+    const request = f.events.find(event => event[1] === 'admit');
+    assert.deepEqual(request.at(-1), ['bootId', 'boot-1']);
+    assert.equal(f.current(), newSha);
+    assert.equal(JSON.parse(fs.readFileSync(f.settings.intent)).admitBootId, 'boot-1');
+    assert.equal(fs.existsSync(f.settings.history), false);
+    await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+    assert.equal(f.events.filter(event => event[2] === 'restart').length, 1);
+  });
+}

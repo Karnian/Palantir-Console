@@ -279,11 +279,20 @@ class Deployment {
   }
 
   async admit(intent, status, result) {
+    if (intent.admitBootId && intent.admitBootId !== status.bootId) this.manual(intent, status);
     this.mark(intent, intent.phase, { admitBootId: status.bootId });
-    try { await this.control('admit', { deployId: intent.deployId }); }
-    catch {
-      const latest = await this.availableStatus();
-      if (!latest || latest.bootId !== status.bootId || latest.state !== 'accepting') this.manual(intent, latest);
+    try { await this.control('admit', { deployId: intent.deployId, bootId: status.bootId }); }
+    catch { /* A lost reply still requires confirmation of this exact boot. */ }
+    return this.confirmAdmission(intent, status.gitShaFull, result);
+  }
+
+  async confirmAdmission(intent, sha, result) {
+    let latest;
+    try { latest = await this.status(); }
+    catch { this.manual(intent); }
+    if (latest.bootId !== intent.admitBootId || latest.gitShaFull !== sha || latest.state !== 'accepting'
+      || !latest.ready || !this.dbAgrees(latest) || !await this.confirmedHealth(latest, 'accepting', 1500)) {
+      this.manual(intent, latest);
     }
     this.mark(intent, 'admitted', { result, openedAt: this.now() });
     return this.finish(intent, result);
@@ -323,14 +332,14 @@ class Deployment {
 
   async verify(intent) {
     const candidate = await this.waitCandidate(intent, intent.to);
-    if (candidate.accepting) return this.alreadyAccepting(intent, 'accepting_unverified');
+    if (candidate.accepting) return this.acceptingCandidate(intent);
     if (candidate.dbUnverified) this.print('warning: db_path_unverified');
     if (candidate.held) {
       if (intent.from !== null || await this.firstCutoverCgroups()) return this.admit(intent, candidate.status, 'deployed');
       this.print('warning: first_cutover_requires_distinct_app_and_sh1_cgroups');
     }
     const gate = await this.rollbackGate(intent);
-    if (gate.accepting) return this.alreadyAccepting(intent, 'accepting_unverified');
+    if (gate.accepting) return this.acceptingCandidate(intent);
     if (intent.mode === 'maintenance') return this.rollbackMaintenance(intent);
     return this.rollbackRegular(intent);
   }
@@ -354,9 +363,15 @@ class Deployment {
 
   async verifyRollback(intent) {
     const old = await this.waitCandidate(intent, intent.from);
-    if (old.accepting) return this.alreadyAccepting(intent, 'rolled_back');
+    if (old.accepting) return intent.admitBootId
+      ? this.confirmAdmission(intent, intent.from, 'rolled_back') : this.alreadyAccepting(intent, 'rolled_back');
     if (old.held) return this.admit(intent, old.status, 'rolled_back');
     this.manual(intent, old.status);
+  }
+
+  acceptingCandidate(intent) {
+    return intent.admitBootId
+      ? this.confirmAdmission(intent, intent.to, 'deployed') : this.alreadyAccepting(intent, 'accepting_unverified');
   }
 
   async regular(intent, old, codexWait) {
@@ -448,7 +463,7 @@ class Deployment {
     const current = currentRelease(this.settings);
     if (current === intent.to) {
       const gate = await this.rollbackGate(intent);
-      if (gate.accepting) return this.alreadyAccepting(intent, 'accepting_unverified');
+      if (gate.accepting) return this.acceptingCandidate(intent);
     } else if (current !== intent.from || !await this.stopped()) {
       this.manual(intent, await this.availableStatus());
     }
@@ -494,7 +509,8 @@ class Deployment {
     if (current === intent.to && status?.gitShaFull === intent.to && status.state === 'accepting'
       && status.bootId !== intent.oldBootId
       && ['restarting', 'rolling_back', 'maintenance_starting', 'maintenance_rolling_back'].includes(intent.phase)) {
-      return this.alreadyAccepting(intent, intent.admitBootId === status.bootId ? 'deployed' : 'accepting_unverified');
+      if (intent.admitBootId && intent.admitBootId !== status.bootId) this.manual(intent, status, unit);
+      return this.acceptingCandidate(intent);
     }
     switch (intent.phase) {
       case 'draining':
@@ -524,7 +540,7 @@ class Deployment {
         }
         if (!status && ['inactive', 'failed'].includes(unit)) {
           const gate = await this.rollbackGate(intent);
-          if (gate.accepting) return this.alreadyAccepting(intent, 'accepting_unverified');
+          if (gate.accepting) return this.acceptingCandidate(intent);
           return this.rollbackRegular(intent);
         }
         break;
@@ -539,7 +555,7 @@ class Deployment {
         }
         if (status?.gitShaFull === intent.to && status.bootId !== intent.oldBootId && status.state === 'held') {
           const gate = await this.rollbackGate(intent);
-          if (gate.accepting) return this.alreadyAccepting(intent, 'accepting_unverified');
+          if (gate.accepting) return this.acceptingCandidate(intent);
           return this.rollbackRegular(intent);
         }
         break;
