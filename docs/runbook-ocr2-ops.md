@@ -10,9 +10,9 @@
 ## 구성 (ocrusr 사용자)
 | 항목 | 위치 |
 |---|---|
-| 코드 | `/home/ocrusr/palantir-console` (git checkout, 검토된 SHA) |
+| 코드 | `~/palantir-console` (fetch 전용), `~/.local/share/palantir/releases/<full SHA>/` (릴리스), `~/.local/share/palantir/current` (실행 릴리스 링크) |
 | 환경 파일 | `/home/ocrusr/.config/palantir/server.env` (0600) |
-| systemd user unit | `/home/ocrusr/.config/systemd/user/palantir-console.service` (`enable`, linger 로 부팅 시 자동 기동) |
+| systemd user unit | `~/.config/systemd/user/`의 `palantir-console.socket`, `palantir-console.service`, `palantir-session-host.service` (linger 사용) |
 | Node | `/home/ocrusr/.local/opt/node/v22.23.4` (unit 의 `ExecStart` 가 이 절대경로를 쓴다. 기본 `~/.local/bin/node` 는 v26) |
 | 데이터 | `/home/ocrusr/.local/share/palantir/` (0700): `palantir.db`, `observe-snapshots/`, `session-hub/`, `tmp/`(TMPDIR·TMUX_TMPDIR 격리) |
 | 머신 설정 | **관측 대상 각 서버의** `~/.config/palantir/observe.json`(ocr2 자신, ocr1). 파일이 machine id 를 정한다 — **지우지 말 것**(지우면 새 ID → `machine_mismatch`). |
@@ -23,35 +23,213 @@
 - `ocr1` — `kind:"ssh"`, `host:"ocrusr@ocr1"`, `remoteNode`(ocr1 의 Node 22+ 절대경로), `orcaBin`(ocr1 Orca 절대경로). ocr2 의 전용 키로 접속하며 ocr1 `authorized_keys` 에는 ocr2 에서만 쓰도록 출발지를 제한해 두었다. 개발 세션이 도는 곳이 ocr1 이다.
 - `ocr2` — `kind:"local"`, `orcaBin`(ocr2 Orca 절대경로).
 
-unit 요점: `KillMode=mixed`, `TimeoutStopSec=30`, `Restart=on-failure`(tailnet IP 가 아직 없어 listen 실패하면 10초 뒤 재시도), `UMask=0077`, `EnvironmentFile` 로 위 환경 파일을 읽는다.
+공개 리스너는 `palantir-console.socket`이 소유한다. 앱 서비스는 `current`에서 기동하고 `EnvironmentFile`로 위 설정을 읽는다. 앱과 SH1은 각각 별도 user service이며 둘 다 `KillMode=mixed`, `TimeoutStopSec=60`, `UMask=0077`을 사용한다. 앱은 실패하면 3초 뒤 재기동한다.
 
 ## 상태 확인
 ```sh
-systemctl --user status palantir-console
+systemctl --user status palantir-console.socket palantir-console.service palantir-session-host.service
 journalctl --user -u palantir-console -n 50 --no-pager
-curl -s http://ocr2:4177/api/health    # 맥 등 tailnet 클라이언트에서. gitSha, sessionHubActive
+curl -s http://ocr2:4177/api/health    # tailnet 클라이언트에서. gitShaFull, bootId, listenMode, control, ready
 ```
 수집 확인은 202(접수)가 아니라 결과로 본다: 로그인 → `POST /api/session-hub/snapshots/refresh`(Origin `http://ocr2:4177`) → `GET /api/session-hub/snapshots/status` 에서 대상마다 `running=false`, `last_result.code=ok`, 새 `last_success_at` → `GET /api/observe/snapshots` 에 두 machine 의 최신 `generated_at`. 자동 수집은 부팅 5분 뒤부터 5분마다.
 
 ## 갱신
-개발 저장소는 맥에 있고 GitHub 를 거쳐 받는다.
+
+개발 저장소는 맥에 있고 GitHub를 거쳐 받는다. 평소에는 [무중단 배포](#무중단-배포)를 사용한다. migration 적용, SH1 갱신, 운영 프로필 밖의 배포와 첫 전환은 [유지보수 배포](#유지보수-배포)에서 진행한다. 구 방식은 [비상 수동 갱신](#비상-수동-갱신)에 있다.
+
+### 무중단 배포
+
+앱이 socket 모드로 기동했고 제어 상태가 `accepting`·`ready`여야 한다. Agent API(매니저·워커), Operator scheduler, 메모리 정제 scheduler의 실제 기동 상태가 모두 꺼져 있어야 한다. 후보는 `origin/main`에 포함된 검토 SHA이며 운영 DB의 migration 기록과 후보 파일이 양방향으로 일치해야 한다. SH1이 실행 중이면 실제 handshake 세대도 후보의 기대 세대와 일치해야 한다.
+
+ocr2의 `ocrusr` 사용자에서 실행한다. `SHA`에 검토한 커밋을 입력한다.
+
+```sh
+deploy_root="$HOME/.local/share/palantir/deploy"
+node="$HOME/.local/opt/node/v22.23.4/bin/node"
+tool="$deploy_root/tooling/scripts/deploy/deploy.mjs"
+git -C "$HOME/palantir-console" fetch -q origin
+read -r SHA
+"$node" "$tool" deploy "$SHA" --dry-run --foreground
+"$node" "$tool" deploy "$SHA"
+# 바로 위 출력의 deployId 입력
+read -r deploy_id
+journalctl --user -u "palantir-deploy-$deploy_id" -f
+```
+
+`--dry-run`은 설치가 필요하면 임시 worktree에서 스모크까지 검사한다. 검사를 기존 설치본으로만 하려면 `--no-install`을 붙인다. 기본 실행은 SSH가 끊겨도 user systemd의 일회성 unit에서 계속된다. `--foreground`는 점검용이다.
+
+drain은 접수된 C1 턴, 매니저 위임 제출·조회, Codex 턴, SH1 명령, 스냅샷 수집, 답변 조회가 끝날 때까지 기다린다. 일반 기한은 210초다. Codex 턴만 남았을 때는 시작 시점부터 기본 600초까지 기다리며 `--codex-wait <초>`로 이 상한을 조정한다. 기한을 넘기거나 commit이 `not_idle`이면 기존 앱을 그대로 운영하고 배포를 취소한다. 정기 배포는 SH1 서비스를 재기동하지 않는다.
+
+새 앱이 관리 소켓과 공개 `/api/health`에서 같은 boot ID와 후보 SHA를 보고하고 `held`·`ready`이면 작업 접수를 연다. 확인에 실패하면 held·미기동·실패 상태에서만 이전 릴리스로 돌아간다. 이미 accepting이면 현재 릴리스를 유지하고 경고를 남긴다.
+
+- drain 이후 들어온 작업 제출과 오래 걸리는 조회는 503 `restarting`을 받을 수 있다. 요청 키가 있는 화면은 같은 키로 재시도하며 최대 수십 초 지연될 수 있다.
+- commit 시 남은 짧은 HTTP 응답은 최대 5초 기다린다. 그 뒤에도 남으면 연결이 끊길 수 있고 클라이언트가 재시도한다.
+- 리스너는 교체 중 연결을 대기열에 받는다. 교체 공백 목표는 15초 이내이며 초과할 수 있다. `history.jsonl`에 공백(ms), 끊긴 응답 수, Linux `ListenOverflows` 증감을 남긴다.
+- 도구가 중간에 종료되면 `status`로 현재 릴리스·unit·제어 상태·intent를 확인한 뒤 `recover`를 실행한다. `manual_recovery_required`면 그 상태와 journal을 보고 운영자가 판단한다.
+
+```sh
+"$node" "$tool" status
+"$node" "$tool" recover
+tail -n 5 "$deploy_root/history.jsonl"
+# 오래된 설치본 정리. 실행 중 릴리스, intent에 적힌 릴리스와 직전 배포본은 보존한다.
+"$node" "$tool" gc
+```
+
+### 유지보수 배포
+
+짧은 중단을 공지하고 새 작업 제출을 중지한 뒤 같은 환경에서 실행한다.
+
+```sh
+git -C "$HOME/palantir-console" fetch -q origin
+read -r SHA
+"$node" "$tool" maintenance "$SHA"
+```
+
+설치·스모크 후 작업을 drain한다. 기한에 걸리면 배포가 취소된다. 운영자가 기존 작업을 더 기다릴지, 작업별 절차로 중단할지 결정한 뒤 다시 실행한다. 소켓과 앱 서비스를 둘 다 중지하고 inactive를 확인한 뒤 DB owner lock을 잡는다. SQLite 온라인 백업과 `integrity_check`를 거쳐 후보 migration을 적용하고, 새 앱을 검증한 뒤 작업 접수를 연다. 백업은 `deploy/maintenance-<deployId>.sqlite`에 남는다. admit 전 실패 시 도구가 DB를 복원할 수 있으며 교체 전 DB와 WAL/SHM은 `.before-restore-<deployId>` 이름으로 보존한다. accepting 이후에는 이전 백업을 운영 DB에 덮어쓰지 않는다.
+
+SH1 갱신은 같은 유지보수 창에서 따로 한다. 새 관리형 세션 시작을 막고 활성 세션·대기 명령이 모두 0인지 확인한다. 새 고정 checkout을 설치하고 SH1 unit의 `ExecStart` 경로를 갱신한 뒤 다음 순서로 확인한다. 마지막 명령은 실제 handshake 세대와 고정 checkout의 기대 세대를 비교한다.
+
+```sh
+systemctl --user daemon-reload
+systemctl --user restart palantir-session-host.service
+systemctl --user is-active palantir-session-host.service
+read -r sh1_checkout  # 새 SH1 고정 checkout의 절대경로
+"$node" - "$sh1_checkout" "$HOME/.local/share/palantir/run/session-host" <<'JS'
+const { join } = require('node:path');
+const [root, runtimeDir] = process.argv.slice(2);
+const { createClient } = require(join(root, 'server/sessionHost/launcher.js'));
+const { PROTOCOL_GENERATION } = require(join(root, 'server/sessionHost/protocol.js'));
+const client = createClient({ runtimeDir });
+(async () => {
+  try {
+    await client.connect();
+    if (client.hostProtocolGeneration !== PROTOCOL_GENERATION) throw new Error('SH1 generation mismatch');
+    console.log(client.hostProtocolGeneration);
+  } finally { client.close(); }
+})().catch(error => { console.error(error.message); process.exitCode = 1; });
+JS
+```
+
+### 첫 전환(1회)
+
+ocr2의 `ocrusr`에서 실행한다. 작업 제출을 중지하고 화면에서 활성 C1 턴과 Codex 턴이 모두 끝났는지 확인한다. 기존 SH1 세션과 대기 명령도 0이어야 한다. 아래 조회는 기존 runtime DB가 있을 때 읽기 전용으로 개수만 표시한다.
+
+```sh
+repo="$HOME/palantir-console"
+root="$HOME/.local/share/palantir"
+deploy_root="$root/deploy"
+units="$HOME/.config/systemd/user"
+node="$HOME/.local/opt/node/v22.23.4/bin/node"
+if [ -f "$repo/runtime/session-host/host.db" ]; then
+  "$node" - "$repo/runtime/session-host/host.db" <<'JS'
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync(process.argv[2], { readOnly: true });
+console.table(db.prepare(`
+  SELECT 'active_sessions' AS kind, count(*) AS total FROM owned_sessions WHERE state = 'active'
+  UNION ALL SELECT 'pending_controls', count(*) FROM control_requests WHERE state = 'accepted'
+  UNION ALL SELECT 'pending_deliveries', count(*) FROM deliveries
+    WHERE state IN ('queued','sending','written','provider_observed') AND outcome IS NULL
+`).all());
+db.close();
+JS
+fi
+```
+
+검토한 통합 SHA를 입력한다. 설치 도구와 SH1은 각각 고정 checkout에 둔다. 구 앱 checkout과 unit 사본은 되돌리기에 쓴다.
+
+```sh
+read -r SHA
+git -C "$repo" fetch -q origin
+sha=$(git -C "$repo" rev-parse --verify "$SHA^{commit}")
+git -C "$repo" merge-base --is-ancestor "$sha" origin/main
+install -d -m 700 "$deploy_root" "$root/run" "$root/tmp"
+old_units=$(mktemp -d "$deploy_root/old-units.XXXXXX")
+cp -p "$units/palantir-console.service" "$old_units/"
+printf '%s\n' "$old_units"  # 되돌릴 때 쓸 사본 위치
+git -C "$repo" worktree add --detach "$deploy_root/tooling" "$sha"
+sh1_checkout="$root/sh1-$sha"
+git -C "$repo" worktree add --detach "$sh1_checkout" "$sha"
+(
+  cd "$sh1_checkout"
+  PATH="$(dirname "$node"):$PATH" NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
+    "$node" "$(dirname "$node")/npm" ci --omit=dev
+)
+```
+
+`server.env`의 `HOST`가 ocr2 tailnet IP인지, `PORT=4177`과 `PALANTIR_DB=$root/palantir.db`에 해당하는 절대경로가 들어 있는지 확인한다. 앱·SH1 runtime 경로를 환경 파일로 덮어쓸 경우 아래 값과 일치시킨다. 구 unit의 drop-in이 있으면 먼저 `systemctl --user cat palantir-console.service`로 확인하고 앱 전용 설정을 환경 파일로 옮긴다.
+
+```sh
+systemctl --user disable --now palantir-console.service
+systemctl --user show -p ActiveState palantir-console.service
+# inactive 및 기존 SH1 프로세스 종료 확인 후 runtime을 이관한다.
+if [ -d "$repo/runtime/session-host" ]; then
+  test ! -e "$root/run/session-host" && mv -T "$repo/runtime/session-host" "$root/run/session-host"
+fi
+
+tool="$deploy_root/tooling/scripts/deploy/deploy.mjs"
+installer="$deploy_root/tooling/scripts/deploy/install-units.mjs"
+"$node" "$installer" --env-file "$HOME/.config/palantir/server.env" --dry-run
+"$node" "$installer" --env-file "$HOME/.config/palantir/server.env"
+
+umask 077
+sed -e "s|@HOME@|$HOME|g" -e "s|@PATH@|$(dirname "$node"):$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin|g" \
+  -e "s|@USER@|$USER|g" -e "s|@TMPDIR@|$root/tmp|g" -e "s|@NODE@|$node|g" \
+  -e "s|@SH1_ROOT@|$sh1_checkout|g" -e "s|@RUNTIME_DIR@|$root/run/session-host|g" \
+  "$deploy_root/tooling/deploy/systemd/palantir-session-host.service.in" > "$units/palantir-session-host.service"
+systemctl --user daemon-reload
+loginctl enable-linger "$USER"
+loginctl show-user "$USER" -p Linger
+systemctl --user enable --now palantir-session-host.service
+systemctl --user show -p ActiveState palantir-console.socket palantir-console.service
+# 두 앱 unit이 inactive이고 current 링크가 없는 첫 전환에서 실행한다.
+"$node" "$tool" maintenance "$sha" --foreground
+systemctl --user enable palantir-console.socket
+systemctl --user show -p MainPID -p ControlGroup palantir-console.service palantir-session-host.service
+"$node" "$tool" status
+```
+
+`Linger=yes`, 앱과 SH1의 `MainPID`가 각각 0보다 큰 값, 서로 다른 `ControlGroup`, 앱의 후보 SHA·`accepting`·`ready`를 확인한다. tailnet 클라이언트에서 공개 health의 동일 SHA·boot ID와 `listenMode=socket`을 확인한다.
+
+**구 unit 복원.** 첫 전환이 admit 전에 실패하면 먼저 `"$node" "$tool" recover`로 intent를 정리한다. DB 복원이 필요한 경우 도구가 복원을 완료했음을 확인한 뒤 다음을 실행한다. `old_units` 변수가 없으면 위에서 출력한 사본 위치를 넣는다. 앱이 이미 accepting이면 유지보수로 변경을 계획하고 이 절차를 자동으로 실행하지 않는다.
+
+```sh
+systemctl --user disable --now palantir-console.socket palantir-session-host.service
+systemctl --user stop palantir-console.service
+test ! -e "$repo/runtime/session-host" && {
+  if [ -d "$root/run/session-host" ]; then
+    install -d -m 700 "$repo/runtime"
+    mv -T "$root/run/session-host" "$repo/runtime/session-host"
+  fi
+}
+mv "$units/palantir-console.socket" "$old_units/palantir-console.socket.cutover"
+cp -p "$old_units/palantir-console.service" "$units/palantir-console.service"
+systemctl --user daemon-reload
+systemctl --user enable --now palantir-console.service
+systemctl --user status palantir-console.service
+```
+
+구 unit이 direct 모드로 기동했는지와 앞서 운영하던 SHA를 tailnet 클라이언트에서 확인한다.
+
+### 비상 수동 갱신
+
+구 direct unit으로 복구한 상태에서 배포 도구를 쓸 수 없는 경우의 비상 절차다. 서비스 중단을 공지하고 활성 작업이 끝났는지 확인한다.
+
 ```sh
 cd /home/ocrusr/palantir-console
 git fetch -q origin
-git log --oneline -1 <검토한 SHA>
-systemctl --user stop palantir-console
+read -r SHA
+git log --oneline -1 "$SHA"
+systemctl --user stop palantir-console.service
 cp -p /home/ocrusr/.local/share/palantir/palantir.db \
   /home/ocrusr/.local/share/palantir/palantir.db.bak-$(date +%Y%m%d-%H%M%S)
-git checkout -q <검토한 SHA>
+git checkout -q "$SHA"
 PATH=/home/ocrusr/.local/opt/node/v22.23.4/bin:$PATH \
 NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
   npm ci --omit=dev --no-audit --no-fund
-systemctl --user start palantir-console
-curl -s http://ocr2:4177/api/health    # gitSha 가 검토한 SHA 인지(맥에서)
+systemctl --user start palantir-console.service
 ```
-- 사내 TLS 가로채기 때문에 `npm ci` 는 시스템 CA 묶음(사내 CA 포함)을 **그 명령에만** 넘긴다. 없으면 better-sqlite3 네이티브 빌드가 `self-signed certificate in certificate chain` 으로 실패한다.
-- `npm ci` 는 unit 과 같은 Node(v22)로 돌린다. 다른 메이저로 빌드하면 네이티브 모듈 ABI 가 맞지 않는다.
-- 갱신 롤백: 서비스 중지 → 이전 SHA checkout → `npm ci` → 백업 DB 복원(migration 이 돌았을 수 있으므로) → 시작.
+
+사내 CA는 `npm ci`에만 전달한다. 네이티브 SQLite 모듈의 ABI를 맞추기 위해 unit과 같은 Node를 쓴다. tailnet 클라이언트에서 `/api/health`의 SHA를 확인한다.
 
 ## 다른 서버 추가
 매니저의 **기기 등록·관리**에서 SSH 기기를 등록한다. ocr2에서 그 계정으로 비대화형 SSH 접속이 가능하고 원격에서 Node를 실행할 수 있어야 한다. 매니저로 돌아와 기기를 선택한 뒤 **새로 만들기**를 누르면 해당 계정의 기존 Claude·Codex 기록을 수집한다. [기기 등록과 기존 기록 연결](runbook-i0a-session-snapshot.md)
@@ -59,7 +237,7 @@ curl -s http://ocr2:4177/api/health    # gitSha 가 검토한 SHA 인지(맥에�
 작업 위임에는 실행 기기와 연결된 프로젝트 폴더가 필요하다. 원격 Codex는 해당 계정의 CLI를 사용하고, 원격 Claude 관리 세션은 일치하는 릴리스의 브리지와 `PALANTIR_MANAGER_PEERS` 설정이 필요하다. [위임 설정](../README.ko.md#매니저에서-기기별-작업-맡기기)
 
 ## 철수
-`systemctl --user disable --now palantir-console` (데이터는 남는다).
+`systemctl --user disable --now palantir-console.socket palantir-console.service palantir-session-host.service` (데이터는 남는다).
 
 ## 알려진 한계
 - **Mac 세션은 수집하지 않는다**(2026-10-14 사용자 결정).
