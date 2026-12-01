@@ -4,6 +4,9 @@ const { requireSessionHubCookie } = require('../middleware/sessionHubCookie');
 const { redactSecrets } = require('../services/memorySanitize');
 const clean = (value, limit) => redactSecrets(String(value ?? '').slice(0, limit)).text;
 const { error } = require('../services/managerWorkHost');
+// Cookie authentication identifies the installation's shared operator.
+const resolutionActor = 'cookie_operator';
+const eventStatus = new Map([['event_not_found', 404], ['event_too_large', 413]]);
 
 function createManagerWorkRouter({ work, hub }) {
   const router = express.Router();
@@ -56,7 +59,8 @@ function createManagerWorkRouter({ work, hub }) {
       next(err);
     }
   });
-  router.use(express.json({ limit: 16384 }));
+  // An 8000-byte instruction can occupy up to 48000 bytes after JSON escaping.
+  router.use(express.json({ limit: 65536 }));
   router.get(
     '/targets',
     handle(async (req) => {
@@ -163,9 +167,23 @@ function createManagerWorkRouter({ work, hub }) {
       throw error('invalid_request', 400);
     return before;
   }
+  function eventSeq(req) {
+    const seq = Number(req.params.seq);
+    if (!Number.isSafeInteger(seq) || seq < 1 || seq === Number.MAX_SAFE_INTEGER)
+      throw error('invalid_request', 400);
+    return seq;
+  }
   router.get(
     '/projects/:project/sessions/:session/conversation',
     handle((req) => work.directConversation(req.params.project, selection(req), cursor(req)))
+  );
+  router.get(
+    '/projects/:project/sessions/:session/conversation/events/:seq',
+    handle((req) => work.directEventText(req.params.project, selection(req), eventSeq(req)))
+  );
+  router.post(
+    '/projects/:project/sessions/:session/resolve',
+    handle((req) => work.resolveDirectTurn(req.params.project, selection(req), req.body?.seq, resolutionActor))
   );
   router.post(
     '/projects/:project/sessions/:session/followup',
@@ -198,9 +216,17 @@ function createManagerWorkRouter({ work, hub }) {
   );
   router.get(
     '/threads/:thread/:id/conversation',
-    handle((req) => {
-      return work.conversation(req.params.thread, req.params.id, cursor(req));
-    })
+    handle((req) => work.conversation(req.params.thread, req.params.id, cursor(req)))
+  );
+  router.get(
+    '/threads/:thread/:id/conversation/events/:seq',
+    handle((req) => work.eventText(req.params.thread, req.params.id, eventSeq(req)))
+  );
+  router.post(
+    '/threads/:thread/:id/resolve',
+    handle(async (req) => ({
+      work: human(await work.resolveWorkTurn(req.params.thread, req.params.id, resolutionActor)),
+    }))
   );
   router.post(
     '/threads/:thread/:id/followup',
@@ -215,9 +241,9 @@ function createManagerWorkRouter({ work, hub }) {
   router.use((req, res) => res.status(404).json({ error: 'not_found' }));
   router.use((err, req, res, next) => {
     if (res.headersSent) return next(err);
-    const status = err.status >= 400 && err.status < 600 ? err.status : 503;
     const code =
       typeof err.code === 'string' && /^[a-z_]{1,64}$/.test(err.code) ? err.code : 'work_unavailable';
+    const status = err.status >= 400 && err.status < 600 ? err.status : eventStatus.get(code) ?? 503;
     res.status(status).json({ error: code, reason: code });
   });
   return router;

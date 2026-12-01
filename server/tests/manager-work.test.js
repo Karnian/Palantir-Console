@@ -6,6 +6,8 @@ const { createDatabase } = require('../db/database');
 const { fixture } = require('./helpers/session-host-fixture');
 const { createManagerWork } = require('../services/managerWork');
 const { managerHostCall } = require('../services/managerWorkHost');
+const { createManagerWorkRouter } = require('../routes/managerWork');
+const { createAuthMiddleware } = require('../middleware/auth');
 const { fixture: appFixture, request, COOKIE, TOKEN } = require('./helpers/session-hub-fixture.cjs');
 const { serviceFixture } = require('./helpers/session-hub-service-fixture.cjs');
 const cwd = require('node:fs').realpathSync(process.cwd());
@@ -17,6 +19,7 @@ function host(t) {
     lookup: async (key) => ({ host: 'running', result: f.core.lookup(key) }),
     snapshot: async (id) => ({ host: 'running', ...f.core.snapshot(id) }),
     transcript: async (...args) => ({ host: 'running', ...f.core.transcript(...args) }),
+    chunk: async (...args) => ({ host: 'running', ...f.core.chunk(...args) }),
     settingsPreview: (dir) => f.core.settingsPreview(dir),
     submit: async (command) => {
       const receipt = f.core.submitWithReceipt(command);
@@ -49,7 +52,7 @@ function setup(t, options = {}) {
     assertWithinRoots: async (dir) => dir,
     managerWork: (script, data) => managerHostCall(remote.service, data),
   };
-  const work = createManagerWork({
+  const openWork = () => createManagerWork({
     db,
     owned: local.service,
     nodeService: { pickExecutor: () => peer },
@@ -57,6 +60,7 @@ function setup(t, options = {}) {
     ...options,
     clock: () => local.f.time,
   });
+  const work = openWork();
   const turn = { thread_id: 'thread', turn_id: 'turn-1' };
   async function propose(project, extra = {}) {
     const { binding } = await work.sessions(project);
@@ -67,7 +71,7 @@ function setup(t, options = {}) {
       preview = await work.preview('thread', row.id);
     return (await work.execute('thread', row.id, preview.confirmation)).work;
   }
-  return { db, local, remote, work, propose, start, peer, turn };
+  return { db, local, remote, work, openWork, propose, start, peer, turn };
 }
 test('same folder on two devices starts and sends separate work, reports only the corresponding result', async (t) => {
   const { start, work, local, remote } = setup(t);
@@ -515,4 +519,211 @@ test('an unexpected Codex resume thread never supplies a result for the original
   assert.equal(history.can_send, false);
   assert.ok(history.events.some((event) => event.text === '원래 대화'));
   assert.ok(!history.events.some((event) => event.text === '다른 대화의 응답'));
+});
+
+const workBase = '/api/session-hub/work';
+function workApi(work) {
+  const app = require('express')();
+  app.use(createAuthMiddleware({ token: TOKEN }));
+  app.use(workBase, createManagerWorkRouter({ work }));
+  return request(app);
+}
+const human = (call) => call.set('Cookie', COOKIE).set('Origin', 'http://localhost');
+
+test('B1 work resolution after shutdown unblocks the recorded Codex thread and persists without replay', async (t) => {
+  const cli = syntheticCodex(t);
+  const { work, openWork, db, propose } = setup(t, { codexLaunch: cli.launch });
+  const row = await propose('p2', { provider: 'codex' });
+  const preview = await work.preview('thread', row.id);
+  const { work: started } = await work.execute('thread', row.id, preview.confirmation);
+  const first = cli.calls[0];
+  first.child.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: first.thread }) + '\n');
+  work.shutdown();
+
+  const recovered = openWork();
+  const api = workApi(recovered);
+  const address = workBase + '/threads/thread/' + row.id;
+  assert.equal((await human(api.get(address))).body.work.outcome, 'outcome_unknown');
+  const history = await human(api.get(address + '/conversation'));
+  assert.equal(history.body.can_send, false);
+  assert.equal((await api.post(address + '/resolve').set('Authorization', 'Bearer ' + TOKEN).send({})).status, 403);
+  assert.equal((await api.post(address + '/resolve').set('Cookie', COOKIE).set('Origin', 'http://other').send({})).status, 403);
+  const resolved = await human(api.post(address + '/resolve')).send({ actor: 'forged', resolved_by: 'forged' });
+  assert.equal(resolved.status, 200);
+  assert.equal(resolved.body.work.outcome, 'outcome_resolved');
+  const audit = db.prepare('SELECT state, resolved_at, resolved_by, owner_pid, owner_boot_id FROM manager_codex_turns').get();
+  assert.equal(audit.state, 'uncertain');
+  assert.ok(audit.resolved_at > 0);
+  assert.ok(audit.resolved_by && audit.resolved_by !== 'forged');
+  assert.equal(audit.owner_pid, process.pid);
+  assert.match(audit.owner_boot_id, /^[a-f\d-]{36}$/);
+  assert.equal(cli.calls.length, 1);
+
+  recovered.shutdown();
+  const reopened = openWork();
+  assert.equal(reopened.list('thread').find((item) => item.id === row.id).outcome, 'outcome_resolved');
+  const conversation = await reopened.conversation('thread', row.id);
+  assert.equal(conversation.can_send, true);
+  assert.ok(conversation.events.some((event) => event.text === '결과 불명 — 사람이 종료 처리'));
+  await reopened.followup('thread', started.id, { instruction: '다음 지시', request_id: 'after-resolve-001' });
+  assert.equal(cli.calls.length, 2);
+  assert.equal(cli.calls[1].thread, first.thread);
+  assert.ok(cli.calls[1].args.includes('resume'));
+  reopened.shutdown();
+});
+
+test('B1 direct resolution rejects running and stale scopes, and ends a Codex session without a vendor thread', async (t) => {
+  const cli = syntheticCodex(t);
+  const { db, work, propose } = setup(t, { codexLaunch: cli.launch });
+  const row = await propose('p1', { provider: 'codex' });
+  const preview = await work.preview('thread', row.id);
+  const { work: started } = await work.execute('thread', row.id, preview.confirmation);
+  const api = workApi(work);
+  const id = started.session_id;
+  const address = workBase + '/projects/p1/sessions/' + id;
+  const workAddress = workBase + '/threads/thread/' + row.id;
+  const query = new URLSearchParams({ binding: row.binding, incarnation: started.incarnation_id });
+  const running = await human(api.post(workAddress + '/resolve')).send({});
+  assert.equal(running.status, 409);
+  assert.equal(running.body.error, 'turn_running');
+  const { seq } = db.prepare('SELECT seq FROM manager_codex_turns WHERE session_id=?').get(id);
+  const runningDirect = await human(api.post(address + '/resolve?' + query)).send({ seq });
+  assert.equal(runningDirect.status, 409);
+  assert.equal(runningDirect.body.error, 'turn_running');
+
+  cli.calls[0].child.emit('close', 255);
+  const conversation = await human(api.get(address + '/conversation?' + query));
+  assert.ok(Number.isSafeInteger(conversation.body.resolvable_turn));
+  const resolve = (scope, seq) => human(api.post(address + '/resolve?' + scope)).send({ seq });
+  assert.equal((await resolve(new URLSearchParams({ ...Object.fromEntries(query), binding: 'stale' }), conversation.body.resolvable_turn)).body.error, 'project_binding_changed');
+  assert.equal((await resolve(new URLSearchParams({ ...Object.fromEntries(query), incarnation: 'stale' }), conversation.body.resolvable_turn)).body.error, 'target_changed');
+  assert.equal((await resolve(query, conversation.body.resolvable_turn + 1)).status, 409);
+  assert.equal((await resolve(query, conversation.body.resolvable_turn)).status, 200);
+  assert.equal((await resolve(query, conversation.body.resolvable_turn)).status, 409);
+  assert.equal((await work.sessions('p1', 'codex')).sessions[0].state, 'closed');
+  const ended = (await human(api.get(address + '/conversation?' + query))).body;
+  assert.equal(ended.can_send, false);
+  assert.equal(ended.send_reason, 'codex_thread_unavailable');
+  assert.equal(ended.resolvable_turn, null);
+  assert.equal(work.list('thread')[0].outcome, 'outcome_resolved');
+  assert.equal(cli.calls.length, 1);
+});
+
+test('B1 startup recovers a legacy running turn even when its PID belongs to this process', async (t) => {
+  const cli = syntheticCodex(t);
+  const { db, openWork, work } = setup(t, { codexLaunch: cli.launch });
+  const { binding } = await work.sessions('p1', 'codex');
+  db.prepare('INSERT INTO manager_codex_sessions(id,incarnation,binding,directory,start_key,created_at) VALUES(?,?,?,?,?,?)')
+    .run('cx_legacy', 'legacy-inc', binding, cwd, 'legacy-start', 1);
+  db.prepare("INSERT INTO manager_codex_turns(request_key,session_id,instruction,state,owner_pid,created_at) VALUES(?,?,?,'running',?,?)")
+    .run('legacy-turn', 'cx_legacy', 'interrupted', process.pid, 1);
+  const restarted = openWork();
+  assert.equal((await restarted.sessions('p1', 'codex')).sessions[0].state, 'unknown');
+  assert.equal(db.prepare("SELECT state FROM manager_codex_turns WHERE request_key='legacy-turn'").get().state, 'uncertain');
+  db.prepare('INSERT INTO manager_codex_sessions(id,incarnation,binding,directory,start_key,created_at) VALUES(?,?,?,?,?,?)')
+    .run('cx_other_boot', 'other-inc', binding, cwd, 'other-start', 2);
+  db.prepare("INSERT INTO manager_codex_turns(request_key,session_id,instruction,state,owner_pid,owner_boot_id,created_at) VALUES(?,?,?,'running',?,?,?)")
+    .run('other-turn', 'cx_other_boot', 'interrupted', process.pid, 'another-boot', 2);
+  assert.equal((await openWork().sessions('p1', 'codex')).sessions[0].state, 'unknown');
+  assert.equal(cli.calls.length, 0);
+});
+
+test('B2 reads bounded, redacted Claude event text locally and through the peer with conversation scope checks', async (t) => {
+  const { work, local, remote, start, peer } = setup(t);
+  const api = workApi(work);
+  const chunks = [];
+  const call = peer.managerWork;
+  peer.managerWork = async (script, data) => {
+    const result = await call(script, data);
+    if (data.op === 'chunk') {
+      assert.ok(Buffer.byteLength(JSON.stringify({ value: result })) < 256 * 1024);
+      chunks.push(data.offset);
+    }
+    return result;
+  };
+  for (const [project, host] of [['p1', local], ['p2', remote]]) {
+    const row = await start(project);
+    const saved = (text, type = 'assistant') => {
+      host.f.core.onEvent({ type: 'sdk_message', incarnation_id: row.incarnation_id, message: {
+        type, message: { content: [{ type: 'text', text }] },
+      } });
+      return host.f.core.transcript(row.session_id).events[0].seq;
+    };
+    const content = '한' + '\n'.repeat(100000) + ' password="secret phrase with spaces" ' + '문자'.repeat(1000) + ' tail';
+    const seq = saved(content);
+    const large = saved('한'.repeat(90000));
+    const short = saved('short');
+    const address = workBase + '/threads/thread/' + row.id + '/conversation/events/';
+    const result = await human(api.get(address + seq));
+    assert.equal(result.status, 200);
+    assert.equal(JSON.parse(result.body.text).message.message.content[0].text,
+      content.replace('password="secret phrase with spaces"', '[REDACTED]'));
+    assert.ok(Buffer.byteLength(result.body.text) <= 256 * 1024);
+    assert.equal((await human(api.get(address + large))).body.error, 'event_too_large');
+    assert.equal((await human(api.get(address + short))).body.error, 'event_not_found');
+    assert.equal((await human(api.get(address + 'invalid'))).status, 400);
+    assert.equal((await api.get(address + seq).set('Authorization', 'Bearer ' + TOKEN)).status, 403);
+    assert.equal((await human(api.get(address + seq)).set('Sec-Fetch-Site', 'cross-site')).status, 403);
+    const direct = workBase + '/projects/' + project + '/sessions/' + row.session_id + '/conversation/events/' + seq;
+    const scope = new URLSearchParams({ binding: row.binding, incarnation: row.incarnation_id });
+    assert.equal((await human(api.get(direct + '?' + scope))).body.text, result.body.text);
+    scope.set('incarnation', 'wrong');
+    assert.equal((await human(api.get(direct + '?' + scope))).body.error, 'target_changed');
+  }
+  assert.ok(chunks.some((offset) => offset > 0));
+});
+
+test('B2 rejects a truncated event from another incarnation in the same Claude session', async () => {
+  const { managerHostCall } = require('../services/managerWorkHost');
+  const service = {
+    snapshot: async () => ({ host: 'running', state: {
+      session: { id: 'session', cwd, state: 'active' },
+      incarnations: [{ id: 'current' }, { id: 'old' }],
+      current_incarnation_id: 'current',
+    } }),
+    transcript: async () => ({ host: 'running', events: [{ seq: 13, incarnation_id: 'current', truncated: true }] }),
+    chunk: async () => assert.fail('must not read the other incarnation'),
+  };
+  await assert.rejects(managerHostCall(service, { op: 'chunk', directory: cwd, session: 'session', incarnation: 'old', seq: 13, offset: 0 }), {
+    code: 'event_not_found',
+  });
+});
+
+test('F1 a pending follow-up retry only looks up acceptance even when no receipt can be found', async (t) => {
+  const { work, peer, start } = setup(t);
+  const parent = await start('p2');
+  const call = peer.managerWork;
+  let writes = 0;
+  peer.managerWork = (script, data) => {
+    if (data.op === 'prompt') {
+      writes++;
+      throw Error('transport loss');
+    }
+    return call(script, data);
+  };
+  const body = { request_id: 'pending-retry-123', instruction: '한 번만 실행' };
+  const first = await work.followup('thread', parent.id, body);
+  assert.equal(first.work.stage, 'sending');
+  assert.equal((await work.followup('thread', parent.id, body)).work.id, first.work.id);
+  const scope = { binding: parent.binding, session: parent.session_id, incarnation: parent.incarnation_id };
+  assert.equal((await work.directFollowup('thread', 'p2', scope, body)).work.stage, 'sending');
+  assert.equal(writes, 1);
+});
+
+test('F4 accepts 8000 UTF-8 bytes even if escaping the instruction makes the JSON body larger', async (t) => {
+  const { work, start } = setup(t);
+  const parent = await start('p1');
+  const address = workBase + '/threads/thread/' + parent.id + '/followup';
+  const response = await human(workApi(work).post(address)).send({
+    instruction: '\\'.repeat(2000) + '\u0001'.repeat(6000), request_id: 'byte-limit-12345',
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.body.work.instruction.length, 8000);
+});
+
+test('F7 a cordoned project cannot accept a new work proposal', async (t) => {
+  const { db, work, propose } = setup(t);
+  db.prepare("UPDATE nodes SET cordoned=1 WHERE id='remote'").run();
+  assert.equal(work.targets().find((target) => target.project === 'p2').cordoned, true);
+  await assert.rejects(propose('p2'), { code: 'node_cordoned' });
 });

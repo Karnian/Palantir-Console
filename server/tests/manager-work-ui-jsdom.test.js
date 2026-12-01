@@ -1,0 +1,417 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+const { createPreactEnv, flushEffects, transformComponentSource } = require('./helpers/jsdom-preact');
+
+const base = '/api/session-hub/work/threads/thread';
+const row = { id: 'work', session: 'session', provider: 'claude', node: 'local', machine: 'Mac',
+  project: 'Project', directory: '/project', instruction: '지시', stage: 'proposed' };
+const conversation = { events: [], prompts: [], can_send: true };
+const tick = () => flushEffects(55);
+const failure = (code) => Object.assign(new Error(code), { data: { error: code }, status: 409 });
+
+function setup(t, apiFetch) {
+  const env = createPreactEnv();
+  t.after(env.cleanup);
+  env.context.apiFetch = apiFetch;
+  env.context.TextEncoder = TextEncoder;
+  env.loadComponent('owned/format');
+  env.loadComponent('owned/OwnedQuestion');
+  const source = fs.readFileSync(path.join(__dirname, '../public/app/components/ManagerWork.js'), 'utf8');
+  vm.runInContext('(function () {\n' + transformComponentSource(source) +
+    '\nObject.assign(this, {ManagerWorkCards, ManagerInventory, ManagerWorkDetail});\n}).call(this)', env.context);
+  const root = env.document.getElementById('root');
+  const mount = (name, props) => env.render(env.h(env.context[name], props), root);
+  const button = (label) => [...root.querySelectorAll('button')].find((b) => b.textContent.trim() === label);
+  const input = (value) => {
+    const textarea = root.querySelector('textarea');
+    textarea.value = value;
+    textarea.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+  };
+  const submit = async () => {
+    root.querySelector('form').dispatchEvent(new env.window.Event('submit', { bubbles: true, cancelable: true }));
+    await tick();
+  };
+  const detail = (props = {}) => mount('ManagerWorkDetail', { selection: { thread: 'thread', work: row, ...props } });
+  const cards = () => mount('ManagerWorkCards', { thread: 'thread', onOpen() {} });
+  return { ...env, root, button, input, submit, detail, cards, mount };
+}
+
+test('F1 sending retains the instruction and request key even while the session is busy, then delivered clears', async (t) => {
+  const requests = [];
+  const e = setup(t, async (url, opts) => {
+    if (!opts) return { ...conversation, can_send: requests.length === 0 };
+    requests.push(JSON.parse(opts.body));
+    return { work: { stage: requests.length === 1 ? 'sending' : 'delivered' } };
+  });
+  e.detail();
+  await tick();
+  e.input('그대로 유지할 지시');
+  await tick();
+  await e.submit();
+  assert.equal(e.root.querySelector('textarea').value, '그대로 유지할 지시');
+  assert.match(e.root.textContent, /전달 확인 중 — 다시 보내기는 같은 요청으로 확인만 합니다/);
+  assert.equal(e.button('같은 요청 다시 확인').disabled, false);
+  await e.submit();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].request_id, requests[0].request_id);
+  assert.equal(requests[1].instruction, requests[0].instruction);
+  assert.ok(!e.root.querySelector('textarea')?.value);
+});
+
+test('F1 failed retains the instruction and the next human send gets a new key, then finished clears', async (t) => {
+  const requests = [];
+  const e = setup(t, async (url, opts) => {
+    if (!opts) return conversation;
+    requests.push(JSON.parse(opts.body));
+    return { work: requests.length === 1 ? { stage: 'failed', outcome: 'session_busy' } : { stage: 'finished' } };
+  });
+  e.detail();
+  await tick();
+  e.input('다시 시도할 지시');
+  await tick();
+  await e.submit();
+  assert.equal(e.root.querySelector('textarea').value, '다시 시도할 지시');
+  assert.match(e.root.textContent, /이 세션의 앞선 작업이 진행 중입니다/);
+  await e.submit();
+  assert.notEqual(requests[1].request_id, requests[0].request_id);
+  assert.equal(e.root.querySelector('textarea').value, '');
+});
+
+test('F1 a lost HTTP reply keeps the same request key, and a confirmed failure retains a visible draft while busy', async (t) => {
+  const requests = [];
+  const e = setup(t, async (url, opts) => {
+    if (!opts) return { ...conversation, can_send: requests.length < 2 };
+    requests.push(JSON.parse(opts.body));
+    if (requests.length === 1) throw new TypeError('Failed to fetch');
+    return { work: { stage: 'failed', outcome: 'session_busy' } };
+  });
+  e.detail();
+  await tick();
+  e.input('초안');
+  await tick();
+  await e.submit();
+  assert.equal(e.root.querySelector('textarea').readOnly, true);
+  assert.ok(e.button('같은 요청 다시 확인'));
+  await e.submit();
+  assert.equal(requests[0].request_id, requests[1].request_id);
+  assert.equal(e.root.querySelector('textarea').value, '초안');
+  assert.equal(e.button('세션에 전달').disabled, true);
+});
+
+test('F2 Claude settings preview lists the settings and warnings and requires checkbox consent', async (t) => {
+  const settings = { ok: true, hooks: [{ event: 'PermissionRequest', paths: ['/hook-settings'] }],
+    mcp_servers: [{ name: 'files-mcp', paths: ['/mcp-settings'] }], source_paths: ['/settings-source'],
+    warnings: ['permission_request_hook'] };
+  const starts = [];
+  const e = setup(t, async (url, opts) => {
+    if (!opts) return { work: [{ ...row, session: null }] };
+    if (url.endsWith('/preview')) return { confirmation: 'preview-token', settings };
+    starts.push(JSON.parse(opts.body));
+    return { work: { ...row, stage: 'ready' } };
+  });
+  e.cards();
+  await tick();
+  e.button('새 세션 설정 확인').click();
+  await tick();
+  for (const text of ['/hook-settings', 'files-mcp', '/mcp-settings', '/settings-source', '프로젝트 설정', '~/.claude', '먼저 허용·거부']) {
+    assert.ok(e.root.textContent.includes(text), text);
+  }
+  const start = e.button('설정 확인 후 시작');
+  assert.equal(start.disabled, true);
+  start.click();
+  assert.equal(starts.length, 0);
+  e.root.querySelector('input[type=checkbox]').click();
+  await tick();
+  assert.equal(start.disabled, false);
+  start.click();
+  await tick();
+  assert.deepEqual(starts, [{ confirmation: 'preview-token' }]);
+  assert.equal(e.button('설정 확인 후 시작'), undefined);
+});
+
+test('F2 unsuccessful preview shows the reason and stale Codex consent is discarded after settings change', async (t) => {
+  let previews = 0;
+  const e = setup(t, async (url, opts) => {
+    if (!opts) return { work: [{ ...row, provider: 'codex', session: null }] };
+    if (!url.endsWith('/preview')) throw failure('settings_confirmation_required');
+    return ++previews === 1
+      ? { confirmation: null, settings: { ok: false, reason: 'settings_auth_override' } }
+      : { confirmation: 'codex-token', settings: { ok: true, provider: 'codex', version: '1.2.3',
+          cwd: '/codex/project', approval_policy: 'never', sandbox: 'workspace-write' } };
+  });
+  e.cards();
+  await tick();
+  e.button('새 세션 설정 확인').click();
+  await tick();
+  assert.match(e.root.textContent, /구독 인증을 덮어쓰는 환경 변수/);
+  assert.ok(e.button('설정 확인 후 시작')?.disabled !== false);
+  e.button('새 세션 설정 확인').click();
+  await tick();
+  assert.match(e.root.textContent, /never.*명령을 묻지 않고 실행/);
+  assert.match(e.root.textContent, /workspace-write.*프로젝트 폴더와 임시 폴더에만 쓰기/);
+  assert.match(e.root.textContent, /1\.2\.3/);
+  assert.match(e.root.textContent, /\/codex\/project/);
+  e.root.querySelector('input[type=checkbox]').click();
+  await tick();
+  e.button('설정 확인 후 시작').click();
+  await tick();
+  assert.equal(e.button('설정 확인 후 시작'), undefined);
+  assert.match(e.root.textContent, /프로젝트 설정을 다시 확인/);
+});
+
+for (const direct of [false, true]) {
+  test('F3 ' + (direct ? 'direct Codex conversation' : 'Codex work card') + ' confirms an uncertain turn before resolving it', async (t) => {
+    let resolved = false;
+    const writes = [];
+    const work = { ...row, provider: 'codex', stage: 'finished', outcome: 'outcome_unknown' };
+    const e = setup(t, async (url, opts) => {
+      if (opts) {
+        writes.push([url, JSON.parse(opts.body)]);
+        resolved = true;
+        return { work: { ...work, outcome: 'outcome_resolved' } };
+      }
+      if (direct) return { ...conversation, can_send: resolved, resolvable_turn: resolved ? null : 17 };
+      return url === base ? { work: [work] } : { work };
+    });
+    let confirm = false;
+    e.window.confirm = (message) => {
+      assert.match(message, /일부.*실행/);
+      assert.match(message, /원격.*실행 중/);
+      assert.match(message, /다시 보내지 않/);
+      return confirm;
+    };
+    if (direct) e.detail({ work, projectId: 'project', binding: 'bound', incarnation: 'inc' });
+    else e.cards();
+    await tick();
+    assert.match(e.root.textContent, /결과 불명/);
+    e.button('종료된 것으로 처리').click();
+    await tick();
+    assert.equal(writes.length, 0);
+    confirm = true;
+    e.button('종료된 것으로 처리').click();
+    await tick();
+    assert.deepEqual(writes, direct
+      ? [['/api/session-hub/work/projects/project/sessions/session/resolve?binding=bound&incarnation=inc', { seq: 17 }]]
+      : [[base + '/work/resolve', {}]]);
+    assert.equal(e.button('종료된 것으로 처리'), undefined);
+  });
+}
+
+test('F4 work errors explain the failure and unknown codes use a generic request message', async (t) => {
+  const samples = new Map([
+    ['invalid_request', /8000바이트/], ['invalid_stage', /작업 상태/],
+    ['invalid_answer', /답변.*확인/], ['proposal_limit', /작업안.*한도/],
+    ['work_not_found', /작업을 찾을 수 없/], ['work_changed', /작업 상태.*바뀌/],
+    ['project_unavailable', /프로젝트를.*사용할 수 없/], ['answer_rejected', /답변.*거부/],
+    ['codex_thread_unavailable', /Codex.*이어서 실행할 수 없/], ['turn_running', /아직.*실행 중/],
+    ['request_conflict', /다른 지시/], ['unmapped_failure', /요청을 처리하지 못했습니다/],
+  ]);
+  let code;
+  const e = setup(t, async (url, opts) => {
+    if (!opts) return conversation;
+    throw failure(code);
+  });
+  e.detail();
+  await tick();
+  e.input('지시');
+  await tick();
+  for (const [value, message] of samples) {
+    code = value;
+    await e.submit();
+    assert.match(e.root.querySelector('[role=status]').textContent, message, value);
+  }
+});
+
+test('F4 counts UTF-8 bytes and blocks over-limit follow-ups, including submit events', async (t) => {
+  let writes = 0;
+  const e = setup(t, async (url, opts) => {
+    if (!opts) return conversation;
+    writes++;
+    return { work: { stage: 'delivered' } };
+  });
+  e.detail();
+  await tick();
+  e.input('한'.repeat(2667));
+  await tick();
+  assert.match(e.root.textContent, /8001\s*\/\s*8000/);
+  assert.equal(e.button('세션에 전달').disabled, true);
+  await e.submit();
+  assert.equal(writes, 0);
+  e.input('한'.repeat(2666) + 'ab');
+  await tick();
+  assert.equal(e.button('세션에 전달').disabled, false);
+  await e.submit();
+  assert.equal(writes, 1);
+});
+
+test('F5 fetches a truncated Claude event on demand and shows equal assistant and result text once', async (t) => {
+  const report = '전문이 있는 Claude 보고서';
+  const assistant = JSON.stringify({ message: { type: 'assistant', message: { content: [{ type: 'text', text: report }] } } });
+  const result = JSON.stringify({ message: { type: 'result', result: report } });
+  const distinct = JSON.stringify({ message: { type: 'result', result: '별도 결과' } });
+  let reads = 0;
+  const e = setup(t, async (url) => {
+    if (url === base + '/work/conversation/events/1') {
+      reads++;
+      return { text: assistant };
+    }
+    return { ...conversation, events: [
+      { seq: 3, created_at: 3, preview: distinct },
+      { seq: 2, created_at: 2, preview: result }, { seq: 1, created_at: 1, truncated: true },
+    ] };
+  });
+  e.detail();
+  await tick();
+  assert.equal(reads, 0);
+  e.button('전문 보기').click();
+  await tick();
+  assert.equal(reads, 1);
+  const messages = [...e.root.querySelectorAll('.owned-message p')].map((node) => node.textContent);
+  assert.deepEqual(messages, [report, '별도 결과']);
+});
+
+test('F5 shows a non-truncated result that repeats the last Claude assistant report only once', async (t) => {
+  const report = '한 번만 표시할 보고서';
+  const e = setup(t, async () => ({ ...conversation, events: [
+    { seq: 2, created_at: 1, preview: JSON.stringify({ message: { type: 'result', result: report } }) },
+    { seq: 1, created_at: 1, preview: JSON.stringify({ message: {
+      type: 'assistant', message: { content: [{ type: 'text', text: report }] },
+    } }) },
+  ] }));
+  e.detail();
+  await tick();
+  assert.equal([...e.root.querySelectorAll('.owned-message p')].filter((node) => node.textContent === report).length, 1);
+});
+
+function scheduledTimers(e) {
+  const scheduled = new Map();
+  const set = e.window.setTimeout.bind(e.window), clear = e.window.clearTimeout.bind(e.window);
+  let id = -1;
+  e.window.setTimeout = (callback, ms, ...args) => {
+    if (!(ms >= 5000)) return set(callback, ms, ...args);
+    scheduled.set(id, { callback, ms });
+    return id--;
+  };
+  e.window.clearTimeout = (id) => id < 0 ? scheduled.delete(id) : clear(id);
+  return scheduled;
+}
+
+test('F6 terminal work cards stop polling after a finished summary and after a failure', async (t) => {
+  const reads = [];
+  const e = setup(t, async (url) => {
+    if (url === base) return { work: ['work', 'other'].map((id) => ({ ...row, id, stage: 'delivered' })) };
+    reads.push(url);
+    return { work: url.endsWith('/work')
+      ? { ...row, stage: 'finished', summary: '보고서' }
+      : { ...row, id: 'other', stage: 'failed', outcome: 'session_busy' } };
+  });
+  const timers = scheduledTimers(e);
+  e.cards();
+  await tick();
+  assert.equal(reads.length, 2);
+  assert.match(e.root.textContent, /보고서/);
+  assert.equal([...timers.values()].filter((timer) => timer.ms === 5000).length, 0);
+
+  // The list can already contain a terminal uncertainty when the card mounts.
+  e.render(null, e.root);
+  await tick();
+  let terminalReads = 0;
+  const terminal = setup(t, async (url) => {
+    if (url === base) return { work: [{ ...row, stage: 'finished', outcome: 'outcome_unknown' }] };
+    terminalReads++;
+    return { work: { ...row, stage: 'finished', outcome: 'outcome_unknown' } };
+  });
+  terminal.cards();
+  await tick();
+  assert.equal(terminalReads, 0);
+  assert.match(terminal.root.textContent, /결과 불명/);
+  assert.doesNotMatch(terminal.root.textContent, /기기에서 상태를 확인하지 못했습니다/);
+});
+
+test('F6 repeated card errors back off up to 60 seconds', async (t) => {
+  const e = setup(t, async (url) => {
+    if (url === base) return { work: [{ ...row, stage: 'delivered' }] };
+    throw failure('target_changed');
+  });
+  const timers = scheduledTimers(e);
+  e.cards();
+  await tick();
+  for (const ms of [5000, 10000, 20000, 40000, 60000, 60000]) {
+    const [id, pending] = [...timers.entries()].find(([, pending]) => pending.ms !== 8000) || [];
+    assert.equal(pending?.ms, ms);
+    timers.delete(id);
+    await pending.callback();
+  }
+});
+
+test('F6 earlier history pauses live updates and the latest button resumes at the head', async (t) => {
+  const reads = [];
+  const e = setup(t, async (url) => {
+    reads.push(url);
+    return { ...conversation, before: url.includes('?') ? null : 21 };
+  });
+  const timers = scheduledTimers(e);
+  e.detail();
+  await tick();
+  assert.equal(timers.size, 1);
+  e.button('이전 기록').click();
+  await tick();
+  assert.equal(reads.at(-1), base + '/work/conversation?before=21');
+  assert.equal(timers.size, 0);
+  assert.match(e.root.textContent, /실시간.*일시 중지/);
+  e.button('최신으로').click();
+  await tick();
+  assert.equal(reads.at(-1), base + '/work/conversation');
+  assert.equal(timers.size, 1);
+});
+
+test('F7 card group is labelled accessibly, shows a named approval section, and uses 거부', async (t) => {
+  const work = { ...row, stage: 'delivered' };
+  const e = setup(t, async (url) => url === base ? { work: [work] } : {
+    work, questions: [{ id: 'decision', tool: 'Bash', input: '{}' }],
+  });
+  e.cards();
+  await tick();
+  assert.ok(e.root.querySelector('[role=group][aria-label="이 대화에서 맡긴 작업"]'));
+  assert.ok([...e.root.querySelectorAll('h2, h3, h4')].some((heading) => /승인/.test(heading.textContent)));
+  assert.ok(e.button('거부'));
+  assert.equal(e.button('거절'), undefined);
+});
+
+test('F7 shows one uncertainty label and maps failed card outcomes', async (t) => {
+  const e = setup(t, async (url) => url === base ? { work: [
+    { ...row, provider: 'codex', stage: 'finished', outcome: 'outcome_unknown' },
+    { ...row, id: 'failed', stage: 'failed', outcome: 'target_changed' },
+  ] } : { work: { ...row, provider: 'codex', stage: 'finished', outcome: 'outcome_unknown' } });
+  e.cards();
+  await tick();
+  const [unknown, failed] = [...e.root.querySelectorAll('article')];
+  assert.equal((unknown.textContent.match(/결과 불명/g) || []).length, 1);
+  assert.doesNotMatch(unknown.textContent, /실행 결과 미확인|받음·결과 불명/);
+  assert.match(failed.textContent, /세션 실행이 바뀌었습니다/);
+  assert.doesNotMatch(failed.textContent, /불명/);
+});
+
+test('F7 cordoned inventory names the state, labels the CLI filter, and disables proposing', async (t) => {
+  const e = setup(t, async (url) => url.endsWith('/projects') ? { projects: [
+    { project: 'project', providers: ['claude', 'codex'], cordoned: true, machine: 'Mac', name: 'Project', directory: '/project' },
+  ] } : { sessions: [] });
+  const proposed = [];
+  e.mount('ManagerInventory', { context: {}, onPrepare: (...args) => proposed.push(args) });
+  e.button('관리 세션 ▸').click();
+  await tick();
+  const project = e.root.querySelector('.session-hub-nav');
+  assert.match(project.textContent, /중지됨/);
+  project.click();
+  await tick();
+  assert.match(e.root.querySelector('label').textContent, /^CLI/);
+  const propose = e.button('Codex로 새 작업');
+  assert.equal(propose.disabled, true);
+  propose.click();
+  assert.equal(proposed.length, 0);
+});

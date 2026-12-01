@@ -184,7 +184,7 @@ function AssistantLayout({ projects, initialTarget, initialPanel, chat, grid,
           : right === 'manager' ? 'Palantir' : right === 'work' ? '실행 현황' : '상세'}</span>
         <button class="ghost" type="button" onClick=${close} aria-label="오른쪽 칸 닫기">×</button>
       </header>
-      ${right === 'owned' && workSelection && html`<${ManagerWorkDetail} key=${[workSelection.thread,workSelection.work.node,workSelection.work.id,workSelection.incarnation].join('/')}
+      ${right === 'owned' && workSelection && html`<${ManagerWorkDetail} key=${[workSelection.thread,workSelection.work.id,workSelection.projectId,workSelection.binding,workSelection.incarnation].join('/')}
         selection=${workSelection} />`}
       ${right === 'session' && html`<${SessionHubDetail} data=${data} selection=${selection}
         revisionMismatch=${revisionMismatch} onContinue=${workContext && !workContext.readOnly ? (card,rev)=>

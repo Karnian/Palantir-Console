@@ -6,6 +6,9 @@ const { redactSecrets } = require('./memorySanitize');
 const { error } = require('./managerWorkHost');
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const LIMIT = 4 * 1024 * 1024;
+const BOOT_ID = randomUUID();
+const inFlight = "state = 'running' OR (state = 'uncertain' AND resolved_at IS NULL)";
+const resolvedText = '결과 불명 — 사람이 종료 처리';
 
 // Only start/resume thread IDs obtained from the CLI for this binding. User input travels over stdin.
 function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = launchCodex }) {
@@ -21,33 +24,41 @@ function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = la
   );
   function receipt(row) {
     if (!row) return null;
-    let state = row.state;
-    if (state === 'running' && row.owner_pid !== process.pid) {
-      try {
-        process.kill(row.owner_pid, 0);
-      } catch (err) {
-        if (err.code === 'ESRCH') {
-          state = 'uncertain';
-          finish.run(state, null, clock(), row.request_key);
-        }
-      }
-    }
     return {
       session: row.session_id,
       incarnation: row.incarnation,
-      state: state === 'running' ? 'written' : state,
+      state: row.state === 'running' ? 'written' : row.state,
       outcome:
         {
           completed: 'completed',
           failed: 'errored',
-          uncertain: 'outcome_unknown',
-        }[state] || null,
+          uncertain: row.resolved_at == null ? 'outcome_unknown' : 'outcome_resolved',
+        }[row.state] || null,
       summary: row.result?.slice(0, 800) || null,
     };
   }
   // Recover interrupted turns even if the Manager thread that submitted them is archived.
-  for (const row of db.prepare("SELECT * FROM manager_codex_turns WHERE state='running' AND owner_pid<>?").all(process.pid))
-    receipt(row);
+  db.prepare(
+    "UPDATE manager_codex_turns SET state='uncertain',ended_at=? WHERE state='running' AND owner_boot_id IS NOT ?"
+  ).run(clock(), BOOT_ID);
+  const activeTurn = db.prepare(`SELECT seq,state FROM manager_codex_turns WHERE session_id=? AND (${inFlight})`);
+  const unavailable = db.prepare(
+    "SELECT 1 FROM manager_codex_turns WHERE session_id=? AND (state='failed' OR resolved_at IS NOT NULL)"
+  );
+  const resolveTurn = db.transaction((s, turn, actor) => {
+    if (turn?.state === 'running') throw error('turn_running');
+    if (turn?.state !== 'uncertain' || turn.resolved_at != null) throw error('invalid_stage');
+    const change = db.prepare(
+      "UPDATE manager_codex_turns SET resolved_at=?,resolved_by=? WHERE seq=? AND state='uncertain' AND resolved_at IS NULL"
+    ).run(clock(), actor, turn.seq);
+    if (!change.changes) throw error('invalid_stage');
+    // Keep the owning card in sync even when the operator resolves from the project inventory.
+    db.prepare(`UPDATE manager_work SET stage='finished',outcome='outcome_resolved',summary=NULL
+      WHERE id=(SELECT work_id FROM manager_work_requests WHERE request_key=?)
+        AND provider='codex' AND session_id=? AND incarnation_id=? AND binding=?
+        AND stage IN ('sending','delivered','finished')`
+    ).run(turn.request_key, s.id, s.incarnation, s.binding);
+  });
   const started = (s) => ({
     state: 'done',
     session: s.id,
@@ -62,27 +73,27 @@ function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = la
       return db
         .prepare(
           `SELECT s.id AS session,s.incarnation,s.vendor_thread,substr(t.instruction,1,180) AS recent,
-        t.state AS last_state,coalesce(t.created_at,s.created_at) AS activity FROM manager_codex_sessions s
+        t.state AS last_state,t.resolved_at,coalesce(t.created_at,s.created_at) AS activity FROM manager_codex_sessions s
         LEFT JOIN manager_codex_turns t ON t.seq=(SELECT max(seq) FROM manager_codex_turns WHERE session_id=s.id)
         WHERE s.binding=? ORDER BY activity DESC,s.id LIMIT 50`
         )
         .all(binding)
-        .map((s) => ({
-          session: s.session,
-          incarnation: s.incarnation,
-          title: 'Codex',
-          provider: 'codex',
-          recent: s.recent,
-          activity: s.activity,
-          state:
-            s.last_state === 'uncertain'
-              ? 'unknown'
-              : s.last_state === 'running'
-                ? 'busy'
-                : s.last_state === 'failed' && !s.vendor_thread
-                  ? 'failed'
-                  : 'alive',
-        }));
+        .map((s) => {
+          let state = 'alive';
+          if (s.last_state === 'running') state = 'busy';
+          else if (s.last_state === 'uncertain' && s.resolved_at == null) state = 'unknown';
+          else if (!s.vendor_thread && s.resolved_at != null) state = 'closed';
+          else if (!s.vendor_thread && s.last_state === 'failed') state = 'failed';
+          return {
+            session: s.session,
+            incarnation: s.incarnation,
+            title: 'Codex',
+            provider: 'codex',
+            recent: s.recent,
+            activity: s.activity,
+            state,
+          };
+        });
     }
     if (op === 'preview') {
       const version = await cliVersion(await spawn(['--version']));
@@ -113,18 +124,25 @@ function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = la
     }
     const s = sessionById.get(session, binding);
     if (!s || s.incarnation !== incarnation || s.directory !== directory) throw error('target_changed');
+    if (op === 'resolve') {
+      const turn = key
+        ? byKey.get(key, binding)
+        : db.prepare('SELECT * FROM manager_codex_turns WHERE session_id=? AND seq=?').get(session, request.seq);
+      if (turn && turn.session_id !== session) throw error('target_changed');
+      resolveTurn(s, turn, request.actor);
+      return { resolved: true };
+    }
     if (op === 'conversation') {
       const rows = db
         .prepare('SELECT * FROM manager_codex_turns WHERE session_id=? AND seq<? ORDER BY seq DESC LIMIT 17')
         .all(session, request.before ?? Number.MAX_SAFE_INTEGER);
-      const busy = db
-        .prepare("SELECT 1 FROM manager_codex_turns WHERE session_id=? AND state IN ('running','uncertain')")
-        .get(session);
+      const busy = activeTurn.get(session);
       const page = rows.slice(0, 16);
-      const resumable =
-        s.vendor_thread || !db.prepare('SELECT 1 FROM manager_codex_turns WHERE session_id=?').get(session);
+      const cannotResume = !s.vendor_thread && unavailable.get(session);
       return {
-        can_send: !busy && !!resumable,
+        can_send: !busy && !cannotResume,
+        send_reason: cannotResume ? 'codex_thread_unavailable' : null,
+        resolvable_turn: busy?.state === 'uncertain' ? busy.seq : null,
         prompts: [],
         before: rows.length > 16 ? page.at(-1).seq : null,
         events: page.slice().reverse().flatMap((t) => [
@@ -134,13 +152,13 @@ function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = la
             created_at: t.created_at,
             text: t.instruction,
           },
-          ...(t.result
+          ...(t.result || t.resolved_at != null
             ? [
                 {
                   provider: 'codex',
                   role: 'assistant',
                   created_at: t.ended_at,
-                  text: t.result,
+                  text: t.resolved_at != null ? resolvedText : t.result,
                 },
               ]
             : []),
@@ -160,17 +178,14 @@ function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = la
       return accepted(receipt(prior));
     }
     if (closed) throw error('host_unreachable');
-    if (
-      !s.vendor_thread &&
-      db.prepare("SELECT 1 FROM manager_codex_turns WHERE session_id=? AND state='failed'").get(session)
-    )
+    if (!s.vendor_thread && unavailable.get(session))
       return { acceptance: 'rejected', code: 'codex_thread_unavailable' };
     const reserved = db
       .prepare(
-        `INSERT INTO manager_codex_turns(request_key,session_id,instruction,state,owner_pid,created_at)
-      VALUES(?,?,?,'running',?,?) ON CONFLICT DO NOTHING`
+        `INSERT INTO manager_codex_turns(request_key,session_id,instruction,state,owner_pid,owner_boot_id,created_at)
+      VALUES(?,?,?,'running',?,?,?) ON CONFLICT DO NOTHING`
       )
-      .run(key, session, request.instruction, process.pid, clock());
+      .run(key, session, request.instruction, process.pid, BOOT_ID, clock());
     if (!reserved.changes) return { acceptance: 'rejected', code: 'session_busy' };
     // The durable reservation precedes spawn. A lost SSH reply must never replay a turn.
     pendingKeys.add(key);
