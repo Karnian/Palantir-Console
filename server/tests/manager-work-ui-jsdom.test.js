@@ -159,6 +159,37 @@ for (const stage of ['finished', 'failed']) {
   });
 }
 
+test('round 4.5 a failure received with the detail closed restores an editable draft and a fresh key', async (t) => {
+  const requests = [];
+  let rejectDelivery;
+  const failed = new Promise((resolve) => { rejectDelivery = resolve; });
+  const e = setup(t, async (url, opts) => {
+    if (!opts) return conversation;
+    requests.push(JSON.parse(opts.body));
+    return requests.length === 1 ? failed : { work: { stage: 'delivered' } };
+  });
+  e.detail();
+  await tick();
+  e.input('패널을 닫은 동안 실패할 지시');
+  await tick();
+  await e.submit();
+  e.render(null, e.root);
+  rejectDelivery({ work: { stage: 'failed', outcome: 'session_busy' } });
+  await tick();
+  e.detail();
+  await tick();
+  const draft = e.root.querySelector('textarea');
+  assert.equal(draft.value, requests[0].instruction);
+  assert.equal(draft.readOnly, false);
+  assert.match(e.root.textContent, /이 세션의 앞선 작업이 진행 중입니다/);
+  e.input('수정한 지시');
+  await tick();
+  await e.submit();
+  assert.equal(requests[1].instruction, '수정한 지시');
+  assert.notEqual(requests[1].request_id, requests[0].request_id);
+  assert.equal(e.window.sessionStorage.length, 0);
+});
+
 test('F2 Claude settings preview lists the settings and warnings and requires checkbox consent', async (t) => {
   const settings = { ok: true, hooks: [{ event: 'PermissionRequest', paths: ['/hook-settings'] }],
     mcp_servers: [{ name: 'files-mcp', paths: ['/mcp-settings'] }], source_paths: ['/settings-source'],

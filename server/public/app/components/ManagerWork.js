@@ -101,9 +101,11 @@ function savePendingFollowup(key, request) {
   }
 }
 
-function clearPendingFollowup(key, requestId) {
+function settlePendingFollowup(key, request, failedOutcome) {
   try {
-    if (readPendingFollowup(key)?.request_id === requestId) window.sessionStorage.removeItem(key);
+    if (readPendingFollowup(key)?.request_id !== request.request_id) return;
+    if (failedOutcome === undefined) window.sessionStorage.removeItem(key);
+    else savePendingFollowup(key, { ...request, failed: true, outcome: failedOutcome });
   } catch {
     // Storage can be unavailable or blocked.
   }
@@ -586,16 +588,16 @@ export function ManagerWorkDetail({ selection }) {
     return address + '/' + op + (query.size ? '?' + query : '');
   }
   const [data, setData] = useState(null),
-    [error, setError] = useState(''),
+    [error, setError] = useState(() => restored?.failed ? workLabel(restored.outcome) : ''),
     [pollError, setPollError] = useState(''),
     [text, setText] = useState(restored?.instruction || ''),
     [busy, setBusy] = useState(false),
-    [checking, setChecking] = useState(!!restored);
+    [checking, setChecking] = useState(!!restored && !restored.failed);
   const [page, setPage] = useState(undefined),
     [older, setOlder] = useState([]),
     [reload, setReload] = useState(0),
     [fullText, setFullText] = useState({});
-  const retry = useRef(restored),
+  const retry = useRef(restored?.failed ? null : restored),
     lock = useRef(false),
     readEpoch = useRef(0),
     pendingEvents = useRef(new Set()),
@@ -658,7 +660,10 @@ export function ManagerWorkDetail({ selection }) {
     try {
       const { work: receipt } = await post(endpoint('followup'), { ...request, thread });
       const settled = ['failed', 'delivered', 'finished'].includes(receipt.stage);
-      if (settled) clearPendingFollowup(pendingKey, request.request_id);
+      if (settled) {
+        const failedOutcome = receipt.stage === 'failed' && !mounted.current ? (receipt.outcome ?? null) : undefined;
+        settlePendingFollowup(pendingKey, request, failedOutcome);
+      }
       if (!mounted.current) return;
       if (receipt.stage === 'failed') {
         retry.current = null;
@@ -678,7 +683,7 @@ export function ManagerWorkDetail({ selection }) {
       // A rejection of a retry may have happened before lookup of the original request.
       const rejected = !checking && err.status >= 400 && err.status < 500 &&
         typeof err.data?.error === 'string' && !isTransport(err);
-      if (rejected) clearPendingFollowup(pendingKey, request.request_id);
+      if (rejected) settlePendingFollowup(pendingKey, request, mounted.current ? undefined : err.data.error);
       if (!mounted.current) return;
       if (rejected) retry.current = null;
       else setChecking(true);
