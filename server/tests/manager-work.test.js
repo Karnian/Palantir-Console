@@ -915,6 +915,36 @@ test('review 1 redacts structured credentials in long tool inputs locally and th
   }
 });
 
+test('round 4.2 full tool results redact embedded JSON, assignments and structured pwd fields', async (t) => {
+  const { work, local, remote, start } = setup(t);
+  const api = workApi(work);
+  const leadingText = '설정 파일 기록\n'.repeat(600);
+  for (const [project, host] of [['p1', local], ['p2', remote]]) {
+    const row = await start(project);
+    host.f.core.onEvent({ type: 'sdk_message', incarnation_id: row.incarnation_id, message: {
+      type: 'user', message: { content: [{
+        type: 'tool_result',
+        content: [
+          { type: 'text', text: leadingText +
+            '{"db":{"password": "blue-orbit-74","port":"15432"}}\n' +
+            'APP_CREDENTIAL=red-comet-86\nprivate-key: "violet-signal-28"\nmode=read\n' },
+        ],
+        input: { pwd: 'green-cloud-79' },
+      }] },
+    } });
+    const [event] = host.f.core.transcript(row.session_id).events;
+    assert.equal(event.truncated, true);
+    const result = await human(api.get(workBase + '/threads/thread/' + row.id + '/conversation/events/' + event.seq));
+    assert.equal(result.status, 200);
+    const payload = JSON.parse(result.body.text).message.message.content[0];
+    const report = payload.content[0].text;
+    assert.doesNotMatch(report, /blue-orbit-74|red-comet-86|violet-signal-28/, project);
+    assert.ok(report.includes('{"db":{"password": "[REDACTED]","port":"15432"}}'));
+    assert.ok(report.includes('mode=read'));
+    assert.equal(payload.input.pwd, '[REDACTED]');
+  }
+});
+
 test('B2 rejects a truncated event from another incarnation in the same Claude session', async () => {
   const { managerHostCall } = require('../services/managerWorkHost');
   const service = {

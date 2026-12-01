@@ -5,10 +5,33 @@ const { createHash, randomUUID } = require('node:crypto');
 const { managerHostCall, error, EVENT_LIMIT } = require('./managerWorkHost');
 const { validateCwd } = require('./ownedSessionService');
 const { redactSecrets } = require('./memorySanitize');
-const credentialKey = /pass(word)?|passwd|secret|token|api[-_]?key|authorization|cookie|credential|private[-_]?key/i;
+const credentialKey = /pass(word)?|passwd|pwd|secret|token|api[-_]?key|authorization|cookie|credential|private[-_]?key/i;
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const { initializationDeadlineMs } = require('../sessionHost/pin');
 const { createManagerCodexHost } = require('./managerCodexHost');
+
+function redactEventString(value) {
+  const text = redactSecrets(value).text;
+  const keys = /("(?:[^"\\]|\\[\s\S])*"|(?<![\w.-])[\w.-]+)\s*[:=]\s*/g;
+  const content = /"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\s"'{}\[\],;]+/y;
+  let offset = 0;
+  let redacted = '';
+  for (let pair; (pair = keys.exec(text));) {
+    let key = pair[1];
+    if (key.startsWith('"')) {
+      try { key = JSON.parse(key); } catch { /* Retain the raw key for malformed JSON. */ }
+    }
+    if (!credentialKey.test(key)) continue;
+    content.lastIndex = keys.lastIndex;
+    const match = content.exec(text);
+    if (!match) continue;
+    const quote = /^["']/.test(match[0]) ? match[0][0] : '';
+    redacted += text.slice(offset, match.index) + quote + '[REDACTED]' + quote;
+    offset = keys.lastIndex = content.lastIndex;
+  }
+  return redacted + text.slice(offset);
+}
+
 function providerFor(session, choice) {
   if (session != null && typeof session !== 'string') throw error('invalid_request', 400);
   const inferred = session?.startsWith('cx_') ? 'codex' : 'claude';
@@ -547,7 +570,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     try {
       text = JSON.stringify(JSON.parse(text, (key, value) => {
         if (credentialKey.test(key)) return '[REDACTED]';
-        return typeof value === 'string' ? redactSecrets(value).text : value;
+        return typeof value === 'string' ? redactEventString(value) : value;
       }));
     } catch {
       throw error('invalid_chunk');
