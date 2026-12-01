@@ -188,7 +188,10 @@ async function fixture(t, options = {}) {
       }
       return { stdout: name === serviceUnit ? unitState : name === socketUnit ? socketState : 'inactive' };
     }
-    if (action === 'reset-failed') return {};
+    if (action === 'reset-failed') {
+      if (options.acceptingOnReset) status = { ...status, state: 'accepting' };
+      return {};
+    }
     if (action === 'stop') {
       status = null;
       socketState = unitState = 'inactive';
@@ -375,6 +378,16 @@ test('an accepting candidate is never rolled back', async t => {
   assert.equal(f.events.filter(event => event[2] === 'restart').length, 1);
 });
 
+test('a candidate that starts accepting after rollback intent is written is never restarted', async t => {
+  const f = await fixture(t, { healthFails: true, acceptingOnReset: true });
+  await assert.rejects(f.cli(), /manual_recovery_required/);
+  assert.equal(f.current(), newSha);
+  assert.equal(f.state().state, 'accepting');
+  assert.equal(JSON.parse(fs.readFileSync(f.settings.intent)).phase, 'rolling_back');
+  assert.equal(f.events.filter(event => event[2] === 'restart').length, 1);
+  assert.deepEqual(f.events.at(-1), ctl('status'));
+});
+
 test('deploy lock serializes concurrent runs across asynchronous steps', async t => {
   const f = await fixture(t, { pauseRestart: true });
   const first = f.cli();
@@ -549,8 +562,21 @@ function hasCandidateMigration(file) {
 
 test('maintenance restores database only before admit and preserves previous database', async t => {
   const f = await fixture(t, { healthFails: true });
-  const result = await f.cli(['maintenance', newSha, '--foreground']);
+  const renameSync = fs.renameSync;
+  const observed = [];
+  const db = fs.realpathSync(f.settings.db);
+  const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === db) {
+      observed.push([f.current(), ...f.events.slice(-3)]);
+      assert.equal(f.state(), null);
+    }
+    return renameSync(from, to);
+  });
+  let result;
+  try { result = await f.cli(['maintenance', newSha, '--foreground']); }
+  finally { mock.mock.restore(); }
   assert.equal(result.result, 'rolled_back');
+  assert.deepEqual(observed, [[oldSha, unit('stop', socketUnit, serviceUnit), show(socketUnit), show(serviceUnit)]]);
   assert.equal(f.current(), oldSha);
   assert.equal(f.state().state, 'accepting');
   assert.equal(hasCandidateMigration(f.settings.db), false);

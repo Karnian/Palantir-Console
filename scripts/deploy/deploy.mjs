@@ -248,15 +248,21 @@ class Deployment {
     return this.finish(intent, result);
   }
 
-  async rollbackGate(intent) {
+  async rollbackGate(intent, { beforeRestart = false } = {}) {
     // Only stopped/failed units or the observed held boot are safe. An active
     // unit without a valid control response is an unknown state.
     const unit = await this.unitState(SERVICE);
     const status = await this.availableStatus();
     if (status?.gitShaFull === intent.to && status.state === 'accepting') {
+      if (beforeRestart) {
+        if (currentRelease(this.settings) === intent.from) switchRelease(this.settings, intent.to);
+        this.manual(intent, status, unit);
+      }
       if (currentRelease(this.settings) !== intent.to) this.manual(intent, status, unit);
       return { status, accepting: true };
     }
+    if (beforeRestart && this.isOld(intent, status) && status.state === 'committed'
+      && status.deployId === intent.deployId) return { status };
     if (status?.gitShaFull === intent.to && status.bootId !== intent.oldBootId && status.state === 'held'
       && (!intent.admitBootId || intent.admitBootId === status.bootId)) {
       // Leave room for the durable rollback write and systemd dispatch before
@@ -294,6 +300,7 @@ class Deployment {
     if (intent.phase !== 'rolling_back') this.mark(intent, 'rolling_back', { admitBootId: null });
     switchRelease(this.settings, intent.from);
     await this.systemctl('reset-failed', SERVICE);
+    await this.rollbackGate(intent, { beforeRestart: true });
     try { await this.systemctl('restart', SERVICE); } catch { /* Inspect the resulting state. */ }
     return this.verifyRollback(intent);
   }
@@ -390,12 +397,16 @@ class Deployment {
       this.manual(intent, await this.availableStatus());
     }
     this.mark(intent, 'maintenance_rolling_back', { admitBootId: null });
+    if (current === intent.to) {
+      const gate = await this.rollbackGate(intent);
+      if (gate.accepting) this.manual(intent, gate.status);
+    }
     await this.stop();
+    switchRelease(this.settings, intent.from);
     if (!intent.databaseRestored) {
       restoreBeforeAdmit(this.settings.db, this.backupPath(intent), intent.deployId);
       this.mark(intent, 'maintenance_rolling_back', { databaseRestored: true });
     }
-    switchRelease(this.settings, intent.from);
     if (intent.from === null) return this.finish(intent, 'first_cutover_rolled_back');
     await this.start();
     return this.verifyRollback(intent);
