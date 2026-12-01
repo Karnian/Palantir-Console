@@ -28,4 +28,22 @@ function fake_node {
   if [ "$1" = '-e' ]; then cat >/dev/null; fi
 }
 
-source "$1"
+function sqlite3 {
+  printf 'sqlite3 %s\n' "$*" >&2
+  local command="${*: -1}"
+  case "$command" in
+    '.backup "'*)
+      local target="${command#'.backup "'}"
+      target="${target%\"}"
+      printf 'fake database\n' > "$target"
+      ;;
+    'PRAGMA integrity_check;') printf '%s\n' "${INTEGRITY_RESULT:-ok}" ;;
+    *) return 2 ;;
+  esac
+}
+
+function npm {
+  printf 'npm %s\n' "$*" >&2
+}
+
+source "$1" <<< "$TEST_SHA"

@@ -281,16 +281,29 @@ systemctl --user is-active --quiet palantir-console.service
 
 ### 비상 수동 갱신
 
-구 direct unit으로 복구한 상태에서 배포 도구를 쓸 수 없는 경우의 비상 절차다. 서비스 중단을 공지하고 활성 작업이 끝났는지 확인한다.
+구 direct unit으로 복구한 상태에서 배포 도구를 쓸 수 없는 경우의 비상 절차다. 서비스 중단을 공지하고 활성 작업이 끝났는지 확인한 뒤 Bash에서 실행한다.
 
-```sh
-cd /home/ocrusr/palantir-console
+```bash
+set -euo pipefail
+umask 077
+cd "$HOME/palantir-console"
+root="$HOME/.local/share/palantir"
+db="$root/palantir.db"
+command -v sqlite3 >/dev/null
+test -f "$db"
 git fetch -q origin
 read -r SHA
 git log --oneline -1 "$SHA"
 systemctl --user stop palantir-console.service
-cp -p /home/ocrusr/.local/share/palantir/palantir.db \
-  /home/ocrusr/.local/share/palantir/palantir.db.bak-$(date +%Y%m%d-%H%M%S)
+state=$(systemctl --user show -p ActiveState --value palantir-console.service)
+test "$state" = inactive
+install -d -m 700 "$root/deploy-backups"
+backup_dir=$(mktemp -d "$root/deploy-backups/manual.XXXXXX")
+backup="$backup_dir/palantir.sqlite"
+sqlite3 -readonly "$db" ".backup \"$backup\""
+integrity=$(sqlite3 -readonly "$backup" 'PRAGMA integrity_check;')
+test "$integrity" = ok
+printf '%s\n' "$backup"
 git checkout -q "$SHA"
 PATH=/home/ocrusr/.local/opt/node/v22.23.4/bin:$PATH \
 NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \

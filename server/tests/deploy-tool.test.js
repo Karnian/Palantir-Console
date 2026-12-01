@@ -936,6 +936,9 @@ async function runRunbook(t, source, env = {}) {
   const { assertSpawnAllowed } = require('../utils/spawnGuard');
   const scratch = fs.mkdtempSync('/tmp/pd-book-');
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(scratch, 'palantir-console'));
+  fs.mkdirSync(path.join(scratch, '.local/share/palantir'), { recursive: true });
+  fs.writeFileSync(path.join(scratch, '.local/share/palantir/palantir.db'), 'fixture');
   const script = path.join(scratch, 'runbook.bash');
   fs.writeFileSync(script, source);
   const fake = path.join(__dirname, 'fixtures/deploy/runbook-fakes.bash');
@@ -971,4 +974,22 @@ test('runbook maintenance and cutover blocks fail fast and guard socket activati
   assert.equal(normal.code, 1);
   assert.doesNotMatch(normal.output, /git|maintenance/);
   assert.match(revert, /test ! -L "\$root\/current"[\s\S]*test ! -e "\$root\/deploy\/intent\.json"[\s\S]*systemctl --user stop[\s\S]*cp -p "\$old_units\/palantir-console\.service"[\s\S]*enable --now palantir-console\.service/);
+});
+
+test('emergency runbook backs up only an inactive service and checks integrity before checkout', async t => {
+  const [source] = runbookBlocks('비상 수동 갱신');
+  const active = await runRunbook(t, source, { APP_STATE: 'active' });
+  assert.equal(active.code, 1);
+  assert.match(active.output, /systemctl --user stop palantir-console\.service/);
+  assert.doesNotMatch(active.output, /sqlite3|git checkout|npm ci|systemctl --user start/);
+
+  const badBackup = await runRunbook(t, source, { INTEGRITY_RESULT: 'corrupt' });
+  assert.equal(badBackup.code, 1);
+  assert.match(badBackup.output, /systemctl --user stop[\s\S]*ActiveState[\s\S]*sqlite3 .*\.backup[\s\S]*PRAGMA integrity_check/);
+  assert.doesNotMatch(badBackup.output, /git checkout|npm ci|systemctl --user start/);
+
+  const healthy = await runRunbook(t, source);
+  assert.equal(healthy.code, 0);
+  assert.match(healthy.output, /git checkout -q/);
+  assert.match(healthy.output, /npm ci[\s\S]*systemctl --user start/);
 });
