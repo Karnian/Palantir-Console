@@ -169,7 +169,10 @@ async function fixture(t, options = {}) {
       }
       if (verb === 'merge-base') return {};
       if (verb === 'worktree' && sub === 'add') return writeCandidate(target, sha, false);
-      if (verb === 'worktree' && sub === 'remove') return fs.rmSync(target, { recursive: true, force: true });
+      if (verb === 'worktree' && sub === 'remove') {
+        await options.beforeRemove?.();
+        return fs.rmSync(target, { recursive: true, force: true });
+      }
     }
     if (command === settings.node) {
       if (argv[1] === 'ci') {
@@ -809,4 +812,22 @@ test('maintenance recovery checks the prior boot migration ledger before admitti
   await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
   assert.ok(!ops(f).includes('admit'));
   assert.ok(!f.events.some(event => event[2] === 'stop'));
+});
+
+test('gc holds the deploy lock until worktree removal completes', async t => {
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const f = await fixture(t, { beforeRemove: () => { started.resolve(); return resume.promise; } });
+  const sha = 'c'.repeat(40);
+  fs.mkdirSync(f.release(sha));
+  const marker = path.join(f.release(sha), '.git-palantir-installed');
+  fs.writeFileSync(marker, sha + '\n');
+  fs.utimesSync(marker, 1, 1);
+  const gc = f.cli(['gc']);
+  try {
+    await Promise.race([started.promise, gc]);
+    assert.ok(fs.existsSync(marker));
+    await assert.rejects(f.cli(), /deploy_locked/);
+  } finally { resume.resolve(); }
+  assert.deepEqual(await gc, { removed: [sha] });
 });

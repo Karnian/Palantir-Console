@@ -682,7 +682,7 @@ export async function deployCli(argv, deps = {}) {
       print(JSON.stringify(result));
       return result;
     }
-    if (command === 'gc') return ctx.gc(pending);
+    if (command === 'gc') return await ctx.gc(pending);
     if (mutating || (command === 'recover' && pending && pending.phase !== 'admitted')) await ctx.verifyUnitEnvironment();
     if (command === 'recover') return pending ? await ctx.recover(pending) : { result: 'nothing_to_recover' };
     if (pending) await ctx.recover(pending);
