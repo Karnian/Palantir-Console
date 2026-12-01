@@ -920,3 +920,55 @@ test('a reported SH1 generation cannot substitute for a missing live handshake',
   assert.ok(!ops(f).includes('drain'));
   assert.equal(f.current(), oldSha);
 });
+
+function runbookBlocks(section) {
+  const docs = fs.readFileSync(path.resolve(__dirname, '../../docs/runbook-ocr2-ops.md'), 'utf8');
+  const start = docs.indexOf('### ' + section + '\n');
+  assert.ok(start >= 0);
+  const end = docs.indexOf('\n##', start + 1);
+  return [...docs.slice(start, end < 0 ? undefined : end).matchAll(/```(?:bash|sh)\n([\s\S]*?)```/g)]
+    .map(match => match[1]);
+}
+
+async function runRunbook(t, source, env = {}) {
+  const { execFile } = require('node:child_process');
+  const { promisify } = require('node:util');
+  const { assertSpawnAllowed } = require('../utils/spawnGuard');
+  const scratch = fs.mkdtempSync('/tmp/pd-book-');
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const script = path.join(scratch, 'runbook.bash');
+  fs.writeFileSync(script, source);
+  const fake = path.join(__dirname, 'fixtures/deploy/runbook-fakes.bash');
+  assertSpawnAllowed({ command: fake, source: 'deploy runbook test' });
+  try {
+    const { stdout, stderr } = await promisify(execFile)(fake, [script], {
+      env: { PATH: '/usr/bin:/bin', HOME: scratch, TEST_SHA: newSha, ...env },
+      timeout: 5000,
+    });
+    return { code: 0, output: stdout + stderr };
+  } catch (error) {
+    return { code: error.code, output: error.stdout + error.stderr };
+  }
+}
+
+test('runbook maintenance and cutover blocks fail fast and guard socket activation', async t => {
+  const maintenance = runbookBlocks('유지보수 배포');
+  const [checkSh1, stage, activate, revert] = runbookBlocks('첫 전환(1회)');
+  for (const block of [...maintenance, checkSh1, stage, activate, revert]) {
+    assert.ok(block.startsWith('set -euo pipefail\n'));
+  }
+  const [strict] = activate.split('\n');
+  const activationTail = activate.slice(activate.indexOf('"$node" "$tool" maintenance '));
+  const source = strict + '\n' + activationTail;
+  for (const [exitCode, expected] of [['1', 1], ['0', 1]]) {
+    const result = await runRunbook(t, source, { MAINTENANCE_RESULT: exitCode });
+    assert.equal(result.code, expected);
+    assert.match(result.output, /maintenance/);
+    assert.doesNotMatch(result.output, /systemctl.*enable.*palantir-console\.socket/);
+  }
+
+  const normal = await runRunbook(t, maintenance[0]);
+  assert.equal(normal.code, 1);
+  assert.doesNotMatch(normal.output, /git|maintenance/);
+  assert.match(revert, /test ! -L "\$root\/current"[\s\S]*test ! -e "\$root\/deploy\/intent\.json"[\s\S]*systemctl --user stop[\s\S]*cp -p "\$old_units\/palantir-console\.service"[\s\S]*enable --now palantir-console\.service/);
+});

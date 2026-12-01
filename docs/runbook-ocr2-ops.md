@@ -77,19 +77,27 @@ tail -n 5 "$deploy_root/history.jsonl"
 
 ### 유지보수 배포
 
-짧은 중단을 공지하고 새 작업 제출을 중지한 뒤 같은 환경에서 실행한다.
+짧은 중단을 공지하고 새 작업 제출을 중지한다. 아래 블록은 ocr2에서 Bash로 실행한다.
 
-```sh
+```bash
+set -euo pipefail
+root="$HOME/.local/share/palantir"
+node="$HOME/.local/opt/node/v22.23.4/bin/node"
+tool="$root/deploy/tooling/scripts/deploy/deploy.mjs"
+test -L "$root/current"
+test -d "$root/current"
 git -C "$HOME/palantir-console" fetch -q origin
 read -r SHA
-"$node" "$tool" maintenance "$SHA"
+"$node" "$tool" maintenance "$SHA" --foreground
 ```
 
-설치·스모크 후 작업을 drain한다. 기한에 걸리면 배포가 취소된다. 운영자가 기존 작업을 더 기다릴지, 작업별 절차로 중단할지 결정한 뒤 다시 실행한다. 소켓과 앱 서비스를 둘 다 중지하고 inactive를 확인한 뒤 DB owner lock을 잡는다. SQLite 온라인 백업과 `integrity_check`를 거쳐 후보 migration을 적용하고, 새 앱을 검증한 뒤 작업 접수를 연다. 백업은 `deploy/maintenance-<deployId>.sqlite`에 남는다. admit 전 실패 시 도구가 DB를 복원할 수 있으며 교체 전 DB와 WAL/SHM은 `.before-restore-<deployId>` 이름으로 보존한다. accepting 이후에는 이전 백업을 운영 DB에 덮어쓰지 않는다.
+설치·스모크 후 작업을 drain한다. 도구는 unit의 `EnvironmentFile`, 파일의 `PALANTIR_DB`, 실행 중인 앱의 관리 소켓이 보고하는 DB 경로가 일치해야 진행한다. 기한에 걸리면 배포가 취소된다. 운영자가 기존 작업을 더 기다릴지, 작업별 절차로 중단할지 결정한 뒤 다시 실행한다. 소켓과 앱 서비스를 둘 다 중지하고 inactive를 확인한 뒤 DB owner lock을 잡는다. SQLite 온라인 백업과 `integrity_check`를 거쳐 후보 migration을 적용하고, 새 앱을 검증한 뒤 작업 접수를 연다. 백업은 `deploy/maintenance-<deployId>.sqlite`에 남는다. admit 전 실패 시 도구가 DB를 복원할 수 있으며 교체 전 DB와 WAL/SHM은 `.before-restore-<deployId>` 이름으로 보존한다. accepting 이후에는 이전 백업을 운영 DB에 덮어쓰지 않는다.
 
 SH1 갱신은 같은 유지보수 창에서 따로 한다. 새 관리형 세션 시작을 막고 활성 세션·대기 명령이 모두 0인지 확인한다. 새 고정 checkout을 설치하고 SH1 unit의 `ExecStart` 경로를 갱신한 뒤 다음 순서로 확인한다. 마지막 명령은 실제 handshake 세대와 고정 checkout의 기대 세대를 비교한다.
 
-```sh
+```bash
+set -euo pipefail
+node="$HOME/.local/opt/node/v22.23.4/bin/node"
 systemctl --user daemon-reload
 systemctl --user restart palantir-session-host.service
 systemctl --user is-active palantir-session-host.service
@@ -112,9 +120,10 @@ JS
 
 ### 첫 전환(1회)
 
-ocr2의 `ocrusr`에서 실행한다. 작업 제출을 중지하고 화면에서 활성 C1 턴과 Codex 턴이 모두 끝났는지 확인한다. 기존 SH1 세션과 대기 명령도 0이어야 한다. 아래 조회는 기존 runtime DB가 있을 때 읽기 전용으로 개수만 표시한다.
+ocr2의 `ocrusr`에서 실행한다. 작업 제출을 중지하고 화면에서 활성 C1 턴과 Codex 턴이 모두 끝났는지 확인한다. 기존 SH1 세션과 대기 명령도 0이어야 한다. 아래 조회는 기존 runtime DB가 있을 때 읽기 전용으로 개수를 확인하며 하나라도 0이 아니면 중단한다. 전환 블록은 같은 Bash 세션에서 차례로 실행한다.
 
-```sh
+```bash
+set -euo pipefail
 repo="$HOME/palantir-console"
 root="$HOME/.local/share/palantir"
 deploy_root="$root/deploy"
@@ -124,20 +133,25 @@ if [ -f "$repo/runtime/session-host/host.db" ]; then
   "$node" - "$repo/runtime/session-host/host.db" <<'JS'
 const { DatabaseSync } = require('node:sqlite');
 const db = new DatabaseSync(process.argv[2], { readOnly: true });
-console.table(db.prepare(`
+const counts = db.prepare(`
   SELECT 'active_sessions' AS kind, count(*) AS total FROM owned_sessions WHERE state = 'active'
   UNION ALL SELECT 'pending_controls', count(*) FROM control_requests WHERE state = 'accepted'
   UNION ALL SELECT 'pending_deliveries', count(*) FROM deliveries
     WHERE state IN ('queued','sending','written','provider_observed') AND outcome IS NULL
-`).all());
+`).all();
 db.close();
+console.table(counts);
+if (counts.some(row => row.total !== 0)) process.exitCode = 1;
 JS
 fi
 ```
 
 검토한 통합 SHA를 입력한다. 설치 도구와 SH1은 각각 고정 checkout에 둔다. 구 앱 checkout과 unit 사본은 되돌리기에 쓴다.
 
-```sh
+```bash
+set -euo pipefail
+test ! -e "$root/current"
+test ! -L "$root/current"
 read -r SHA
 git -C "$repo" fetch -q origin
 sha=$(git -C "$repo" rev-parse --verify "$SHA^{commit}")
@@ -145,6 +159,8 @@ git -C "$repo" merge-base --is-ancestor "$sha" origin/main
 install -d -m 700 "$deploy_root" "$root/run" "$root/tmp"
 old_units=$(mktemp -d "$deploy_root/old-units.XXXXXX")
 cp -p "$units/palantir-console.service" "$old_units/"
+cp -p "$HOME/.config/palantir/server.env" "$old_units/server.env"
+git -C "$repo" rev-parse HEAD > "$old_units/legacy.sha"
 printf '%s\n' "$old_units"  # 되돌릴 때 쓸 사본 위치
 git -C "$repo" worktree add --detach "$deploy_root/tooling" "$sha"
 sh1_checkout="$root/sh1-$sha"
@@ -158,12 +174,15 @@ git -C "$repo" worktree add --detach "$sh1_checkout" "$sha"
 
 `server.env`의 `HOST`가 ocr2 tailnet IP인지, `PORT=4177`과 `PALANTIR_DB=$root/palantir.db`에 해당하는 절대경로가 들어 있는지 확인한다. 앱·SH1 runtime 경로를 환경 파일로 덮어쓸 경우 아래 값과 일치시킨다. 구 unit의 drop-in이 있으면 먼저 `systemctl --user cat palantir-console.service`로 확인하고 앱 전용 설정을 환경 파일로 옮긴다.
 
-```sh
+```bash
+set -euo pipefail
 systemctl --user disable --now palantir-console.service
-systemctl --user show -p ActiveState palantir-console.service
-# inactive 및 기존 SH1 프로세스 종료 확인 후 runtime을 이관한다.
+app_state=$(systemctl --user show -p ActiveState --value palantir-console.service)
+test "$app_state" = inactive
+# 기존 SH1 프로세스가 종료된 것을 확인한 뒤 runtime을 이관한다.
 if [ -d "$repo/runtime/session-host" ]; then
-  test ! -e "$root/run/session-host" && mv -T "$repo/runtime/session-host" "$root/run/session-host"
+  test ! -e "$root/run/session-host"
+  mv -T "$repo/runtime/session-host" "$root/run/session-host"
 fi
 
 tool="$deploy_root/tooling/scripts/deploy/deploy.mjs"
@@ -178,34 +197,84 @@ sed -e "s|@HOME@|$HOME|g" -e "s|@PATH@|$(dirname "$node"):$HOME/.local/bin:/usr/
   "$deploy_root/tooling/deploy/systemd/palantir-session-host.service.in" > "$units/palantir-session-host.service"
 systemctl --user daemon-reload
 loginctl enable-linger "$USER"
-loginctl show-user "$USER" -p Linger
+linger=$(loginctl show-user "$USER" -p Linger --value)
+test "$linger" = yes
 systemctl --user enable --now palantir-session-host.service
-systemctl --user show -p ActiveState palantir-console.socket palantir-console.service
-# 두 앱 unit이 inactive이고 current 링크가 없는 첫 전환에서 실행한다.
+systemctl --user is-active --quiet palantir-session-host.service
+for unit in palantir-console.socket palantir-console.service; do
+  state=$(systemctl --user show -p ActiveState --value "$unit")
+  test "$state" = inactive
+done
+test ! -e "$root/current"
+test ! -L "$root/current"
 "$node" "$tool" maintenance "$sha" --foreground
+test -L "$root/current"
+test -d "$root/current"
+active_release=$(readlink -f "$root/current")
+test "$active_release" = "$root/releases/$sha"
+systemctl --user is-active --quiet palantir-console.socket
+systemctl --user is-active --quiet palantir-console.service
+app_pid=$(systemctl --user show -p MainPID --value palantir-console.service)
+sh1_pid=$(systemctl --user show -p MainPID --value palantir-session-host.service)
+test "$app_pid" -gt 0
+test "$sh1_pid" -gt 0
+app_group=$(systemctl --user show -p ControlGroup --value palantir-console.service)
+sh1_group=$(systemctl --user show -p ControlGroup --value palantir-session-host.service)
+test -n "$app_group"
+test -n "$sh1_group"
+test "$app_group" != "$sh1_group"
+"$node" "$tool" status | "$node" -e '
+const { control } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+if (control?.gitShaFull !== process.argv[1] || control.state !== "accepting" || !control.ready) process.exitCode = 1;
+' "$sha"
 systemctl --user enable palantir-console.socket
-systemctl --user show -p MainPID -p ControlGroup palantir-console.service palantir-session-host.service
-"$node" "$tool" status
 ```
 
-`Linger=yes`, 앱과 SH1의 `MainPID`가 각각 0보다 큰 값, 서로 다른 `ControlGroup`, 앱의 후보 SHA·`accepting`·`ready`를 확인한다. tailnet 클라이언트에서 공개 health의 동일 SHA·boot ID와 `listenMode=socket`을 확인한다.
+소켓은 도구가 후보 `current`를 만든 뒤에 기동한다. 위 검사를 모두 통과한 뒤에만 부팅 시 소켓이 시작되도록 등록한다. tailnet 클라이언트에서 공개 health의 동일 SHA·boot ID와 `listenMode=socket`을 확인한다.
 
-**구 unit 복원.** 첫 전환이 실패하면 `"$node" "$tool" status`로 상태를 확인한다. intent가 남아 있으면 `recover`가 전환을 이어서 완료하거나 롤백할 수 있다. DB 복원이 필요한 경우 `first_cutover_rolled_back` 결과와 `current`가 비어 있는 것을 확인한 뒤 다음을 실행한다. `old_units` 변수가 없으면 위에서 출력한 사본 위치를 넣는다. 앱이 이미 accepting이면 유지보수로 변경을 계획한다.
+**구 unit 복원.** 첫 전환이 작업 접수를 열기 전에 실패한 경우에만 사용한다. intent가 남아 있으면 `"$node" "$tool" status`로 상태를 확인한다. `recover`는 전환을 이어서 완료하거나 롤백할 수 있다. migration 단계까지 진행했다면 `first_cutover_rolled_back`으로 DB 복원이 끝났는지 먼저 확인한다. `current` 또는 intent가 남아 있거나 앱이 이미 accepting이면 여기서 멈추고 유지보수로 후속 조치를 계획한다. 아래 입력에는 앞서 출력한 구 unit 사본 디렉터리를 넣는다.
 
-```sh
-systemctl --user disable --now palantir-console.socket palantir-session-host.service
-systemctl --user stop palantir-console.service
-test ! -e "$repo/runtime/session-host" && {
-  if [ -d "$root/run/session-host" ]; then
-    install -d -m 700 "$repo/runtime"
-    mv -T "$root/run/session-host" "$repo/runtime/session-host"
+```bash
+set -euo pipefail
+repo="$HOME/palantir-console"
+root="$HOME/.local/share/palantir"
+units="$HOME/.config/systemd/user"
+read -r old_units
+test ! -e "$root/current"
+test ! -L "$root/current"
+test ! -e "$root/deploy/intent.json"
+test -f "$old_units/palantir-console.service"
+test -f "$old_units/server.env"
+legacy_sha=$(cat "$old_units/legacy.sha")
+checked_out=$(git -C "$repo" rev-parse HEAD)
+test "$checked_out" = "$legacy_sha"
+for unit in palantir-console.socket palantir-session-host.service; do
+  load_state=$(systemctl --user show -p LoadState --value "$unit")
+  if [ "$load_state" != not-found ]; then
+    systemctl --user disable --now "$unit"
+    state=$(systemctl --user show -p ActiveState --value "$unit")
+    test "$state" = inactive
   fi
-}
-mv "$units/palantir-console.socket" "$old_units/palantir-console.socket.cutover"
+done
+systemctl --user stop palantir-console.service
+app_state=$(systemctl --user show -p ActiveState --value palantir-console.service)
+test "$app_state" = inactive
+if [ -d "$root/run/session-host" ]; then
+  test ! -e "$repo/runtime/session-host"
+  install -d -m 700 "$repo/runtime"
+  mv -T "$root/run/session-host" "$repo/runtime/session-host"
+fi
+for unit in palantir-console.socket palantir-session-host.service; do
+  if [ -f "$units/$unit" ]; then
+    test ! -e "$old_units/$unit.cutover"
+    mv "$units/$unit" "$old_units/$unit.cutover"
+  fi
+done
+cp -p "$old_units/server.env" "$HOME/.config/palantir/server.env"
 cp -p "$old_units/palantir-console.service" "$units/palantir-console.service"
 systemctl --user daemon-reload
 systemctl --user enable --now palantir-console.service
-systemctl --user status palantir-console.service
+systemctl --user is-active --quiet palantir-console.service
 ```
 
 구 unit이 direct 모드로 기동했는지와 앞서 운영하던 SHA를 tailnet 클라이언트에서 확인한다.
