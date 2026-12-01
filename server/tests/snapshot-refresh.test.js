@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { EventEmitter } = require('node:events');
 const { createSnapshotRefreshService } = require('../services/snapshotRefreshService');
 const { fixture, request, COOKIE, TOKEN } = require('./helpers/session-hub-fixture.cjs');
@@ -473,8 +474,7 @@ test('Fleet registration, rename, SSH port, duplicate IDs and removal reach the 
   const answer = await http('get','/api/observe/answers?'+new URLSearchParams({
     machine:'alpha', key:instruction.session_key, instruction:instruction.id, rev:record.sha256 }));
   assert.equal(answer.body.status,'final');
-  assert.deepEqual(JSON.parse(fs.readFileSync(env.FAKE_ANSWER_LOG,'utf8').trim()).args.slice(0,7),
-    [...args.slice(0,5), '--remote-node', '/opt/team/bin/node']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(env.FAKE_ANSWER_LOG,'utf8').trim()).args.slice(0,7), args.slice(0,7));
   const twin = nodes.createNode({ ...fields, ssh_host: 'different-server' });
   const twinTarget = app.snapshotRefreshService.state().targets.find(t => t.node_id === twin.id);
   assert.equal(await collect(twinTarget.name),'machine_conflict');
@@ -488,6 +488,66 @@ test('Fleet registration, rename, SSH port, duplicate IDs and removal reach the 
   assert.equal((await list()).snapshots.some(s => s.machine_id === 'alpha'),false);
   assert.equal((await http('get','/api/observe/snapshots/alpha')).status,404);
   assert.ok(fs.existsSync(path.join(fx.dir,'alpha.json')));
+});
+
+test('Fleet answer queries find Node in the second PATH prefix segment over fake SSH', async t => {
+  const fx = setup(t);
+  await fx.service.shutdown();
+  const { setup: answerFixture } = require('./fixtures/session-snapshot/a1a.cjs');
+  const { runSnapshot } = require('../../scripts/lib/sessionSnapshotReader.cjs');
+  const remote = answerFixture(t);
+  const snapshot = runSnapshot(remote.options);
+  fs.writeFileSync(fx.env.FAKE_REFRESH_INPUT, JSON.stringify(snapshot));
+  const [first, second, defaultBin] = ['claude-bin', 'node-bin', 'default-bin'].map(name => path.join(fx.root, name));
+  for (const dir of [first, second, defaultBin]) fs.mkdirSync(dir);
+  fs.symlinkSync(process.execPath, path.join(second, 'node'));
+  fs.symlinkSync('/usr/bin/env', path.join(defaultBin, 'env'));
+
+  // Execute the command recorded by fake SSH against an isolated remote PATH.
+  const preload = path.join(fx.root, 'fake-remote-shell.cjs');
+  fs.writeFileSync(preload, `
+    const { readFileSync } = require('node:fs');
+    const { spawnSync } = require('node:child_process');
+    const argv = JSON.parse(readFileSync(process.env.FAKE_SSH_ARGV_LOG, 'utf8'));
+    const command = argv.slice(argv.indexOf('--') + 2).join(' ');
+    const result = spawnSync('/bin/sh', ['-c', command], {
+      env: { ...process.env, PATH: process.env.FAKE_REMOTE_PATH }, stdio: 'inherit',
+    });
+    process.exit(result.status ?? 1);
+  `);
+  const env = { ...fx.env, PALANTIR_SNAPSHOT_TARGETS: '[]' };
+  const answerScript = path.join(path.dirname(SCRIPT), 'fake-answer-cli.cjs');
+  const cliUrl = pathToFileURL(path.resolve(__dirname, '../../scripts/session-snapshot.mjs')).href;
+  const app = fx.app({
+    snapshotRefreshServiceOptions: { ...fx.options, env },
+    answerQueryServiceOptions: {
+      env: { ...remote.env, PALANTIR_SNAPSHOT_TARGETS: '[]', FAKE_REMOTE_PATH: defaultBin, FAKE_SSH_PRELOAD: preload },
+      scriptPath: answerScript,
+      spawn(command, argv, options) {
+        assert.equal(command, process.execPath);
+        assert.equal(argv[0], answerScript);
+        return spawn(command, ['--input-type=module', '--eval',
+          'const { main } = await import(process.argv[1]); process.exitCode = await main(process.argv.slice(2));',
+          cliUrl, ...argv.slice(1)], options);
+      },
+    },
+  });
+  const node = app.services.nodeService.createNode({ name: 'workstation', kind: 'ssh', ssh_host: 'h2',
+    ssh_user: 'codev', exposed_roots: ['/work'], node_prefix: first + ':' + second });
+  const service = app.snapshotRefreshService;
+  const target = () => service.state().targets.find(item => item.node_id === node.id);
+  service.refresh([target().name]);
+  await service.settled();
+  assert.equal(target().last_result.code, 'ok');
+  const listing = await request(app).get('/api/observe/snapshots').set('Cookie', COOKIE);
+  const record = listing.body.snapshots.find(item => item.machine_id === snapshot.machine.id);
+  const instruction = snapshot.instructions[0];
+  const answer = await request(app).get('/api/observe/answers?' + new URLSearchParams({
+    machine: record.machine_id, key: instruction.session_key, instruction: instruction.id, rev: record.sha256,
+  })).set('Cookie', COOKIE);
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.status, 'final');
+  assert.equal(answer.body.text, 'ANSWER_BODY_SENTINEL');
 });
 
 test('late collection from a replaced or deleted registration cannot publish', async t => {
@@ -557,6 +617,27 @@ async function configuredFleetNode(t) {
   assert.equal(service.state().targets[0].last_result.code, 'ok');
   return { app, node, startApp, service, log: fx.log };
 }
+
+test('an execution-disabled Fleet endpoint blocks its configured snapshot target before any pin', async t => {
+  const fx = setup(t);
+  await fx.service.shutdown();
+  const env = { ...fx.env, PALANTIR_SNAPSHOT_TARGETS: JSON.stringify([
+    { name: 'codev2', kind: 'ssh', host: 'codev@h2', machineId: 'm2' },
+  ]) };
+  const app = fx.app({ snapshotRefreshServiceOptions: { ...fx.options, env } });
+  const node = app.services.nodeService.createNode({ name: 'codev2', kind: 'ssh', ssh_user: 'codev',
+    ssh_host: 'h2', exposed_roots: ['/work'], can_execute: 0 });
+  const service = app.snapshotRefreshService;
+  const { targets, inactive_devices } = service.state();
+  assert.equal(inactive_devices.find(item => item.node_id === node.id).machine_id, null);
+  service.refresh();
+  await service.settled();
+  const calls = fs.readFileSync(fx.log, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual({
+    listed: targets.some(target => target.name === 'codev2'),
+    collected: calls.some(call => call.args.includes('codev@h2')),
+  }, { listed: false, collected: false });
+});
 
 test('configured snapshot collection and history survive deletion of the matching Fleet node', async t => {
   const { app, node, service, log } = await configuredFleetNode(t);

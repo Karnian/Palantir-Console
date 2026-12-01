@@ -1,6 +1,5 @@
 'use strict';
 
-const path = require('node:path');
 const { validSnapshotHost, validSnapshotPathPrefix } = require('./snapshotTargets');
 const { redactSecrets } = require('./memorySanitize');
 
@@ -50,14 +49,13 @@ function createFleetSnapshotRegistry(db) {
       const invalid = prefix !== undefined && !validSnapshotPathPrefix(prefix) ? 'invalid_node_prefix'
         : remote && !validSnapshotHost(host) ? 'invalid_connection' : undefined;
       const remotePathPrefix = legacy?.remoteNode ? undefined : prefix;
-      // The answer reader still takes a binary path through --remote-node.
-      const remoteNode = legacy?.remoteNode || (remotePathPrefix && !invalid
-        ? path.posix.join(remotePathPrefix.split(':')[0], 'node') : undefined);
       targets.push({ ...legacy, name: legacy?.name || 'fleet-' + n.generation, pinned: !!legacy, generation: n.generation, node: n.id,
-        displayName: displayName(n), kind: n.kind, host, port, remoteNode, remotePathPrefix,
+        displayName: displayName(n), kind: n.kind, host, port, remotePathPrefix,
         expectedId: n.snapshot_machine_id, machineId: n.machine_id || legacy?.machineId || null, invalid });
     }
-    return [...targets, ...configured.filter(t => !used.has(t) && !owners.get(t.machineId))];
+    const blocked = inactive.all();
+    return [...targets, ...configured.filter(t => !used.has(t) && !owners.get(t.machineId) &&
+      !blocked.some(n => sameEndpoint(t, n)))];
   }
   function current(target, configured) {
     return list(configured).find(t => t.generation === target.generation && t.host === target.host &&

@@ -31,7 +31,8 @@ function createAnswerQueryService(options = {}) {
       const cli = prepareSnapshotCli({ ...options, env, source: 'answer-query:cli' });
       const argv = target.kind === 'ssh' ? ['remote', '--host', target.host] : [];
       if (target.port) argv.push('--port', String(target.port));
-      if (target.remoteNode) argv.push('--remote-node', target.remoteNode);
+      if (target.remotePathPrefix) argv.push('--remote-path-prefix', target.remotePathPrefix);
+      else if (target.remoteNode) argv.push('--remote-node', target.remoteNode);
       argv.push('answer', '--instruction', `${expectedTarget.instrId}#${expectedTarget.ref}`,
         '--file-fp', expectedTarget.file_fp, '--emit-envelope');
       // Snapshot validation and CLI setup consume the same request-time budget.
