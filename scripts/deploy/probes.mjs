@@ -47,20 +47,23 @@ export function createControlClient(socketPath) {
   };
 }
 
-export async function shGeneration(settings, status) {
-  const owned = status.services?.owned ?? status.services?.ownedSessions ?? status.owned;
-  const reported = owned?.host_protocol_generation ?? owned?.protocol_generation ?? status.services?.protocol_generation;
-  if (Number.isSafeInteger(reported)) return reported;
+export async function shGeneration(settings) {
+  const socket = path.join(settings.shRuntime, 'host.sock');
+  let capability;
   try {
-    const capability = fs.readFileSync(path.join(settings.shRuntime, 'capability'), 'utf8').trim();
-    const response = await jsonLine(path.join(settings.shRuntime, 'host.sock'), { type: 'hello', capability }, 1500);
-    if (response.type === 'hello' && Number.isSafeInteger(response.protocol_generation)) return response.protocol_generation;
+    capability = fs.readFileSync(path.join(settings.shRuntime, 'capability'), 'utf8').trim();
+  } catch (error) {
+    if (error.code === 'ENOENT' && !fs.existsSync(socket)) return null;
     fail('sh1_generation_unavailable');
-  } catch {
-    // An inactive host has no running generation. Socket/handshake failures
-    // from an active host must fail closed.
-    return null;
   }
+  let response;
+  try { response = await jsonLine(socket, { type: 'hello', capability }, 1500); }
+  catch (error) {
+    if (['ENOENT', 'ECONNREFUSED'].includes(error.code)) return null;
+    fail('sh1_generation_unavailable');
+  }
+  if (response.type !== 'hello' || !Number.isSafeInteger(response.protocol_generation)) fail('sh1_generation_unavailable');
+  return response.protocol_generation;
 }
 
 export function healthProbe({ host, port }, timeoutMs = 1000) {

@@ -59,9 +59,11 @@ async function fixture(t, options = {}) {
   const envFile = path.join(home, 'server.env');
   const dbFile = path.join(home, 'production.sqlite');
   const controlSocket = path.join(home, 'control.sock');
+  const shRuntime = path.join(home, 'sh1');
   fs.writeFileSync(envFile, [
     'HOST=127.0.0.1', `PORT=${httpServer.address().port}`, `PALANTIR_DB=${dbFile}`,
-    `PALANTIR_TOKEN=${token}`, `PALANTIR_CONTROL_SOCKET=${controlSocket}`, '',
+    `PALANTIR_TOKEN=${token}`, `PALANTIR_CONTROL_SOCKET=${controlSocket}`,
+    `PALANTIR_SESSION_HOST_RUNTIME_DIR=${shRuntime}`, '',
   ].join('\n'));
   const settings = readSettings({ home, envFile });
   old.dbPath = dbFile;
@@ -156,6 +158,29 @@ async function fixture(t, options = {}) {
   await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
 
+  if (!options.noSh1) {
+    const capability = 'local-sh1-capability-fixture';
+    fs.mkdirSync(shRuntime);
+    fs.writeFileSync(path.join(shRuntime, 'capability'), capability);
+    let handshake = 0;
+    const sh1 = net.createServer(connection => {
+      connection.setEncoding('utf8');
+      let buffer = '';
+      connection.on('error', () => {});
+      connection.on('data', data => {
+        buffer += data;
+        if (!buffer.includes('\n')) return;
+        assert.deepEqual(JSON.parse(buffer), { type: 'hello', capability });
+        events.push(['sh1', 'hello']);
+        const generation = options.sh1Generations?.[handshake++] ?? 1;
+        connection.end(JSON.stringify({ type: 'hello', protocol_generation: generation }) + '\n');
+      });
+    });
+    sh1.listen(path.join(shRuntime, 'host.sock'));
+    await once(sh1, 'listening');
+    t.after(() => new Promise(resolve => sh1.close(resolve)));
+  }
+
   const beforeRestart = { promise: new Promise(resolve => { releaseCheck = resolve; }), release: releaseCheck };
   let unblock;
   const blocked = new Promise(resolve => { unblock = resolve; });
@@ -210,7 +235,7 @@ async function fixture(t, options = {}) {
       if (argv[2] === '--property=ControlGroup') {
         return { stdout: options.sharedCgroup ? '/shared' : `/user.slice/${name}` };
       }
-      return { stdout: name === serviceUnit ? unitState : name === socketUnit ? socketState : 'inactive' };
+      return { stdout: name === serviceUnit ? unitState : name === socketUnit ? socketState : options.sh1UnitState ?? 'inactive' };
     }
     if (action === 'reset-failed') {
       if (options.acceptingOnReset) status = { ...status, state: 'accepting' };
@@ -328,9 +353,7 @@ test('refuses a candidate without planMigrations and mismatched SH1 generation',
   fs.appendFileSync(database, '\nexports.planMigrations = undefined;\n');
   await assert.rejects(f.cli(), /migration_check_unavailable/);
   // A fresh candidate path avoids deliberately reloading an immutable release.
-  f.setStatus({ ...f.old, services: { ...services, owned: { protocol_generation: 2 } } });
-  const isolated = await fixture(t);
-  isolated.setStatus({ ...f.state(), dbPath: isolated.settings.db });
+  const isolated = await fixture(t, { sh1Generations: [2] });
   await assert.rejects(isolated.cli(), /sh1_generation_mismatch/);
   assert.deepEqual(ops(isolated), ['status']);
 });
@@ -372,9 +395,10 @@ test('successful deploy follows the exact fake command and control sequence', as
     show(socketUnit), ctl('status'), ['probe', '/api/health', 'accepting'],
     ['git', 'worktree', 'add', '--detach', f.release(newSha), newSha],
     [f.settings.node, path.join(path.dirname(f.settings.node), 'npm'), 'ci', '--omit=dev'],
-    [f.settings.node, '--permission', '--allow-fs-read=*', f.events[8][3], '--allow-addons',
+    ['sh1', 'hello'],
+    [f.settings.node, '--permission', '--allow-fs-read=*', f.events[9][3], '--allow-addons',
       path.resolve(__dirname, '../../scripts/deploy/smoke.cjs'), path.join(f.release(newSha), 'server/index.js')],
-    ctl('status'), ctl('drain', id, ['deadlineMs', 100_004]), ctl('status'), ctl('commit', id),
+    ctl('status'), ctl('drain', id, ['deadlineMs', 100_004]), ctl('status'), ['sh1', 'hello'], ctl('commit', id),
     unit('restart', serviceUnit), ctl('status'), ['probe', '/api/health', 'held'], ctl('status'),
     ctl('admit', id, ['bootId', 'boot-1']), ctl('status'), ['probe', '/api/health', 'accepting'],
   ]);
@@ -447,7 +471,7 @@ test('install-units refuses wildcard and resolves all placeholders without leaki
     await assert.rejects(installUnits(['--env-file', envFile, '--host', addr], opts), /wildcard_or_invalid_listen_address/);
   }
   const argv = [envFile, '--host', '::1', '--port', '4789', '--node', '/opt/pinned/bin/node',
-    '--session-host-unit', 'sh1-test.service', '--session-host-runtime-dir', '/var/sh1'];
+    '--session-host-unit', 'sh1-test.service', '--session-host-runtime-dir', f.settings.shRuntime];
   const entries = await installUnits([...argv, '--dry-run'], opts);
   assert.deepEqual(calls, []);
   assert.equal(fs.existsSync(path.join(home, '.config/systemd/user')), false);
@@ -455,7 +479,7 @@ test('install-units refuses wildcard and resolves all placeholders without leaki
   assert.match(units[socketUnit], /ListenStream=\[::1\]:4789/);
   assert.match(units[serviceUnit], /ExecStart="\/opt\/pinned\/bin\/node" server\/index.js/);
   assert.match(units[serviceUnit], /PALANTIR_SESSION_HOST_UNIT=sh1-test.service/);
-  assert.match(units[serviceUnit], /PALANTIR_SESSION_HOST_RUNTIME_DIR=\/var\/sh1/);
+  assert.ok(units[serviceUnit].includes(`PALANTIR_SESSION_HOST_RUNTIME_DIR=${f.settings.shRuntime}`));
   assert.ok(units[serviceUnit].includes(`EnvironmentFile=${envFile}\n`));
   assert.ok(units[serviceUnit].includes(`PALANTIR_CONTROL_SOCKET=${f.settings.controlSocket}`));
   assert.doesNotMatch(f.printed.join('\n'), /@[A-Z_]+@|private-env-token-fixture/);
@@ -877,4 +901,22 @@ test('recovery rolls back a restart loop but leaves an ordinary activation alone
       assert.ok(!f.events.some(event => event[2] === 'restart'));
     }
   }
+});
+
+test('a changed live SH1 generation cancels and reverts current immediately before commit', async t => {
+  const f = await fixture(t, { sh1Generations: [1, 2] });
+  await assert.rejects(f.cli(), /sh1_generation_mismatch/);
+  assert.deepEqual(f.events.filter(event => event[0] === 'sh1'), [['sh1', 'hello'], ['sh1', 'hello']]);
+  assert.deepEqual(ops(f).slice(-2), ['status', 'cancel']);
+  assert.ok(!ops(f).includes('commit'));
+  assert.ok(!f.events.some(event => event[2] === 'restart'));
+  assert.equal(f.current(), oldSha);
+  assert.equal(f.history[0].result, 'sh1_check_failed');
+});
+
+test('a reported SH1 generation cannot substitute for a missing live handshake', async t => {
+  const f = await fixture(t, { noSh1: true, sh1UnitState: 'active' });
+  await assert.rejects(f.cli(), /sh1_generation_unavailable/);
+  assert.ok(!ops(f).includes('drain'));
+  assert.equal(f.current(), oldSha);
 });

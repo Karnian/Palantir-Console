@@ -222,9 +222,8 @@ class Deployment {
     return old;
   }
 
-  async checkRelease(release, old) {
-    planReleaseMigrations(release, this.settings.db);
-    const actual = await shGeneration(this.settings, old);
+  async checkSh1(release) {
+    const actual = await shGeneration(this.settings);
     if (actual === null) {
       const state = await this.unitState(this.settings.shUnit);
       if (state !== 'inactive' && state !== 'failed') fail('sh1_generation_unavailable');
@@ -383,6 +382,11 @@ class Deployment {
     this.mark(intent, 'switching');
     switchRelease(this.settings, intent.to);
     this.mark(intent, 'committing', { commitStartedAt: this.now() });
+    try { await this.checkSh1(this.release(intent.to)); }
+    catch (error) {
+      await this.cancel(intent, await this.availableStatus(), 'sh1_check_failed');
+      throw error;
+    }
     let committed;
     try { committed = await this.control('commit', { deployId: intent.deployId }); }
     catch (error) {
@@ -711,7 +715,10 @@ export async function deployCli(argv, deps = {}) {
     if (command === 'maintenance' && from && (old.state !== 'accepting' || old.gitShaFull !== from)) fail('active_release_mismatch');
     if (old && !ctx.dbAgrees(old)) fail('db_path_unverified');
 
-    const check = command === 'deploy' ? release => ctx.checkRelease(release, old) : undefined;
+    const check = command === 'deploy' ? async release => {
+      planReleaseMigrations(release, ctx.settings.db);
+      await ctx.checkSh1(release);
+    } : undefined;
     return await withRelease(ctx, to, { dryRun, noInstall: values['no-install'], protectedSha: from, check }, async () => {
       if (dryRun || from === to) {
         const result = { result: dryRun ? 'dry_run' : 'already_current', from, to };
