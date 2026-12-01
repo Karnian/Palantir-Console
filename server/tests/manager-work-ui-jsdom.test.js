@@ -416,6 +416,45 @@ test('review 6 a Claude result matching the previous turn stays visible after a 
   assert.deepEqual(messages, ['첫 작업', report, '두 번째 작업', '긴 세션 기록 · 일부 생략', report]);
 });
 
+test('review 7 full Claude events retain mixed tool input and tool result content', async (t) => {
+  const longInput = 'a'.repeat(4500) + ' long-input-tail';
+  const longResult = 'b'.repeat(4500) + ' long-result-tail';
+  const documents = {
+    1: { message: { type: 'assistant', message: { content: [
+      { type: 'text', text: '도구를 사용합니다' },
+      { type: 'tool_use', name: 'tool', input: { payload: longInput } },
+    ] } } },
+    2: { message: { type: 'user', message: { content: [
+      { type: 'tool_result', tool_use_id: 'tool-id', content: [{ type: 'text', text: longResult }] },
+    ] } } },
+  };
+  let reads = 0;
+  const e = setup(t, async (url) => {
+    const seq = /events\/(\d+)$/.exec(url)?.[1];
+    if (seq) {
+      reads++;
+      return { text: JSON.stringify(documents[seq]) };
+    }
+    return { ...conversation, events: [{ seq: 2, created_at: 2, truncated: true }, { seq: 1, created_at: 1, truncated: true }] };
+  });
+  e.detail();
+  await tick();
+  e.button('전문 보기').click();
+  await tick();
+  assert.match(e.root.textContent, /long-input-tail/);
+  e.button('전문 보기').click();
+  await tick();
+  assert.match(e.root.textContent, /long-result-tail/);
+  assert.match(e.root.textContent, /도구를 사용합니다/);
+  e.button('전문 닫기').click();
+  await tick();
+  assert.doesNotMatch(e.root.textContent, /long-input-tail/);
+  e.button('전문 보기').click();
+  await tick();
+  assert.match(e.root.textContent, /long-input-tail/);
+  assert.equal(reads, 2);
+});
+
 function scheduledTimers(e) {
   const scheduled = new Map();
   const set = e.window.setTimeout.bind(e.window), clear = e.window.clearTimeout.bind(e.window);

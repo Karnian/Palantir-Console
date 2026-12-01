@@ -542,8 +542,11 @@ function conversationRecords(data, older, fullText) {
       lastAssistant = undefined;
       if (duplicate) continue;
     }
-    const text = assistant || (msg?.type === 'result' ? msg.result : full?.text);
-    if (text) records.push({ ...record, text });
+    const text = assistant || (msg?.type === 'result' ? msg.result : '');
+    const structured = full?.text !== undefined &&
+      (!text || (Array.isArray(content) && content.some((block) => block.type !== 'text')));
+    if (structured) records.push({ ...record, text: text || '긴 세션 기록', seq: event.seq, full, structured });
+    else if (text) records.push({ ...record, text });
     if (assistant) lastAssistant = assistant;
   }
   return records.filter((record) => typeof record.text === 'string' && record.text)
@@ -692,6 +695,10 @@ export function ManagerWorkDetail({ selection }) {
     }
   }
   async function openEvent(seq) {
+    if (fullText[seq]?.text !== undefined) {
+      setFullText((state) => ({ ...state, [seq]: { ...state[seq], expanded: !state[seq].expanded } }));
+      return;
+    }
     if (pendingEvents.current.has(seq)) return;
     pendingEvents.current.add(seq);
     const save = (value) => {
@@ -700,7 +707,7 @@ export function ManagerWorkDetail({ selection }) {
     save({ loading: true });
     try {
       const result = await apiFetch(endpoint('conversation/events/' + seq));
-      save({ text: result.text });
+      save({ text: result.text, expanded: true });
     } catch (err) {
       save({ error: describe(err) });
     } finally {
@@ -727,9 +734,12 @@ export function ManagerWorkDetail({ selection }) {
     >이전 기록</button>`}
     ${records.map((r) => html`<div class="owned-message">
       <small>${r.role === 'user' ? '사용자' : providerName(work.provider)}</small>
-      <p>${r.text}</p>
+      ${r.structured && r.full.expanded
+        ? html`<pre class="manager-work-event-text" tabindex="0">${r.full.text}</pre>`
+        : html`<p>${r.text}</p>`}
       ${r.seq != null && html`<button type="button" class="ghost" disabled=${r.full?.loading}
-        onClick=${() => openEvent(r.seq)}>${r.full?.loading ? OWNED_COPY.loading : '전문 보기'}</button>`}
+        aria-expanded=${!!r.full?.expanded}
+        onClick=${() => openEvent(r.seq)}>${r.full?.loading ? OWNED_COPY.loading : r.full?.expanded ? '전문 닫기' : '전문 보기'}</button>`}
       ${r.full?.error && html`<p role="status">${r.full.error}</p>`}
     </div>`)}
     ${data?.resolvable_turn != null && html`<div><p>결과 불명</p>
