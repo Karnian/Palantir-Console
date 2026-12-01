@@ -499,7 +499,7 @@ test('Fleet SSH ports are passed as SSH options, with invalid ports rejected bef
   }
 });
 
-test('remote Node PATH prefixes search each directory and the remote PATH without env', async t => {
+test('remote Node PATH prefixes use a quoted sh command under POSIX and csh-like login shells', async t => {
   const f = fixture(t);
   const dirs = ['claude', 'node', 'default'].map(name => path.join(f.root, name));
   const [first, second, fallback] = dirs;
@@ -511,13 +511,20 @@ test('remote Node PATH prefixes search each directory and the remote PATH withou
   assert.equal(result.code, 0, result.errors());
   const ssh = JSON.parse(fs.readFileSync(f.env.FAKE_SSH_ARGV_LOG));
   assert.deepEqual(ssh.slice(0, 4), ['-o', 'BatchMode=yes', '--', 'synthetic@host']);
+  const remoteCommand = ssh.slice(4).join(' ');
+  assert.equal(remoteCommand, "/bin/sh -c 'PATH=" + first + ':' + second + ':"$PATH" exec node "$@"\' node --no-warnings -');
+  const cshLike = path.join(f.root, 'csh-like');
+  fs.writeFileSync(cshLike, '#!/bin/sh\ncase "$2" in [a-zA-Z_]*=*) exit 64;; esac\nexec /bin/sh "$@"\n', { mode: 0o700 });
+  const shellOptions = { env: { PATH: fallback }, encoding: 'utf8' };
+  assert.equal(spawnSync(cshLike, ['-c', 'PATH=/bin exec node'], shellOptions).status, 64);
   for (const dir of dirs) {
     const binary = path.join(dir, 'node');
-    const probe = spawnSync('/bin/sh', ['-c', ssh.slice(4).join(' ')],
-      { env: { PATH: fallback }, encoding: 'utf8' });
-    assert.ifError(probe.error);
-    assert.equal(probe.status, 0, probe.stderr);
-    assert.equal(probe.stdout, binary + '\n--no-warnings\n-\n');
+    for (const shell of ['/bin/sh', cshLike]) {
+      const probe = spawnSync(shell, ['-c', remoteCommand], shellOptions);
+      assert.ifError(probe.error);
+      assert.equal(probe.status, 0, probe.stderr);
+      assert.equal(probe.stdout, binary + '\n--no-warnings\n-\n');
+    }
     fs.unlinkSync(binary);
   }
   const denied = recordingSpawn(t);
