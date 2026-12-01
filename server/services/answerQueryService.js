@@ -15,9 +15,9 @@ function createAnswerQueryService(options = {}) {
   const clock = options.clock || (() => new Date());
   const now = () => new Date(clock()).toISOString();
   const timeoutMs = Math.min(options.timeoutMs ?? 30000, 30000);
-  let targets = [];
+  let targets = []; let validConfig = true;
   try { targets = parseSnapshotTargets(env.PALANTIR_SNAPSHOT_TARGETS); }
-  catch { (options.warn || console.warn)('snapshot_targets_invalid'); }
+  catch { validConfig = false; (options.warn || console.warn)('snapshot_targets_invalid'); }
   const active = new Map(); const locked = new Map(); const cooling = new Map();
   let closed = false; let shutdownPromise;
   const status = (value, reason) => ({ status: value, reason, text: null, truncated: false,
@@ -26,8 +26,11 @@ function createAnswerQueryService(options = {}) {
   async function execute(machineId, expectedTarget, target, run) {
     let remoteUncertain = true;
     try {
+      const current = () => !target.generation || options.registry.current(target, targets)?.machineId === machineId;
+      if (!current()) return status('unavailable', 'exec_failed');
       const cli = prepareSnapshotCli({ ...options, env, source: 'answer-query:cli' });
       const argv = target.kind === 'ssh' ? ['remote', '--host', target.host] : [];
+      if (target.port) argv.push('--port', String(target.port));
       if (target.remoteNode) argv.push('--remote-node', target.remoteNode);
       argv.push('answer', '--instruction', `${expectedTarget.instrId}#${expectedTarget.ref}`,
         '--file-fp', expectedTarget.file_fp, '--emit-envelope');
@@ -50,6 +53,7 @@ function createAnswerQueryService(options = {}) {
         return status('unavailable', 'exec_failed');
       }
       remoteUncertain = envelope.status === 'unavailable' && envelope.reason === 'timeout';
+      if (!current()) return status('unavailable', 'exec_failed');
       return Object.fromEntries(FIELDS.map(key => [key, envelope[key]]));
     } catch (error) {
       if (error.code === 'reap_failed' || run.reaping && await run.reaping.then(() => false, () => true)) {
@@ -82,7 +86,8 @@ function createAnswerQueryService(options = {}) {
     const instruction = result.snapshot.instructions.find(value => value.id === instructionId && value.session_key === sessionKey);
     if (!session || !instruction) throw fail('not_found', 404);
     if (!session.file_fp) return Promise.resolve(status('target_changed', 'file_missing'));
-    const target = targets.find(value => value.machineId === machineId);
+    const available = validConfig && options.registry ? options.registry.list(targets) : targets;
+    const target = available.find(value => value.machineId === machineId && !value.invalid);
     if (!target) throw fail('snapshot_unavailable', 503);
     if (closed || locked.has(machineId)) return Promise.resolve(status('unavailable', 'exec_failed'));
     const expectedTarget = { instrId: instruction.id, ref: instruction.ref, file_fp: session.file_fp };

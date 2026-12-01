@@ -95,7 +95,7 @@ export function runExecutor({ target, bundle, sshBin = 'ssh', env = process.env,
   const detached = env.PALANTIR_SNAPSHOT_EXECUTOR_GROUP !== 'inherit';
   const command = target.kind === 'local' ? process.execPath : resolveExecutable(sshBin, env);
   const args = target.kind === 'local' ? ['--no-warnings', '-']
-    : ['-o', 'BatchMode=yes', '--', target.host, target.remoteNode || 'node', '--no-warnings', '-'];
+    : ['-o', 'BatchMode=yes', ...(target.port ? ['-p', String(target.port)] : []), '--', target.host, target.remoteNode || 'node', '--no-warnings', '-'];
   spawnGuard.assertSpawnAllowed({ command, source: 'session-snapshot:executor' });
   return new Promise((resolve, reject) => {
     const child = spawnImpl(command, args, { shell: false, detached, env, stdio: ['pipe', 'pipe', 'pipe'] });

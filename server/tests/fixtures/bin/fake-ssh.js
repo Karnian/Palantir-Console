@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 const fs = require('node:fs');
 const { spawn } = require('node:child_process');
-const args = process.argv.slice(2);
+const original = process.argv.slice(2);
+const args = [...original];
+if (args[2] === '-p' && /^\d{1,5}$/.test(args[3]) && Number(args[3]) >= 1 && Number(args[3]) <= 65535)
+  args.splice(2, 2);
 if (args.length !== 7 || args[0] !== '-o' || args[1] !== 'BatchMode=yes' || args[2] !== '--'
   || !args[3] || !args[4] || args[5] !== '--no-warnings' || args[6] !== '-') process.exit(255);
-if (process.env.FAKE_SSH_ARGV_LOG) fs.writeFileSync(process.env.FAKE_SSH_ARGV_LOG, JSON.stringify(args));
+if (process.env.FAKE_SSH_ARGV_LOG) fs.writeFileSync(process.env.FAKE_SSH_ARGV_LOG, JSON.stringify(original));
 if (process.env.FAKE_SSH_STDERR) process.stderr.write(process.env.FAKE_SSH_STDERR);
 const mode = process.env.FAKE_SSH_MODE;
 if (mode === 'hang') { process.stdin.resume(); setInterval(function hang() {}, 1000); }

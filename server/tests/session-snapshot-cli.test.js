@@ -484,3 +484,17 @@ test('U7 real local CLI collects transcripts without Orca installation or artifa
     assert.equal(snapshot.coverage.orca.state, flags.length ? 'unavailable' : 'off');
   }
 });
+
+test('Fleet SSH ports are passed as SSH options, with invalid ports rejected before spawning', async t => {
+  const f = fixture(t);
+  const argv = args(f);
+  const result = await invoke(f,[...argv,'--port','2217']);
+  assert.equal(result.code,0,result.errors());
+  const ssh = JSON.parse(fs.readFileSync(f.env.FAKE_SSH_ARGV_LOG));
+  assert.deepEqual(ssh.slice(0,6), ['-o','BatchMode=yes','-p','2217','--','synthetic@host']);
+  for (const port of ['0','65536','22x','-V']) {
+    const invalid = await invoke(f,[...argv,'--port',port]);
+    assert.equal(invalid.code,2);
+    assert.equal(invalid.spawns(),0);
+  }
+});

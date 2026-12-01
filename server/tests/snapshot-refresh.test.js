@@ -181,7 +181,7 @@ test('routes require exact Origin and cookie, forbid bearer/hub tokens, validate
   const status = await request(app).get(`${BASE}/status`).set('Cookie', COOKIE);
   assert.equal(status.status, 200); assert.equal(status.headers['cache-control'], 'no-store');
   assert.equal(status.body.auto_interval_ms, 0);
-  assert.deepEqual(Object.keys(status.body.targets[0]).sort(), ['name', 'machine_id', 'running',
+  assert.deepEqual(Object.keys(status.body.targets[0]).sort(), ['name', 'machine_id', 'node_id', 'display_name', 'running',
     'last_success_at', 'last_attempt_at', 'last_result', 'locked'].sort());
   assert.deepEqual(status.body.targets[0].last_result, { code: 'ok' });
   const empty = await request(app).post(`${BASE}/refresh`).set('Cookie', COOKIE)
@@ -431,5 +431,144 @@ test('target Orca opt-in validates true only and gives explicit binary precedenc
     service.refresh(); await service.settled();
     const argv = JSON.parse(fs.readFileSync(fx.log, 'utf8').trim()).args;
     assert.deepEqual(argv.filter((v, i) => v.startsWith('--orca') || argv[i - 1] === '--orca-bin'), expected);
+  }
+});
+
+test('Fleet registration, rename, SSH port, duplicate IDs and removal reach the snapshot and answer APIs without restart', async t => {
+  const fx = setup(t);
+  await fx.service.shutdown();
+  fs.unlinkSync(path.join(fx.dir, 'alpha.json'));
+  const env = { ...fx.env, PALANTIR_SNAPSHOT_TARGETS: '[]', FAKE_ANSWER_LOG: path.join(fx.root,'answers.log') };
+  const app = fx.app({ snapshotRefreshServiceOptions: { ...fx.options, env },
+    answerQueryServiceOptions: { env, scriptPath: path.join(path.dirname(SCRIPT),'fake-answer-cli.cjs') } });
+  const http = (verb, url) => request(app)[verb](url).set('Cookie', COOKIE).set('Origin','http://localhost');
+  const nodes = app.services.nodeService;
+  const fields = { name: '작업실 기기', kind: 'ssh', ssh_host: 'workstation-7', ssh_user: 'worker',
+    ssh_port: 2229, exposed_roots: ['/workspace'], node_prefix: '/opt/team/bin' };
+  const created = await http('post', '/api/nodes').send(fields);
+  assert.equal(created.status, 201);
+  const node = created.body.node;
+  const target = () => app.snapshotRefreshService.state().targets.find(t => t.node_id === node.id);
+  assert.equal(target().machine_id, null);
+  async function collect(targetName) {
+    const pending = await http('post', BASE+'/refresh').send({ targets: [targetName] });
+    assert.equal(pending.status, 202);
+    await app.snapshotRefreshService.settled();
+    return app.snapshotRefreshService.state().targets.find(t => t.name === targetName)?.last_result.code;
+  }
+  assert.equal(await collect(target().name), 'ok');
+  assert.equal(target().machine_id, 'alpha');
+  const args = JSON.parse(fs.readFileSync(fx.log,'utf8').trim()).args;
+  assert.deepEqual(args.slice(0,7), ['remote','--host','worker@workstation-7','--port','2229','--remote-node','/opt/team/bin/node']);
+  const list = async () => (await http('get','/api/observe/snapshots')).body;
+  const before = await list();
+  assert.equal(before.snapshots.find(s => s.machine_id === 'alpha').machine_label, '작업실 기기');
+  nodes.updateNode(node.id,{ name: '렌더 서버' });
+  const after = await list();
+  assert.notEqual(before.rev, after.rev);
+  const record = after.snapshots.find(s => s.machine_id === 'alpha');
+  assert.equal(record.machine_label,'렌더 서버');
+  const instruction = fx.alpha.instructions[0];
+  const answer = await http('get','/api/observe/answers?'+new URLSearchParams({
+    machine:'alpha', key:instruction.session_key, instruction:instruction.id, rev:record.sha256 }));
+  assert.equal(answer.body.status,'final');
+  assert.deepEqual(JSON.parse(fs.readFileSync(env.FAKE_ANSWER_LOG,'utf8').trim()).args.slice(0,7),args.slice(0,7));
+  const twin = nodes.createNode({ ...fields, ssh_host: 'different-server' });
+  const twinTarget = app.snapshotRefreshService.state().targets.find(t => t.node_id === twin.id);
+  assert.equal(await collect(twinTarget.name),'machine_conflict');
+  assert.equal((await list()).snapshots.find(s => s.machine_id === 'alpha').machine_label,'렌더 서버');
+  nodes.updateNode(node.id,{can_execute:0,files_only:1});
+  assert.equal(target(), undefined);
+  assert.equal(app.snapshotRefreshService.state().inactive_devices.find(t => t.node_id === node.id).machine_id, 'alpha');
+  assert.ok((await list()).snapshots.some(s => s.machine_id === 'alpha'));
+  assert.equal((await http('delete','/api/nodes/'+node.id)).status,200);
+  assert.equal(target(), undefined);
+  assert.equal((await list()).snapshots.some(s => s.machine_id === 'alpha'),false);
+  assert.equal((await http('get','/api/observe/snapshots/alpha')).status,404);
+  assert.ok(fs.existsSync(path.join(fx.dir,'alpha.json')));
+});
+
+test('late collection from a replaced or deleted registration cannot publish', async t => {
+  const fx = setup(t);
+  await fx.service.shutdown();
+  fs.unlinkSync(path.join(fx.dir, 'alpha.json'));
+  const env = { ...fx.env, PALANTIR_SNAPSHOT_TARGETS:'[]', FAKE_REFRESH_DELAY:'250' };
+  const app = fx.app({ snapshotRefreshServiceOptions:{ ...fx.options, env } });
+  const nodes = app.services.nodeService;
+  const n = nodes.createNode({ kind:'ssh',name:'training',ssh_user:'user',ssh_host:'before',exposed_roots:['/data'] });
+  const service = app.snapshotRefreshService;
+  const old = service.state().targets.find(t => t.node_id === n.id);
+  service.refresh([old.name]);
+  await until(() => fs.existsSync(fx.log));
+  nodes.updateNode(n.id,{ssh_host:'after'});
+  await service.settled();
+  assert.equal(fs.existsSync(path.join(fx.dir,'alpha.json')),false);
+  const current = service.state().targets.find(t => t.node_id === n.id);
+  assert.notEqual(current.name,old.name);
+  nodes.updateNode(n.id,{can_execute:0,files_only:1});
+  assert.ok(!service.state().targets.some(t => t.node_id === n.id));
+});
+
+test('manually exported snapshots can be adopted by their registered native ID and stay linked after a restart', async t => {
+  const fx = setup(t); await fx.service.shutdown();
+  const dbPath = path.join(fx.root, 'fleet.sqlite');
+  const options = { dbPath, snapshotRefreshServiceOptions: { ...fx.options, env: { ...fx.env, PALANTIR_SNAPSHOT_TARGETS:'[]' } } };
+  const app = fx.app(options);
+  const nodes = app.services.nodeService;
+  const n = nodes.createNode({ name:'Archive node',kind:'ssh',ssh_user:'worker',ssh_host:'archive-host',exposed_roots:['/work'] });
+  async function collect() {
+    const service = app.snapshotRefreshService;
+    const item = () => service.state().targets.find(t => t.node_id === n.id);
+    service.refresh([item().name]);
+    await service.settled();
+    return item().last_result.code;
+  }
+  assert.equal(await collect(), 'machine_conflict'); fx.unchanged();
+  nodes.updateNode(n.id,{snapshot_machine_id:'wrong'});
+  assert.equal(await collect(), 'machine_mismatch'); fx.unchanged();
+  nodes.updateNode(n.id,{snapshot_machine_id:'alpha'});
+  assert.equal(await collect(), 'ok');
+  await app.shutdown();
+  const restarted = fx.app(options);
+  assert.equal(restarted.snapshotRefreshService.state().targets.find(t => t.node_id === n.id).machine_id, 'alpha');
+  restarted.services.nodeService.deleteNode(n.id);
+  assert.equal((await request(restarted).get('/api/observe/snapshots/alpha').set('Cookie',COOKIE)).status,404);
+});
+
+test('three arbitrary SSH registrations collect independent Claude and Codex histories together', async t => {
+  const fx = setup(t); await fx.service.shutdown();
+  const hosts = ['design-01', 'writer-27', 'render-12'];
+  const inputs = new Map();
+  for (const [index, name] of hosts.entries()) {
+    const sample = index === 1 ? fx.beta : fx.alpha;
+    const previous = sample.machine.id;
+    const snapshot = JSON.parse(JSON.stringify(sample).replaceAll(previous + ':', name + ':'));
+    snapshot.machine.id = name;
+    const file = path.join(fx.root, name+'.input');
+    fs.writeFileSync(file, JSON.stringify(snapshot));
+    inputs.set('team@'+name, file);
+  }
+  const app = fx.app({ snapshotRefreshServiceOptions: { ...fx.options,
+    env: { ...fx.env, PALANTIR_SNAPSHOT_TARGETS:'[]' },
+    spawn(command, argv, options) {
+      const input = inputs.get(argv[argv.indexOf('--host')+1]);
+      assert.ok(input);
+      return spawn(command, argv, { ...options, env:{ ...options.env, FAKE_REFRESH_INPUT:input } });
+    } } });
+  const nodes = app.services.nodeService;
+  for (const name of hosts) nodes.createNode({ name, kind:'ssh',ssh_host:name,ssh_user:'team',exposed_roots:['/workspace'] });
+  const service = app.snapshotRefreshService;
+  const registered = () => service.state().targets.filter(t => hosts.includes(t.display_name));
+  assert.equal(registered().length,3);
+  service.refresh(registered().map(t => t.name));
+  await service.settled();
+  for (const t of registered()) {
+    assert.equal(t.last_result.code,'ok');
+    assert.equal(t.machine_id,t.display_name);
+    const detail = await request(app).get('/api/observe/snapshots/'+t.machine_id).set('Cookie', COOKIE);
+    assert.equal(detail.status,200);
+    assert.ok(detail.body.sessions.length);
+    assert.ok(detail.body.sessions.every(s => s.key.startsWith(t.machine_id+':') &&
+      s.provider === (t.machine_id === 'writer-27' ? 'codex' : 'claude')));
   }
 });

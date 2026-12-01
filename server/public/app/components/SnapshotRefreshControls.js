@@ -1,23 +1,29 @@
+import { useEffect } from '../../vendor/hooks.module.js';
 import { h, Fragment } from '../../vendor/preact.module.js';
 import htm from '../../vendor/htm.module.js';
 import { useSnapshotRefresh } from '../lib/hooks/useSnapshotRefresh.js';
 import { SnapshotTime } from './SessionSnapshotParts.js';
 const html = htm.bind(h);
 
-export function SnapshotRefreshControls({ load, now, loading, reload, compact = true }) {
+export function SnapshotRefreshControls({ load, now, loading, reload, onStatus, selectedNode, selectedMachine, compact = true }) {
   const refresh = useSnapshotRefresh({ onComplete: reload });
+  useEffect(() => { onStatus?.(refresh.status); }, [onStatus, refresh.status]);
   const times = load.entries.filter(entry => entry.machine_id).map(entry =>
     load.snapshots.find(item => item.machine.id === entry.machine_id)?.generated_at || entry.generated_at);
   const oldest = times.filter(value => Number.isFinite(Date.parse(value)))
     .sort((a, b) => Date.parse(a) - Date.parse(b))[0];
+  const scoped = !!(selectedNode || selectedMachine);
+  const target = scoped && refresh.status?.targets.find(t =>
+    selectedNode ? t.node_id === selectedNode : t.machine_id === selectedMachine);
   const label = refresh.busy ? '수집 중…' : '새로 만들기';
   const icon = refresh.busy ? '⋯' : '⟳';
   return html`<${Fragment}>
       <div class="session-hub-snapshot-line">
         <span>스냅샷 <${SnapshotTime} value=${oldest} now=${now} relativeOnly=${true} /></span>
         <button class=${compact ? 'ghost session-hub-icon' : 'ghost'} type="button" aria-label="새로 만들기"
-          title="스냅샷 새로 만들기" disabled=${refresh.busy || refresh.status?.enabled === false}
-          onClick=${() => refresh.refresh()}>${compact ? icon : label}</button>
+          title=${target ? (target.display_name || target.name) + ' 스냅샷 새로 만들기' : '스냅샷 새로 만들기'}
+          disabled=${refresh.busy || refresh.status?.enabled === false || (scoped && !target)}
+          onClick=${() => refresh.refresh(target ? [target.name] : undefined)}>${compact ? icon : label}</button>
         <details class="session-hub-snapshot-details">
           <summary aria-label="스냅샷 상세">상세</summary>
           <div class="session-hub-snapshot-info">
@@ -25,7 +31,10 @@ export function SnapshotRefreshControls({ load, now, loading, reload, compact = 
               <${SnapshotTime} value=${load.snapshots.find(item => item.machine.id === entry.machine_id)?.generated_at
                 || entry.generated_at} now=${now} label=${entry.machine_label} snapshot=${true} /></p>`)}
             ${refresh.status?.targets.map(target => html`<p role="status" key=${target.name}>
-              ${target.name} · ${target.running ? '수집 중' : target.last_result?.code === 'ok' ? '수집 완료'
+              ${target.display_name || target.name} · ${target.running ? '수집 중' : target.last_result?.code === 'ok' ? '수집 완료'
+                : target.last_result?.code === 'machine_conflict' ? '다른 수집 대상과 기기 ID 중복'
+                : target.last_result?.code === 'machine_mismatch' ? '등록한 기기 ID가 바뀜'
+                : target.last_result?.code === 'invalid_connection' ? 'SSH 연결 설정 확인'
                 : target.last_result ? '수집 실패' : '수집 전'}</p>`)}
             <button class="ghost" type="button" disabled=${loading} onClick=${reload}>스냅샷 새로고침</button>
           </div>

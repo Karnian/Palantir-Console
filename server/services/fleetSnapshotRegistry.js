@@ -1,0 +1,82 @@
+'use strict';
+
+const path = require('node:path');
+const { validSnapshotHost } = require('./snapshotTargets');
+const { redactSecrets } = require('./memorySanitize');
+
+const displayName = node => redactSecrets(node.name.slice(0, 128)).text;
+function sameEndpoint(target, node) {
+  if (target.kind !== node.kind) return false;
+  if (target.kind === 'local') return node.id === 'local';
+  return target.host === node.ssh_user + '@' + node.ssh_host && (target.port || 22) === (node.ssh_port || 22);
+}
+
+function createFleetSnapshotRegistry(db) {
+  const rows = db.prepare(`SELECT n.id,n.name,n.kind,n.ssh_user,n.ssh_host,n.ssh_port,n.node_prefix,n.snapshot_machine_id,
+    s.generation,m.machine_id FROM nodes n JOIN fleet_session_sources s ON n.id=s.node_id
+    LEFT JOIN fleet_session_machines m ON m.generation=s.generation
+    WHERE (n.kind='ssh' OR n.id='local') AND n.can_execute=1 AND n.files_only=0 ORDER BY n.id`);
+  const owner = db.prepare('SELECT 1 FROM fleet_session_sources WHERE generation=?');
+  const inactive = db.prepare(`SELECT n.id,n.name,n.kind,n.ssh_user,n.ssh_host,n.ssh_port,m.machine_id
+    FROM nodes n JOIN fleet_session_sources s ON s.node_id=n.id
+    LEFT JOIN fleet_session_machines m ON m.generation=s.generation
+    WHERE (n.kind='local' AND n.id<>'local') OR n.can_execute=0 OR n.files_only=1 ORDER BY n.id`);
+  const names = db.prepare(`SELECT m.machine_id,n.name FROM fleet_session_machines m
+    JOIN fleet_session_sources s ON m.generation=s.generation JOIN nodes n ON n.id=s.node_id`);
+  const machine = db.prepare('SELECT generation FROM fleet_session_machines WHERE machine_id=?');
+  const retired = db.prepare(`SELECT m.machine_id FROM fleet_session_machines m
+    LEFT JOIN fleet_session_sources s ON s.generation=m.generation WHERE s.node_id IS NULL`);
+  const pin = db.prepare(`INSERT INTO fleet_session_machines(machine_id,generation) VALUES(?,?)
+    ON CONFLICT(machine_id) DO UPDATE SET generation=excluded.generation`);
+
+  function list(configured) {
+    const targets = [];
+    const used = new Set();
+    for (const n of rows.all()) {
+      const remote = n.kind === 'ssh';
+      const host = remote ? n.ssh_user + '@' + n.ssh_host : undefined;
+      const port = remote ? n.ssh_port || undefined : undefined;
+      // Legacy targets supply a trusted native ID and optional reader settings for the same account.
+      const legacy = configured.find(t => !used.has(t) && sameEndpoint(t, n) &&
+        (!n.machine_id || n.machine_id === t.machineId) && (!n.snapshot_machine_id || n.snapshot_machine_id === t.machineId));
+      if (legacy) used.add(legacy);
+      const prefix = remote && n.node_prefix?.split(':')[0];
+      const remoteNode = legacy?.remoteNode || (prefix ? path.posix.join(prefix, 'node') : undefined);
+      const invalid = remote && (!validSnapshotHost(host) || (remoteNode && !/^\/[\w./-]+$/.test(remoteNode)));
+      targets.push({ ...legacy, name: legacy?.name || 'fleet-' + n.generation, pinned: !!legacy, generation: n.generation, node: n.id,
+        displayName: displayName(n), kind: n.kind, host, port, remoteNode,
+        expectedId: n.snapshot_machine_id, machineId: n.machine_id || legacy?.machineId || null, invalid: !!invalid });
+    }
+    const blocked = inactive.all();
+    return [...targets, ...configured.filter(t => !used.has(t) && !machine.get(t.machineId) &&
+      !blocked.some(n => sameEndpoint(t, n)))];
+  }
+  function current(target, configured) {
+    return list(configured).find(t => t.generation === target.generation && t.host === target.host &&
+      t.remoteNode === target.remoteNode && t.port === target.port && !t.invalid);
+  }
+  const publish = db.transaction((target, id, configured, fileExists, install) => {
+    const latest = current(target, configured);
+    if (!latest) return 'target_changed';
+    if (latest.machineId && latest.machineId !== id) return 'machine_mismatch';
+    if (latest.expectedId && latest.expectedId !== id) return 'machine_mismatch';
+    const prior = machine.get(id);
+    const belongsToAnotherNode = prior && prior.generation !== latest.generation && owner.get(prior.generation);
+    const unclaimedFile = !prior && fileExists && latest.expectedId !== id;
+    if (belongsToAnotherNode || (!latest.pinned && (unclaimedFile || configured.some(t => t.machineId === id))))
+      return 'machine_conflict';
+    pin.run(id, latest.generation);
+    install();
+    return 'ok';
+  });
+  function labels() {
+    return new Map(names.all().map(n =>
+      [n.machine_id, displayName(n)]));
+  }
+  function inactiveDevices() {
+    return inactive.all().map(n => ({ node_id: n.id, machine_id: n.machine_id, display_name: displayName(n),
+      reason: n.kind === 'local' && n.id !== 'local' ? 'local_alias' : 'execution_disabled' }));
+  }
+  return { list, current, publish, labels, inactiveDevices, hidden: () => new Set(retired.all().map(r => r.machine_id)) };
+}
+module.exports = { createFleetSnapshotRegistry };

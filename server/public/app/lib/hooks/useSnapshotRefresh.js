@@ -55,11 +55,13 @@ export function useSnapshotRefresh({ enabled = true, onComplete } = {}) {
     if (!current(request)) return;
     if (!value || !Array.isArray(value.targets)) throw new Error('snapshot_status_invalid');
     const previous = request.context.previous;
-    const changed = previous && value.targets.some(target => {
+    const devices = s => JSON.stringify([...s.targets.filter(t => t.node_id), ...(s.inactive_devices || [])]
+      .map(t => [t.node_id, t.machine_id, t.display_name, t.reason]));
+    const changed = previous && (devices(previous) !== devices(value) || value.targets.some(target => {
       const before = previous.targets.find(item => item.name === target.name);
       return (before?.running && !target.running)
         || (target.last_success_at && before?.last_success_at !== target.last_success_at);
-    });
+    }));
     request.context.previous = value; setStatus(value); setError(false);
     if (changed) complete.current?.();
   }

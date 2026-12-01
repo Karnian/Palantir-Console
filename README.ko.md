@@ -16,11 +16,13 @@
 
 왼쪽 **관리 세션**에서 등록된 기기·프로젝트 폴더를 선택하면 Claude·Codex별로 이전 작업을 확인할 수 있다. **Claude로 새 작업**과 **Codex로 새 작업**은 대상이 지정된 매니저 대화 초안을 연다. 오른쪽 상세에서 보낸 후속 지시도 현재 매니저 대화에 기록된다. 질문·권한 요청은 해당 지시 카드에서 처리한다. 연결이 끊긴 뒤에는 같은 카드로 접수 여부를 확인한다. 카드의 결과는 호스트가 그 지시와 연결한 응답이다.
 
-Fleet의 SSH 실행 노드에 프로젝트 폴더를 등록하고 노출 루트에 포함한다. Codex 작업에는 해당 SSH 계정에서 실행 및 인증이 가능한 Codex CLI가 필요하다. Claude 작업에는 원격 기기에 같은 버전의 콘솔과 lockfile 의존성도 설치한다. 비대화형 SSH에서 Node를 찾을 수 있도록 노드의 `node_prefix`에 Node 실행 파일이 있는 디렉터리를 지정한다. 원격 Claude 세션을 관리하려면 콘솔의 `PALANTIR_MANAGER_PEERS`에 Fleet 노드 ID와 원격 브리지 절대 경로를 등록한다.
+매니저의 **기기 등록·관리**에서 SSH 실행 노드를 등록한다. 세션 수집을 켠 콘솔에서는 이 기기가 곧바로 머신 필터에 나타난다. 기기를 선택하고 **새로 만들기**를 누르면 그 기기의 기존 Claude·Codex 기록을 가져온다. 프로젝트 등록 전에도 기록을 볼 수 있고, 기기 이름 변경과 등록 해제는 서버 재시작 없이 반영된다.
+
+작업을 맡기려면 Fleet의 SSH 실행 노드에 프로젝트 폴더를 등록하고 노출 루트에 포함한다. Codex 작업에는 해당 SSH 계정에서 실행 및 인증이 가능한 Codex CLI가 필요하다. Claude 작업에는 원격 기기에 같은 버전의 콘솔과 lockfile 의존성도 설치한다. 비대화형 SSH에서 Node를 찾을 수 있도록 노드의 `node_prefix`에 Node 실행 파일이 있는 디렉터리를 지정한다. 원격 Claude 세션을 관리하려면 콘솔의 `PALANTIR_MANAGER_PEERS`에 Fleet 노드 ID와 원격 브리지 절대 경로를 등록한다.
 
 ```dotenv
 PALANTIR_MANAGER_WORK=1
-PALANTIR_MANAGER_PEERS={"ocr1":"/opt/palantir_console/scripts/manager-peer.cjs"}
+PALANTIR_MANAGER_PEERS={"node_example":"/opt/palantir_console/scripts/manager-peer.cjs"}
 ```
 
 예시의 노드 ID와 설치 경로는 실제 등록값으로 바꾼다. 로컬과 원격 호스트는 각 설치의 `runtime/session-host`와 해당 OS 계정의 Claude 로그인을 사용한다. 관리형 Claude 실행은 macOS arm64와 Linux x64 glibc용 고정 SDK·CLI, 기본 권한 모드, 기존 Claude Max 계정 검증을 사용한다. Linux에서 재시작 복구 중 프로세스 신원을 확인할 수 없으면 상태를 미확인으로 표시한다. Codex는 실행 기기의 CLI로 프로젝트 폴더에서 작업하며 후속 지시는 저장된 네이티브 스레드 ID로 재개한다. 설정 확인에는 CLI 버전과 `workspace-write` 샌드박스가 표시된다. 비대화형 Codex는 추가 권한을 승인하지 않는다. 수신 여부가 불확실한 턴은 자동 재전송하지 않는다.

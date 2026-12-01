@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { buildBundle, runExecutor, receiveEnvelope, writeSnapshotAtomic } from './lib/sessionSnapshotBundle.mjs';
 const require = createRequire(import.meta.url);
 const { assertSpawnAllowed, isSpawnGuardActive } = require('../server/utils/spawnGuard.js');
+const { validSnapshotHost } = require('../server/services/snapshotTargets.js');
 const policy = require('../server/services/observeSnapshotPolicy.js');
 const INPUT_HINTS = Object.freeze({
   usage: '사용법: session-snapshot.mjs [remote --host <user@host>] snapshot|exclude ...',
@@ -52,18 +53,19 @@ function parseArguments(argv, env) {
     } else if (item === '--orca' || item === '--include-exec' || item === '--diag' || item === '--emit-envelope') {
       if (values[item]) invalidInput();
       values[item] = true;
-    } else if (['--host', '--remote-node', '--now', '--out-dir', '--orca-bin',
+    } else if (['--host', '--port', '--remote-node', '--now', '--out-dir', '--orca-bin',
       '--instruction', '--session', '--label', '--file-fp'].includes(item)) {
       if (Object.hasOwn(values, item) || !args.length) invalidInput();
       values[item] = args.shift();
     } else invalidInput();
   }
-  if (!operation || !remote && (values['--host'] !== undefined || values['--remote-node'] !== undefined)) {
+  if (!operation || !remote && (values['--host'] !== undefined || values['--port'] !== undefined || values['--remote-node'] !== undefined)) {
     invalidInput();
   }
   const host = values['--host'];
-  if (remote && (typeof host !== 'string' || !/^[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+)?$/.test(host)
-    || host.startsWith('-'))) invalidInput('host_invalid');
+  if (remote && !validSnapshotHost(host)) invalidInput('host_invalid');
+  const port = values['--port'];
+  if (port !== undefined && (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535)) invalidInput();
   const remoteNode = values['--remote-node'];
   if (remoteNode !== undefined && !/^\/[A-Za-z0-9._/-]+$/.test(remoteNode)) invalidInput();
   const sshBin = env.PALANTIR_OBSERVE_SSH_BIN || 'ssh';
@@ -90,7 +92,7 @@ function parseArguments(argv, env) {
     return { request: { schema: 'palantir.answer-request/1', op: 'answer_query', now: now.toISOString(),
       target: { kind: 'instruction', instrId, ref, file_fp: values['--file-fp'] },
       ...(values['--diag'] ? { diag: true } : {}) }, sshBin, emitEnvelope: values['--emit-envelope'] === true,
-      target: remote ? { kind: 'remote', host, remoteNode } : { kind: 'local' } };
+      target: remote ? { kind: 'remote', host, remoteNode, port } : { kind: 'local' } };
   }
   if (operation === 'snapshot') {
     if (!outDir) invalidInput('out_dir_missing');
@@ -114,7 +116,7 @@ function parseArguments(argv, env) {
         sessionId: session.slice(separator + 1) };
     }
   }
-  return { request, outDir, sshBin, target: remote ? { kind: 'remote', host, remoteNode } : { kind: 'local' } };
+  return { request, outDir, sshBin, target: remote ? { kind: 'remote', host, remoteNode, port } : { kind: 'local' } };
 }
 export function escapeTerminal(value) {
   return String(value).replace(/[\u0000-\u001f\u007f-\u009f]/g, function escapeControl(character) {

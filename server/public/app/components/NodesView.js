@@ -277,6 +277,7 @@ function NodeModal({ open, node, onClose, onSaved }) {
   const [sshUser, setSshUser] = useState('');
   const [sshPort, setSshPort] = useState('');
   const [exposedRootsJson, setExposedRootsJson] = useState('');
+  const [snapshotId, setSnapshotId] = useState('');
   const [nodePrefix, setNodePrefix] = useState('');
   const [maxConcurrent, setMaxConcurrent] = useState('');
   const [canExecute, setCanExecute] = useState(true);
@@ -286,6 +287,7 @@ function NodeModal({ open, node, onClose, onSaved }) {
 
   useEffect(() => {
     if (!open) return;
+    setSnapshotId(node?.snapshot_machine_id || '');
     if (node) {
       setId(node.id || '');
       setName(node.name || '');
@@ -347,6 +349,7 @@ function NodeModal({ open, node, onClose, onSaved }) {
         canControl,
         filesOnly,
       }, { isEdit });
+      if (snapshotId.trim() || node?.snapshot_machine_id) body.snapshot_machine_id = snapshotId.trim() || null;
     } catch (err) {
       addToast(err.message, 'error');
       return;
@@ -517,6 +520,12 @@ function NodeModal({ open, node, onClose, onSaved }) {
             placeholder=${NODES_LABELS.maxConcurrentPlaceholder}
           />
         </div>
+        ${(kind === 'ssh' || node?.id === 'local') && canExecute && !filesOnly && html`
+          <details class="form-row"><summary>기존 스냅샷 연결</summary>
+            <label class="form-label" for="node-snapshot-id">기존 스냅샷 기기 ID</label>
+            <input id="node-snapshot-id" class="form-input" value=${snapshotId} onInput=${e => setSnapshotId(e.target.value)} />
+            <small>이전에 직접 가져온 기록을 연결할 때만 입력하세요. 새 기기는 첫 수집 때 자동으로 연결됩니다.</small>
+          </details>`}
         <fieldset class="form-row" style=${{ border: 0, padding: 0 }}>
           <legend class="form-label">${NODES_LABELS.fieldCapabilities}</legend>
           <label style=${{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '6px' }}>
@@ -545,6 +554,8 @@ function NodeModal({ open, node, onClose, onSaved }) {
           </label>
           <div class="small" style=${{ color: 'var(--text-muted)', marginTop: '4px' }}>
             ${NODES_LABELS.capabilityHint}
+            ${(kind === 'ssh' || node?.id === 'local') && canExecute && !filesOnly &&
+              html`<p>세션 수집이 활성화된 콘솔에서는 이 기기 계정의 기존 Claude·Codex 기록이 매니저에 표시됩니다.</p>`}
           </div>
         </fieldset>
       </div>

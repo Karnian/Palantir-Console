@@ -75,7 +75,9 @@ function createSessionHubBroker({ state, store = storeDefault, now = () => new D
     const result = store.readAllSnapshots(state);
     if (!result.ok) throw new Error('snapshot_unavailable');
     const helpers = await loadBoard();
-    const readable = result.snapshots.filter(entry => entry.ok);
+    const readable = result.snapshots.filter(entry => entry.ok).map(entry => entry.displayName
+      ? { ...entry, snapshot: { ...entry.snapshot, machine: { ...entry.snapshot.machine, label: entry.displayName } } }
+      : entry);
     const meta = {
       rev: storeDefault.snapshotRevision(result.snapshots),
       machines: readable.slice(0, 16).map(({ snapshot }) => ({

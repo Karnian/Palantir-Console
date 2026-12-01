@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 const require = createRequire(import.meta.url);
+const { parseSnapshotTargets } = require('../server/services/snapshotTargets.js');
 const policy = require('../server/services/observeSnapshotPolicy.js');
 const CLI = fileURLToPath(new URL('./session-snapshot.mjs', import.meta.url));
 const AUDIT = fileURLToPath(new URL('./answer-audit.mjs', import.meta.url));
@@ -27,21 +28,7 @@ function receiveAudit(value, inspect = false) {
     ...(inspect ? { features: Object.fromEntries(FEATURE_NAMES.map(name => [name, value.features[name]])) } : {}) };
 }
 function targetsFrom(raw) {
-  const values = JSON.parse(raw || '[]'), names = new Set(), ids = new Set();
-  if (!Array.isArray(values)) throw Error('request_invalid');
-  const label = /^[A-Za-z0-9._][A-Za-z0-9._-]{0,31}$/, absolute = /^\/[A-Za-z0-9._/-]+$/;
-  return values.map(value => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)
-      || Object.keys(value).some(k => !['name', 'kind', 'host', 'machineId', 'label', 'remoteNode', 'orcaBin', 'orca'].includes(k))
-      || Object.hasOwn(value, 'orca') && value.orca !== true
-      || typeof value.name !== 'string' || !label.test(value.name) || !policy.isSafeId(value.machineId)
-      || !['local', 'ssh'].includes(value.kind) || names.has(value.name) || ids.has(value.machineId)
-      || value.kind === 'ssh' && (typeof value.host !== 'string' || !/^[A-Za-z0-9._][A-Za-z0-9._-]*(?:@[A-Za-z0-9._-]+)?$/.test(value.host))
-      || value.kind === 'local' && (value.host !== undefined || value.remoteNode !== undefined)
-      || value.label !== undefined && (typeof value.label !== 'string' || !label.test(value.label))
-      || ['remoteNode', 'orcaBin'].some(k => value[k] !== undefined && (typeof value[k] !== 'string' || !absolute.test(value[k])))) throw Error('request_invalid');
-    names.add(value.name); ids.add(value.machineId); return Object.freeze({ ...value });
-  });
+  try { return parseSnapshotTargets(raw); } catch { throw Error('request_invalid'); }
 }
 export function selectSamples(snapshots) {
   const samples = [];
@@ -73,6 +60,7 @@ function run(command, args, { env, input, timeoutMs = 35000 } = {}) {
   });
 }
 const cliArgs = (target, sample, now) => [CLI, ...(target.kind === 'ssh' ? ['remote', '--host', target.host,
+  ...(target.port ? ['--port', String(target.port)] : []),
   ...(target.remoteNode ? ['--remote-node', target.remoteNode] : [])] : []), 'answer', '--instruction', sample.instrId + '#' + sample.ref,
   '--file-fp', sample.file_fp, '--diag', ...(now ? ['--now', now] : [])];
 async function auditRun(execute, target, input, env, source, inspect = false) {
@@ -81,7 +69,7 @@ async function auditRun(execute, target, input, env, source, inspect = false) {
     ...(input.expected_status ? ['--status', input.expected_status] : []),
     ...(input.expected_reason ? ['--reason', input.expected_reason] : []), ...(inspect ? ['--inspect'] : [])];
   return target.kind === 'ssh' ? execute(env.PALANTIR_OBSERVE_SSH_BIN || 'ssh',
-    ['-o', 'BatchMode=yes', '--', target.host, target.remoteNode || 'node', '-', ...auditArgs.map(shellQuote)], { env, input: source })
+    ['-o', 'BatchMode=yes', ...(target.port ? ['-p', String(target.port)] : []), '--', target.host, target.remoteNode || 'node', '-', ...auditArgs.map(shellQuote)], { env, input: source })
     : execute(process.execPath, [AUDIT], { env: { ...env, ANSWER_AUDIT_INPUT: JSON.stringify({ ...input, inspect }) } });
 }
 export async function main(argv, { env = process.env, stdout = process.stdout, execute = run } = {}) {

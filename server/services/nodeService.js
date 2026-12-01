@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const path = require('node:path');
+const { isSafeId } = require('./observeSnapshotPolicy');
 const { BadRequestError, NotFoundError } = require('../utils/errors');
 const { createLocalNodeExecutor } = require('./nodeExecutor');
 const { createRemoteSshNodeExecutor } = require('./remoteSshExecutor');
@@ -8,7 +9,7 @@ const VALID_KINDS = new Set(['local', 'ssh']);
 const NODE_FIELDS = [
   'id', 'name', 'kind', 'can_execute', 'can_control', 'files_only',
   'ssh_host', 'ssh_user', 'ssh_port', 'exposed_roots', 'node_prefix',
-  'max_concurrent', 'reachable', 'cordoned',
+  'max_concurrent', 'reachable', 'cordoned', 'snapshot_machine_id',
 ];
 
 function normalizeBoolean(value, field, defaultValue) {
@@ -116,6 +117,10 @@ function normalizeNodeInput(fields, { existing = null } = {}) {
   if ('ssh_host' in input) out.ssh_host = normalizeSshDestinationInput(input.ssh_host, 'ssh_host');
   if ('ssh_user' in input) out.ssh_user = normalizeSshDestinationInput(input.ssh_user, 'ssh_user');
   if ('ssh_port' in input) out.ssh_port = normalizeSshPort(input.ssh_port, 'ssh_port');
+  if ('snapshot_machine_id' in input) {
+    out.snapshot_machine_id = normalizeString(input.snapshot_machine_id, 'snapshot_machine_id');
+    if (out.snapshot_machine_id && !isSafeId(out.snapshot_machine_id)) throw new BadRequestError('invalid snapshot_machine_id');
+  }
   if ('node_prefix' in input) out.node_prefix = normalizeString(input.node_prefix, 'node_prefix');
   if ('exposed_roots' in input) out.exposed_roots = normalizeExposedRoots(input.exposed_roots);
   if ('max_concurrent' in input) out.max_concurrent = normalizeMaxConcurrent(input.max_concurrent);
@@ -164,12 +169,12 @@ function createNodeService(db, { localExecutor = createLocalNodeExecutor(), crea
       INSERT INTO nodes (
         id, name, kind, can_execute, can_control, files_only,
         ssh_host, ssh_user, ssh_port, exposed_roots, node_prefix,
-        max_concurrent, reachable, cordoned
+        max_concurrent, reachable, cordoned, snapshot_machine_id
       )
       VALUES (
         @id, @name, @kind, @can_execute, @can_control, @files_only,
         @ssh_host, @ssh_user, @ssh_port, @exposed_roots, @node_prefix,
-        @max_concurrent, @reachable, @cordoned
+        @max_concurrent, @reachable, @cordoned, @snapshot_machine_id
       )
     `),
     delete: db.prepare('DELETE FROM nodes WHERE id = ?'),
@@ -211,6 +216,7 @@ function createNodeService(db, { localExecutor = createLocalNodeExecutor(), crea
       ssh_port: effective.ssh_port ?? null,
       exposed_roots: effective.exposed_roots || null,
       node_prefix: effective.node_prefix || null,
+      snapshot_machine_id: effective.snapshot_machine_id || null,
       max_concurrent: effective.max_concurrent ?? null,
       reachable: effective.reachable,
       cordoned: effective.cordoned,

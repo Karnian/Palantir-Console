@@ -58,11 +58,32 @@ export function SessionHubSidebar({ data, projects = [], inventory, onAssistant,
   const [grouping, setGrouping] = useState(() =>
     readPreference(GROUP_KEY, 'status') === 'repo' ? 'repo' : 'status');
   const [palantir, setPalantir] = useState(() => readPreference(PALANTIR_KEY, 'closed') !== 'closed');
-  const results = useMemo(() => rankCards(cards, query, machine, provider), [cards, query, machine, provider]);
+  const [refreshStatus, setRefreshStatus] = useState(null);
+  const devices = [...(refreshStatus?.targets || []).filter(t => t.node_id), ...(refreshStatus?.inactive_devices || [])];
+  const selected = devices.find(t => 'fleet/' + t.node_id === machine || (machine && t.machine_id === machine));
+  const selectedId = selected?.machine_id || machine;
+  const results = useMemo(() => rankCards(cards, query, selectedId, provider), [cards, query, selectedId, provider]);
   const groups = useMemo(() => sessionGroups(results, grouping, now), [results, grouping, now]);
-  const machines = load.entries.filter(entry => entry.machine_id).map(entry => ({
-    value: entry.machine_id, label: entry.machine_label || entry.machine_id,
-  }));
+  const machines = [
+    ...devices.map(t => ({ value: 'fleet/' + t.node_id, label: t.display_name || t.node_id })),
+    ...load.entries.filter(e => e.machine_id && !devices.some(t => t.machine_id === e.machine_id))
+      .map(e => ({ value: e.machine_id, label: e.machine_label || e.machine_id })),
+  ];
+  const counts = new Map();
+  for (const item of machines) counts.set(item.label, (counts.get(item.label) || 0) + 1);
+  for (const item of machines) {
+    if (counts.get(item.label) > 1) item.label += ' · ' + item.value.replace(/^fleet\//, '');
+  }
+  useEffect(() => {
+    if (selected && machine === selected.machine_id) setMachine('fleet/' + selected.node_id);
+    else if (refreshStatus && machine.startsWith('fleet/') && !selected) setMachine('');
+  }, [refreshStatus, machine, selected]);
+  const emptyMessage = selected?.reason === 'local_alias' ? '이 로컬 별칭의 기록은 현재 기기에서 볼 수 있습니다.'
+    : selected?.reason === 'execution_disabled' ? '이 기기에서는 기록 수집기를 실행할 수 없습니다.'
+    : selected && !selected.machine_id ? (selected.running ? '이 기기의 세션 기록을 수집하고 있습니다.'
+      : selected.last_result ? '수집 상태는 스냅샷 상세에서 확인하세요.'
+      : '이 기기의 첫 수집 전입니다. 새로 만들기로 기록을 가져올 수 있습니다.')
+    : cards.length ? W.noResults : W.empty;
   return html`<aside class="session-hub-sidebar all-sessions-panel" aria-label="세션 목록">
     <header class="session-hub-sidebar-header">
       <input id="hub-query" class="work-search" type="search" value=${query} placeholder="세션 검색"
@@ -77,7 +98,8 @@ export function SessionHubSidebar({ data, projects = [], inventory, onAssistant,
           options=${[{ value: '', label: '도구' }, { value: 'claude', label: 'Claude' },
             { value: 'codex', label: 'Codex' }]} /></div>
       </div>
-      <${SnapshotRefreshControls} load=${load} now=${now} loading=${loading} reload=${reload} />
+      <${SnapshotRefreshControls} load=${load} now=${now} loading=${loading} reload=${reload} onStatus=${setRefreshStatus}
+        selectedNode=${selected?.node_id} selectedMachine=${machine} />
       ${!loading && !load.rev && html`<p class="work-label" role="status">스냅샷 확인 불가
         <button class="ghost" onClick=${reload}>다시 시도</button></p>`}
       ${revisionMismatch && html`<p class="work-label" role="status">답변 뒤 갱신됨</p>`}
@@ -100,9 +122,10 @@ export function SessionHubSidebar({ data, projects = [], inventory, onAssistant,
       <button class="ghost session-hub-nav" type="button" aria-current=${activeItem === 'work' ? 'page' : null}
           onClick=${onWork}>실행 현황</button>
       <h2 class="session-hub-group-title">기존 세션 기록</h2>
+      <a class="ghost" href="#resources/nodes">기기 등록·관리</a>
       ${loading && html`<p role="status">${W.loading(load.done, load.total)}</p>`}
       ${error && html`<p role="alert">${W.error}</p>`}
-      ${!loading && !error && !results.length && html`<p>${cards.length ? W.noResults : W.empty}</p>`}
+      ${!loading && !error && !results.length && html`<p>${emptyMessage}</p>`}
 
       ${groups.map(group => html`<section key=${group.key} class="session-hub-group">
         <h2 class="session-hub-group-title">${group.label} <span>${group.cards.length}</span></h2>

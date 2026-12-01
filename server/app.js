@@ -1125,24 +1125,12 @@ function createApp(options = {}) {
     ? process.env.PALANTIR_OBSERVE_SNAPSHOT_DIR
     : options.observeSnapshotDir;
   const publicDir = path.join(__dirname, 'public');
-  const observeState = sealObserveState({ dir: observeDir, authToken, publicDir });
-  if (observeDir && !observeState.on) console.warn(observeState.code);
+  const sealedObserve = sealObserveState({ dir: observeDir, authToken, publicDir });
+  if (observeDir && !sealedObserve.on) console.warn(sealedObserve.code);
   const sessionHubActive = options.sessionHubActive === undefined ? computeSessionHubActive({
-    observeState, authToken, managedPaths: options.sessionHubManagedPaths,
+    observeState: sealedObserve, authToken, managedPaths: options.sessionHubManagedPaths,
     resolveBinary: options.sessionHubResolveClaudeBinary,
   }) : options.sessionHubActive === true;
-  const snapshotRefreshService = createSnapshotRefreshService({
-    ...options.snapshotRefreshServiceOptions, observeState,
-  });
-  app.snapshotRefreshService = snapshotRefreshService;
-  const sessionAnswers = options.sessionAnswers === undefined
-    ? process.env.PALANTIR_SESSION_ANSWERS !== '0' : options.sessionAnswers === true;
-  const sessionHubAnswers = sessionAnswers && (options.sessionHubAnswers === undefined
-    ? process.env.PALANTIR_SESSION_HUB_ANSWERS !== '0' : options.sessionHubAnswers === true);
-  const answerQueryService = sessionAnswers ? (options.answerQueryService || createAnswerQueryService({
-    ...options.answerQueryServiceOptions, observeState, store: options.observeSnapshotStore,
-  })) : null;
-  app.answerQueryService = answerQueryService;
   const actorTokenOptions = {
     actorTokenSource: options.actorTokenSource,
     agentProcessIsolation: options.agentProcessIsolation,
@@ -1211,6 +1199,20 @@ function createApp(options = {}) {
   const dbPath = options.dbPath || process.env.PALANTIR_DB || path.join(__dirname, 'palantir.db');
   const { db, migrate, close: closeDb } = createDatabase(dbPath);
   migrate();
+  const registry = require('./services/fleetSnapshotRegistry').createFleetSnapshotRegistry(db);
+  const observeState = Object.freeze({ ...sealedObserve, hiddenMachines: registry.hidden, machineLabels: registry.labels });
+  const snapshotRefreshService = createSnapshotRefreshService({
+    registry, ...options.snapshotRefreshServiceOptions, observeState,
+  });
+  app.snapshotRefreshService = snapshotRefreshService;
+  const sessionAnswers = options.sessionAnswers === undefined
+    ? process.env.PALANTIR_SESSION_ANSWERS !== '0' : options.sessionAnswers === true;
+  const sessionHubAnswers = sessionAnswers && (options.sessionHubAnswers === undefined
+    ? process.env.PALANTIR_SESSION_HUB_ANSWERS !== '0' : options.sessionHubAnswers === true);
+  const answerQueryService = sessionAnswers ? (options.answerQueryService || createAnswerQueryService({
+    registry, ...options.answerQueryServiceOptions, observeState, store: options.observeSnapshotStore,
+  })) : null;
+  app.answerQueryService = answerQueryService;
   const managerWorkEnabled = options.managerWorkEnabled ?? process.env.PALANTIR_MANAGER_WORK === '1';
   const sessionHubService = sessionHubActive ? createSessionHubService({
     baseUrl: () => {

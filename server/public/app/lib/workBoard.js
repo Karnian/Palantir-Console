@@ -266,6 +266,7 @@ export async function loadSessionSnapshots(request, signal, publish) {
           const snapshot = await request(`${path}?sha256=${encodeURIComponent(entry.sha256)}`,
             { signal: controller.signal, allowAppForbidden: true });
           if (!controller.signal.aborted) result.snapshots.push({ ...snapshot,
+            machine: { ...snapshot.machine, label: entry.machine_label || snapshot.machine.label },
             answers: result.answers, machineRev: entry.sha256 });
         } catch (error) {
           if (error.status === 409) { changed = true; controller.abort(); }

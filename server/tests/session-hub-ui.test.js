@@ -3245,3 +3245,24 @@ test('historic Claude and Codex details show native commands and prepare a draft
   show('claude', uuid, true);
   assert.equal(button(), undefined);
 });
+
+test('a newly registered machine can be selected and collected before its first Claude or Codex record', async t => {
+  const env = setup(t), requests = [];
+  const target = { name: 'fleet-test', node_id: 'lab-14', display_name: '새 작업실', machine_id: null };
+  const status = { enabled: true, targets: [target] };
+  env.context.fetch = async (url, options = {}) => {
+    if (url.endsWith('/refresh')) requests.push(JSON.parse(options.body));
+    return response(status, url.endsWith('/refresh') ? 202 : 200);
+  };
+  env.render(env.h(env.context.SessionHubSidebar, { data: {load: {entries:[],snapshots:[],failures:[],rev:REV},
+    cards: [], now: Date.now(), reload() {} } }), env.root);
+  await flushEffects(); await flushEffects();
+  env.root.querySelector('[aria-label="머신, 머신"]').click(); await flushEffects();
+  const item = [...env.root.querySelectorAll('[role="option"]')].find(x => x.textContent === '새 작업실');
+  assert.ok(item);
+  item.click(); await flushEffects();
+  assert.match(env.root.textContent,/첫 수집 전/);
+  env.root.querySelector('[aria-label="새로 만들기"]').click(); await flushEffects();
+  assert.deepEqual(requests,[{ targets:['fleet-test'] }]);
+  assert.equal(env.root.querySelector('a[href="#resources/nodes"]').textContent, '기기 등록·관리');
+});

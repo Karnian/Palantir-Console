@@ -118,9 +118,11 @@ function snapshotName(name) {
 }
 
 // Spec §5.3: share exact, policy-safe names across list and detail on every filesystem.
-function readSnapshotNames(root) {
+function readSnapshotNames(state) {
   try {
-    return { ok: true, names: fs.readdirSync(root).filter(snapshotName).sort() };
+    const hidden = state.hiddenMachines?.();
+    return { ok: true, names: fs.readdirSync(state.root).filter(name =>
+      snapshotName(name) && !hidden?.has(name.slice(0, -5))).sort() };
   } catch {
     return failure('read_error');
   }
@@ -129,15 +131,16 @@ function readSnapshotNames(root) {
 function readAllSnapshots(state, limits = STORE_LIMITS) {
   const rootCheck = checkRoot(state);
   if (!rootCheck.ok) return rootCheck;
-  const entries = readSnapshotNames(state.root);
+  const entries = readSnapshotNames(state);
   if (!entries.ok) return entries;
   if (entries.names.length > limits.fileCount) return failure('total_limit');
   let remaining = limits.totalBytes;
+  const labels = state.machineLabels?.();
   const snapshots = entries.names.map(function readEntry(name) {
     const machineId = name.slice(0, -5);
     const result = readFileSnapshot(state.root, machineId, limits, remaining, true);
     remaining -= result.bytes;
-    return { machineId, ...result, sha256: result.sha256 || null };
+    return { machineId, ...result, ...(labels?.has(machineId) ? { displayName: labels.get(machineId) } : {}), sha256: result.sha256 || null };
   });
   return { ok: true, snapshots };
 }
@@ -146,7 +149,7 @@ function snapshotMetadata(result, hashed = false) {
   if (!result.ok) return { name_id: result.machineId, error_code: result.reason };
   return {
     machine_id: result.machineId,
-    machine_label: result.snapshot.machine.label,
+    machine_label: result.displayName || result.snapshot.machine.label,
     generated_at: result.snapshot.generated_at,
     bytes: result.bytes,
     coverage_summary: coverageSummary(result.snapshot.coverage),
@@ -170,6 +173,7 @@ function snapshotRevision(entries) {
     part(entry.filename);
     part(entry.ok ? 'sha256' : 'error');
     part(entry.ok ? entry.sha256 : entry.reason);
+    if (entry.displayName) { part('fleet-display-name'); part(entry.displayName); }
   }
   return hash.digest('hex').slice(0, 16);
 }
@@ -184,7 +188,7 @@ function readSnapshot(state, machineId, limits = STORE_LIMITS, hashed = false) {
   const rootCheck = checkRoot(state);
   if (!rootCheck.ok) return rootCheck;
   if (!isSafeId(machineId)) return failure('invalid_machine_id');
-  const entries = readSnapshotNames(state.root);
+  const entries = readSnapshotNames(state);
   if (!entries.ok) return entries;
   if (!entries.names.includes(`${machineId}.json`)) return failure('not_found');
   return readFileSnapshot(state.root, machineId, limits, limits.totalBytes, hashed);
