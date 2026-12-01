@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
   atomicWrite, DeployError, fail, readSettings, removeDurably, runCommand, safeError,
-  SERVICE, SHA, SOCKET, syncDirectory, syncFile,
+  SERVICE, SHA, SOCKET, syncDirectory,
 } from './common.mjs';
 import { acquireLock, backupAndMigrate, planReleaseMigrations, restoreBeforeAdmit } from './database.mjs';
 import { createControlClient, healthProbe, listenOverflows, shGeneration, WORK_KINDS } from './probes.mjs';
@@ -583,10 +583,8 @@ export async function deployCli(argv, deps = {}) {
   if (!dryRun || fs.existsSync(settings.lock)) {
     if (!dryRun) fs.mkdirSync(settings.deployDir, { recursive: true, mode: 0o700 });
     unlock = acquireLock(settings.lock, 'deploy_locked');
-    if (!dryRun) {
-      syncFile(settings.lock);
-      syncDirectory(settings.deployDir);
-    }
+    // SQLite owns the only descriptor for this inode while locked.
+    if (!dryRun) syncDirectory(settings.deployDir);
   }
   try {
     const pending = readIntent(settings);

@@ -601,3 +601,49 @@ for (const sharedCgroup of [false, true]) {
     }
   });
 }
+
+test('nothing opens or closes a second descriptor for the locked SQLite file', async t => {
+  const f = await fixture(t);
+  fs.writeFileSync(f.settings.lock, '');
+  const opened = [];
+  const closed = [];
+  const lockFds = new Set();
+  const openSync = fs.openSync;
+  const closeSync = fs.closeSync;
+  const open = t.mock.method(fs, 'openSync', (file, ...args) => {
+    const fd = openSync(file, ...args);
+    if (file === f.settings.lock) {
+      opened.push(fd);
+      lockFds.add(fd);
+    }
+    return fd;
+  });
+  const close = t.mock.method(fs, 'closeSync', fd => {
+    if (lockFds.delete(fd)) closed.push(fd);
+    return closeSync(fd);
+  });
+  try { assert.equal((await f.cli()).result, 'deployed'); }
+  finally {
+    open.mock.restore();
+    close.mock.restore();
+  }
+  assert.deepEqual({ opened, closed }, { opened: [], closed: [] });
+});
+
+test('another process cannot acquire the lock while the first deploy is restarting', async t => {
+  const { execFile } = require('node:child_process');
+  const { promisify } = require('node:util');
+  const { assertSpawnAllowed } = require('../utils/spawnGuard');
+  const f = await fixture(t, { pauseRestart: true });
+  const first = f.cli();
+  try {
+    await f.beforeRestart.promise;
+    assertSpawnAllowed({ command: process.execPath, source: 'deploy-tool process lock test' });
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      path.join(__dirname, 'fixtures/deploy/competing-deploy.mjs'),
+      f.settings.home, f.settings.envFile, newSha,
+    ], { timeout: 5000 });
+    assert.equal(stdout.trim(), 'deploy_locked');
+  } finally { f.unblock(); }
+  assert.equal((await first).result, 'deployed');
+});
