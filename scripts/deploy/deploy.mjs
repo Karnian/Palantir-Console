@@ -1,0 +1,613 @@
+#!/usr/bin/env node
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import {
+  atomicWrite, DeployError, fail, readSettings, removeDurably, runCommand, safeError,
+  SERVICE, SHA, SOCKET, syncDirectory, syncFile,
+} from './common.mjs';
+import { acquireLock, backupAndMigrate, planReleaseMigrations, restoreBeforeAdmit } from './database.mjs';
+import { createControlClient, healthProbe, listenOverflows, shGeneration, WORK_KINDS } from './probes.mjs';
+import { candidateGeneration, installedReleases, resolveCandidate, withRelease } from './releases.mjs';
+
+const script = fileURLToPath(import.meta.url);
+const phases = new Set(['draining', 'switching', 'committing', 'restarting', 'rolling_back', 'admitted',
+  'maintenance_stopping', 'maintenance_migrating', 'maintenance_starting', 'maintenance_rolling_back']);
+const states = new Set(['held', 'accepting', 'draining', 'committed']);
+const idPattern = /^[a-zA-Z0-9-]{1,80}$/;
+const idle = status => WORK_KINDS.every(kind => status.inflight?.[kind] === 0);
+
+function readIntent(settings) {
+  let intent;
+  try { intent = JSON.parse(fs.readFileSync(settings.intent, 'utf8')); }
+  catch (error) {
+    if (error.code === 'ENOENT') return null;
+    fail('invalid_deploy_intent');
+  }
+  if (!idPattern.test(intent?.deployId ?? '') || !phases.has(intent.phase) || !SHA.test(intent.to ?? '')
+    || (intent.from === null ? intent.mode !== 'maintenance' : !SHA.test(intent.from ?? ''))) fail('invalid_deploy_intent');
+  return intent;
+}
+
+function currentRelease(settings) {
+  let link;
+  try { link = fs.readlinkSync(settings.current); }
+  catch (error) {
+    if (error.code === 'ENOENT') return null;
+    fail('invalid_current_symlink');
+  }
+  const target = path.resolve(settings.root, link);
+  if (path.dirname(target) !== settings.releases || !SHA.test(path.basename(target))) fail('invalid_current_symlink');
+  return path.basename(target);
+}
+
+function switchRelease(settings, sha) {
+  if (sha === null) {
+    removeDurably(settings.current);
+    return;
+  }
+  const target = path.join(settings.releases, sha);
+  if (!fs.statSync(target, { throwIfNoEntry: false })?.isDirectory()) fail('release_not_installed');
+  const temp = `${settings.current}.${randomUUID()}.tmp`;
+  try {
+    fs.symlinkSync(path.relative(settings.root, target), temp);
+    fs.renameSync(temp, settings.current);
+    syncDirectory(settings.root);
+  } finally { fs.rmSync(temp, { force: true }); }
+}
+
+function profileSupported(services) {
+  return services?.agentApi === false && services?.operatorScheduler === false
+    && (services?.memoryDistillScheduler ?? services?.memoryDistill) === false;
+}
+
+class Deployment {
+  constructor(deps) {
+    Object.assign(this, deps);
+  }
+
+  async systemctl(...argv) {
+    return this.run('systemctl', ['--user', ...argv], { env: this.commandEnv, timeout: 70_000 });
+  }
+
+  async unitState(unit) {
+    const { stdout } = await this.systemctl('show', '--property=ActiveState', '--value', unit);
+    return stdout.trim();
+  }
+
+  async status(timeoutMs) {
+    const status = await this.control('status', undefined, timeoutMs);
+    if (!states.has(status.state) || typeof status.bootId !== 'string' || !status.bootId
+      || !SHA.test(status.gitShaFull ?? '') || typeof status.ready !== 'boolean') fail('invalid_control_status');
+    return status;
+  }
+
+  async availableStatus(timeoutMs) {
+    try { return await this.status(timeoutMs); }
+    catch (error) {
+      if (error instanceof DeployError && error.message === 'control_unavailable') return null;
+      throw error;
+    }
+  }
+
+  release(sha) { return path.join(this.settings.releases, sha); }
+  backupPath(intent) { return path.join(this.settings.deployDir, `maintenance-${intent.deployId}.sqlite`); }
+
+  mark(intent, phase, fields = {}) {
+    Object.assign(intent, fields, { phase });
+    atomicWrite(this.settings.intent, JSON.stringify(intent) + '\n');
+  }
+
+  finish(intent, result) {
+    const { history } = this.settings;
+    const overflowAfter = this.overflows();
+    const listenOverflowsDelta = Number.isInteger(intent.overflowBefore) && Number.isInteger(overflowAfter)
+      ? overflowAfter - intent.overflowBefore : null;
+    const record = {
+      deployId: intent.deployId, from: intent.from, to: intent.to, mode: intent.mode ?? 'deploy',
+      result, gapMs: Number.isFinite(intent.openedAt) && Number.isFinite(intent.closedAt)
+        ? Math.max(0, intent.openedAt - intent.closedAt) : null,
+      gapEstimated: Boolean(intent.gapEstimated), aborted: intent.aborted ?? null,
+      listenOverflowsDelta, finishedAt: new Date(this.now()).toISOString(),
+      ...(intent.mode === 'maintenance' && fs.existsSync(this.backupPath(intent)) ? { backup: this.backupPath(intent) } : {}),
+    };
+    const entries = this.history();
+    if (!entries.some(entry => entry.deployId === intent.deployId)) {
+      // Rewrite atomically so a process exit cannot leave a partial JSONL record.
+      atomicWrite(history, [...entries, record].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+    }
+    removeDurably(this.settings.intent);
+    if (record.gapMs > 15_000 && record.mode === 'deploy') this.print('warning: replacement_gap_over_15s');
+    if (result === 'accepting_unverified') this.print('warning: candidate_already_accepting');
+    this.print(JSON.stringify(record));
+    return record;
+  }
+
+  history() {
+    try { return fs.readFileSync(this.settings.history, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)); }
+    catch (error) {
+      if (error.code === 'ENOENT') return [];
+      fail('invalid_deploy_history');
+    }
+  }
+
+  manual(intent, status, unitState) {
+    this.print(JSON.stringify({ phase: intent.phase, current: currentRelease(this.settings), unitState,
+      state: status?.state, bootId: status?.bootId, gitShaFull: status?.gitShaFull }));
+    fail('manual_recovery_required');
+  }
+
+  isOld(intent, status) {
+    return Boolean(status) && status.bootId === intent.oldBootId && status.gitShaFull === intent.from;
+  }
+
+  async cancel(intent, status, result = 'cancelled') {
+    if (!this.isOld(intent, status) || !['accepting', 'draining'].includes(status.state)
+      || (status.state === 'draining' && status.deployId !== intent.deployId)) this.manual(intent, status);
+    if (currentRelease(this.settings) !== intent.from) switchRelease(this.settings, intent.from);
+    if (status.state === 'draining') {
+      try { await this.control('cancel', { deployId: intent.deployId }); }
+      catch {
+        const latest = await this.availableStatus();
+        if (!this.isOld(intent, latest) || latest.state !== 'accepting') this.manual(intent, latest);
+      }
+    }
+    return this.finish(intent, result);
+  }
+
+  async confirmedHealth(status, mode, timeoutMs) {
+    try {
+      const health = await this.probe(this.settings, timeoutMs);
+      return health?.bootId === status.bootId && health.gitShaFull === status.gitShaFull
+        && health.listenMode === 'socket' && health.ready === true && health.control === mode;
+    } catch { return false; }
+  }
+
+  async preflight(from) {
+    if (!from || await this.unitState(SOCKET) !== 'active') fail('socket_mode_required');
+    const old = await this.status();
+    if (old.state !== 'accepting' || old.ready !== true || old.gitShaFull !== from) fail('active_release_mismatch');
+    if (!profileSupported(old.services)) fail('profile_unsupported');
+    if (!await this.confirmedHealth(old, 'accepting', 1500)) fail('socket_mode_required');
+    return old;
+  }
+
+  async checkRelease(release, old) {
+    planReleaseMigrations(release, this.settings.db);
+    const actual = await shGeneration(this.settings, old);
+    if (actual === null) {
+      const state = await this.unitState(this.settings.shUnit);
+      if (state !== 'inactive' && state !== 'failed') fail('sh1_generation_unavailable');
+    } else if (actual !== await candidateGeneration(release)) fail('sh1_generation_mismatch');
+  }
+
+  async drain(intent, old, codexWait) {
+    const start = this.now();
+    const standard = start + this.drainMs;
+    const extended = Math.max(standard, start + codexWait);
+    const deadlineMs = old.inflight?.codex_turn > 0 ? extended : standard;
+    try { await this.control('drain', { deployId: intent.deployId, deadlineMs }); }
+    catch {
+      return { result: await this.cancel(intent, await this.availableStatus(), 'drain_rejected') };
+    }
+    while (this.now() < deadlineMs) {
+      const status = await this.availableStatus(Math.max(1, Math.min(1500, deadlineMs - this.now())));
+      if (status && (!this.isOld(intent, status) || status.state !== 'draining' || status.deployId !== intent.deployId)) {
+        return { result: await this.cancel(intent, status, 'drain_cancelled') };
+      }
+      if (status && idle(status) && this.now() < deadlineMs) return { status };
+      if (this.now() >= standard && status && WORK_KINDS.some(kind =>
+        kind !== 'codex_turn' && status.inflight?.[kind] !== 0)) break;
+      await this.sleep(Math.max(0, Math.min(this.pollMs, deadlineMs - this.now())));
+    }
+    return { result: await this.cancel(intent, await this.availableStatus(), 'drain_deadline') };
+  }
+
+  async waitCandidate(intent, sha, { excludeBootId = intent.oldBootId } = {}) {
+    const deadline = this.now() + this.verifyMs;
+    let status = null;
+    while (this.now() < deadline) {
+      const remaining = () => Math.max(1, deadline - this.now());
+      status = await this.availableStatus(Math.min(1500, remaining()));
+      if (status && status.gitShaFull === sha && status.bootId !== excludeBootId) {
+        if (status.state === 'accepting') return { status, accepting: true };
+        if (status.state === 'held' && status.ready && this.now() < deadline
+          && await this.confirmedHealth(status, 'held', Math.min(1500, remaining()))) {
+          const latest = await this.availableStatus(Math.min(1500, remaining()));
+          if (latest?.bootId === status.bootId && latest.gitShaFull === sha) {
+            if (latest.state === 'accepting') return { status: latest, accepting: true };
+            if (latest.state === 'held' && latest.ready && this.now() < deadline) return { status: latest, held: true };
+          }
+        }
+      }
+      await this.sleep(Math.max(0, Math.min(this.pollMs, deadline - this.now())));
+    }
+    return { status };
+  }
+
+  async admit(intent, status, result) {
+    const openedAt = this.now();
+    this.mark(intent, intent.phase, { admitBootId: status.bootId, openedAt });
+    try { await this.control('admit', { deployId: intent.deployId }); }
+    catch {
+      const latest = await this.availableStatus();
+      if (!latest || latest.bootId !== status.bootId || latest.state !== 'accepting') this.manual(intent, latest);
+    }
+    this.mark(intent, 'admitted', { result });
+    return this.finish(intent, result);
+  }
+
+  alreadyAccepting(intent, result) {
+    this.mark(intent, 'admitted', { result, openedAt: this.now(), gapEstimated: true });
+    return this.finish(intent, result);
+  }
+
+  async rollbackGate(intent) {
+    // Only stopped/failed units or the observed held boot are safe. An active
+    // unit without a valid control response is an unknown state.
+    const unit = await this.unitState(SERVICE);
+    const status = await this.availableStatus();
+    if (status?.gitShaFull === intent.to && status.state === 'accepting') {
+      if (currentRelease(this.settings) !== intent.to) this.manual(intent, status, unit);
+      return { status, accepting: true };
+    }
+    if (status?.gitShaFull === intent.to && status.bootId !== intent.oldBootId && status.state === 'held'
+      && (!intent.admitBootId || intent.admitBootId === status.bootId)) return { status };
+    if (!status && !intent.admitBootId && ['inactive', 'failed'].includes(unit)) return { status };
+    this.manual(intent, status, unit);
+  }
+
+  async verify(intent) {
+    const candidate = await this.waitCandidate(intent, intent.to);
+    if (candidate.accepting) return this.alreadyAccepting(intent, 'accepting_unverified');
+    if (candidate.held) return this.admit(intent, candidate.status, 'deployed');
+    const gate = await this.rollbackGate(intent);
+    if (gate.accepting) return this.alreadyAccepting(intent, 'accepting_unverified');
+    if (intent.mode === 'maintenance') return this.rollbackMaintenance(intent);
+    return this.rollbackRegular(intent);
+  }
+
+  async restart(intent) {
+    if (currentRelease(this.settings) !== intent.to) this.manual(intent, await this.availableStatus());
+    this.mark(intent, 'restarting');
+    try { await this.systemctl('restart', SERVICE); }
+    catch { /* The observed unit and boot state determine whether rollback is allowed. */ }
+    return this.verify(intent);
+  }
+
+  async rollbackRegular(intent) {
+    if (intent.phase !== 'rolling_back') this.mark(intent, 'rolling_back', { admitBootId: null });
+    switchRelease(this.settings, intent.from);
+    await this.systemctl('reset-failed', SERVICE);
+    try { await this.systemctl('restart', SERVICE); } catch { /* Inspect the resulting state. */ }
+    return this.verifyRollback(intent);
+  }
+
+  async verifyRollback(intent) {
+    const old = await this.waitCandidate(intent, intent.from);
+    if (old.accepting) return this.alreadyAccepting(intent, 'rolled_back');
+    if (old.held) return this.admit(intent, old.status, 'rolled_back');
+    this.manual(intent, old.status);
+  }
+
+  async regular(intent, old, codexWait) {
+    this.mark(intent, 'draining');
+    const drain = await this.drain(intent, old, codexWait);
+    if (drain.result) return drain.result;
+    this.mark(intent, 'switching');
+    switchRelease(this.settings, intent.to);
+    this.mark(intent, 'committing', { commitStartedAt: this.now() });
+    let committed;
+    try { committed = await this.control('commit', { deployId: intent.deployId }); }
+    catch (error) {
+      const status = await this.availableStatus();
+      if (this.isOld(intent, status) && status.state === 'committed' && status.deployId === intent.deployId) {
+        this.mark(intent, 'committing', { closedAt: intent.commitStartedAt, aborted: status.aborted, gapEstimated: true });
+        return this.restart(intent);
+      }
+      if (error.message === 'control_unavailable' && status?.state === 'draining') {
+        // A timed-out commit can still be processing. Recovery must inspect it
+        // after the in-progress response has settled.
+        this.manual(intent, status);
+      }
+      return this.cancel(intent, status, error.message === 'not_idle' ? 'not_idle' : 'commit_rejected');
+    }
+    const closedAt = Number.isFinite(committed.closedAt) ? committed.closedAt : Date.parse(committed.closedAt);
+    this.mark(intent, 'committing', {
+      closedAt: Number.isFinite(closedAt) ? closedAt : intent.commitStartedAt,
+      gapEstimated: !Number.isFinite(closedAt), aborted: committed.aborted,
+    });
+    return this.restart(intent);
+  }
+
+  async stopped() {
+    return await this.unitState(SOCKET) === 'inactive' && await this.unitState(SERVICE) === 'inactive';
+  }
+
+  async stop() {
+    await this.systemctl('stop', SOCKET, SERVICE);
+    if (!await this.stopped()) fail('maintenance_units_not_inactive');
+  }
+
+  async start() {
+    try { await this.systemctl('start', SOCKET, SERVICE); }
+    catch { /* Verification checks the resulting boot and unit state. */ }
+  }
+
+  async migrate(intent) {
+    await this.stop();
+    try {
+      await backupAndMigrate({ file: this.settings.db, backupPath: this.backupPath(intent),
+        release: this.release(intent.to),
+        onBackup: () => this.mark(intent, 'maintenance_migrating', { closedAt: this.now() }) });
+    } catch (error) {
+      if (intent.phase === 'maintenance_migrating') return this.rollbackMaintenance(intent);
+      throw error;
+    }
+    this.mark(intent, 'maintenance_starting');
+    switchRelease(this.settings, intent.to);
+    await this.start();
+    return this.verify(intent);
+  }
+
+  async maintenance(intent, old) {
+    if (old) {
+      this.mark(intent, 'draining');
+      const drain = await this.drain(intent, old, this.codexWait);
+      if (drain.result) return drain.result;
+    } else if (!await this.stopped()) fail('first_cutover_units_not_inactive');
+    this.mark(intent, 'maintenance_stopping');
+    return this.migrate(intent);
+  }
+
+  async rollbackMaintenance(intent) {
+    const current = currentRelease(this.settings);
+    if (current === intent.to) {
+      const gate = await this.rollbackGate(intent);
+      if (gate.accepting) return this.alreadyAccepting(intent, 'accepting_unverified');
+    } else if (current !== intent.from || (intent.phase !== 'maintenance_rolling_back' && !await this.stopped())) {
+      this.manual(intent, await this.availableStatus());
+    }
+    this.mark(intent, 'maintenance_rolling_back', { admitBootId: null });
+    await this.stop();
+    if (!intent.databaseRestored) {
+      restoreBeforeAdmit(this.settings.db, this.backupPath(intent), intent.deployId);
+      this.mark(intent, 'maintenance_rolling_back', { databaseRestored: true });
+    }
+    switchRelease(this.settings, intent.from);
+    if (intent.from === null) return this.finish(intent, 'first_cutover_rolled_back');
+    await this.start();
+    return this.verifyRollback(intent);
+  }
+
+  async recover(intent) {
+    if (intent.phase === 'admitted') return this.finish(intent, intent.result ?? 'deployed');
+    const current = currentRelease(this.settings);
+    const unit = await this.unitState(SERVICE);
+    const status = await this.availableStatus();
+    if (current !== intent.from && current !== intent.to) this.manual(intent, status, unit);
+
+    // Reconcile an admit sent just before interruption, including auto-admit.
+    if (current === intent.to && status?.gitShaFull === intent.to && status.state === 'accepting'
+      && status.bootId !== intent.oldBootId
+      && ['restarting', 'rolling_back', 'maintenance_starting', 'maintenance_rolling_back'].includes(intent.phase)) {
+      return this.alreadyAccepting(intent, intent.admitBootId === status.bootId ? 'deployed' : 'accepting_unverified');
+    }
+    switch (intent.phase) {
+      case 'draining':
+        if (current === intent.from && this.isOld(intent, status)) return this.cancel(intent, status);
+        break;
+      case 'switching':
+      case 'committing':
+        if (this.isOld(intent, status)) {
+          if (status.state !== 'committed') return this.cancel(intent, status);
+          if (current !== intent.to || status.deployId !== intent.deployId) break;
+          if (!Number.isFinite(intent.closedAt)) this.mark(intent, intent.phase, {
+            closedAt: intent.commitStartedAt ?? this.now(), aborted: status.aborted, gapEstimated: true,
+          });
+          return this.restart(intent);
+        }
+        break;
+      case 'restarting':
+        if (current !== intent.to) break;
+        if (this.isOld(intent, status) && status.state === 'committed' && status.deployId === intent.deployId) {
+          return this.restart(intent);
+        }
+        if (status?.gitShaFull === intent.to && status.state === 'held' && status.bootId !== intent.oldBootId) {
+          return this.verify(intent);
+        }
+        if (!status && ['inactive', 'failed'].includes(unit)) {
+          await this.rollbackGate(intent);
+          return this.rollbackRegular(intent);
+        }
+        break;
+      case 'rolling_back':
+        if (current === intent.from && status?.gitShaFull === intent.from && status.bootId !== intent.oldBootId
+          && ['held', 'accepting'].includes(status.state)) return this.verifyRollback(intent);
+        if (status && this.isOld(intent, status) && status.state === 'committed' && status.deployId === intent.deployId) {
+          return this.rollbackRegular(intent);
+        }
+        if (!status && ['inactive', 'failed'].includes(unit) && !intent.admitBootId) {
+          return this.rollbackRegular(intent);
+        }
+        if (status?.gitShaFull === intent.to && status.bootId !== intent.oldBootId && status.state === 'held') {
+          const gate = await this.rollbackGate(intent);
+          if (gate.accepting) return this.alreadyAccepting(intent, 'accepting_unverified');
+          return this.rollbackRegular(intent);
+        }
+        break;
+      case 'maintenance_stopping':
+        if (current !== intent.from) break;
+        if (this.isOld(intent, status)) return this.cancel(intent, status);
+        if (!status && await this.stopped()) {
+          // No migration was started if the backup phase is absent.
+          if (fs.existsSync(this.backupPath(intent))) {
+            this.mark(intent, 'maintenance_rolling_back', { databaseRestored: true });
+            return this.rollbackMaintenance(intent);
+          }
+          fs.rmSync(`${this.backupPath(intent)}.tmp`, { force: true });
+          return this.migrate(intent);
+        }
+        break;
+      case 'maintenance_migrating':
+        if (current === intent.from && !status && await this.stopped()) return this.rollbackMaintenance(intent);
+        break;
+      case 'maintenance_starting':
+        if (current === intent.from && !status && await this.stopped()) {
+          switchRelease(this.settings, intent.to);
+          await this.start();
+          return this.verify(intent);
+        }
+        if (current === intent.to) return this.verify(intent);
+        break;
+      case 'maintenance_rolling_back':
+        if (current === null && intent.from === null && intent.databaseRestored && !status && await this.stopped()) {
+          return this.finish(intent, 'first_cutover_rolled_back');
+        }
+        if (current === intent.from && intent.databaseRestored && status?.gitShaFull === intent.from
+          && status.bootId !== intent.oldBootId && ['held', 'accepting'].includes(status.state)) return this.verifyRollback(intent);
+        if (!intent.admitBootId || current === intent.to) return this.rollbackMaintenance(intent);
+        break;
+    }
+    this.manual(intent, status, unit);
+  }
+
+  async describe(intent) {
+    const status = await this.availableStatus();
+    const result = {
+      socket: await this.unitState(SOCKET), service: await this.unitState(SERVICE), current: currentRelease(this.settings),
+      control: status, intent,
+    };
+    this.print(JSON.stringify(result));
+    return result;
+  }
+
+  async gc(intent) {
+    const current = currentRelease(this.settings);
+    const status = await this.availableStatus();
+    if (!status && !['inactive', 'failed'].includes(await this.unitState(SERVICE))) fail('gc_boot_unknown');
+    const entries = installedReleases(this.settings);
+    const prior = this.history().findLast(entry => entry.to === current && entry.result === 'deployed')?.from;
+    const keep = new Set([current, status?.gitShaFull, intent?.from, intent?.to, prior, ...entries.slice(0, 2).map(entry => entry.sha)]);
+    const removed = [];
+    for (const { sha } of entries) {
+      if (keep.has(sha)) continue;
+      await this.git('worktree', 'remove', '--force', this.release(sha));
+      removed.push(sha);
+    }
+    this.print(JSON.stringify({ removed }));
+    return { removed };
+  }
+}
+
+function parseCommand(argv) {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: argv, allowPositionals: true,
+      options: { 'dry-run': { type: 'boolean' }, 'no-install': { type: 'boolean' },
+        'codex-wait': { type: 'string' }, foreground: { type: 'boolean' } },
+    });
+  } catch { fail('invalid_deploy_arguments'); }
+  const { values, positionals: [command, sha, ...extra] } = parsed;
+  const mutating = ['deploy', 'maintenance'].includes(command);
+  if (extra.length || (mutating ? !sha : sha || !['status', 'recover', 'gc'].includes(command))
+    || (command !== 'deploy' && (values['dry-run'] || values['no-install'] || values['codex-wait'] !== undefined))
+    || (!mutating && values.foreground)) fail('invalid_deploy_arguments');
+  if (mutating && !/^[a-fA-F0-9]{7,40}$/.test(sha)) fail('invalid_candidate_sha');
+  if (values['codex-wait'] !== undefined && (!/^\d+$/.test(values['codex-wait'])
+    || !Number.isSafeInteger(Number(values['codex-wait']) * 1000))) fail('invalid_codex_wait');
+  return { command, sha, values, mutating };
+}
+
+export async function deployCli(argv, deps = {}) {
+  const { command, sha, values, mutating } = parseCommand(argv);
+  const settings = deps.settings ?? readSettings();
+  const run = deps.run ?? runCommand;
+  const print = deps.print ?? console.log;
+  const deployId = deps.deployId ?? process.env.PALANTIR_DEPLOY_ID ?? randomUUID();
+  if (!idPattern.test(deployId)) fail('invalid_deploy_id');
+  const commandEnv = {
+    HOME: settings.home, PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8',
+    ...Object.fromEntries(['DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'USER', 'LOGNAME']
+      .filter(key => process.env[key]).map(key => [key, process.env[key]])),
+  };
+  if (mutating && !values.foreground) {
+    try {
+      await run('systemd-run', ['--user', `--unit=palantir-deploy-${deployId}`, '--collect', '--property=Type=exec',
+        `--setenv=PALANTIR_DEPLOY_ID=${deployId}`, `--setenv=PALANTIR_DEPLOY_ENV_FILE=${settings.envFile}`,
+        '--', settings.node, script, ...argv, '--foreground'], { env: commandEnv });
+    } catch { fail('deploy_unit_start_failed'); }
+    return { result: 'scheduled', deployId };
+  }
+
+  const dryRun = Boolean(values['dry-run']);
+  const ctx = new Deployment({
+    settings, run, commandEnv, print, now: deps.now ?? Date.now, sleep: deps.sleep ?? sleep,
+    drainMs: deps.drainMs ?? 210_000, verifyMs: deps.verifyMs ?? 60_000,
+    pollMs: deps.pollMs ?? 250, codexWait: Number(values['codex-wait'] ?? 600) * 1000,
+    overflows: deps.overflows ?? listenOverflows, probe: deps.probe ?? healthProbe,
+    control: createControlClient(settings.controlSocket),
+    git: (...argv) => run('git', argv, { cwd: settings.repo, env: commandEnv }),
+  });
+  if (command === 'status') return ctx.describe(readIntent(settings));
+  if (mutating && !settings.db) fail('production_database_path_required');
+
+  let unlock;
+  if (!dryRun || fs.existsSync(settings.lock)) {
+    if (!dryRun) fs.mkdirSync(settings.deployDir, { recursive: true, mode: 0o700 });
+    unlock = acquireLock(settings.lock, 'deploy_locked');
+    if (!dryRun) {
+      syncFile(settings.lock);
+      syncDirectory(settings.deployDir);
+    }
+  }
+  try {
+    const pending = readIntent(settings);
+    if (pending && dryRun) {
+      const result = { result: 'recovery_required', phase: pending.phase, deployId: pending.deployId };
+      print(JSON.stringify(result));
+      return result;
+    }
+    if (command === 'gc') return ctx.gc(pending);
+    if (command === 'recover') return pending ? await ctx.recover(pending) : { result: 'nothing_to_recover' };
+    if (pending) await ctx.recover(pending);
+
+    const from = currentRelease(settings);
+    const to = await resolveCandidate(ctx.git, sha);
+    const old = command === 'deploy' ? await ctx.preflight(from) : from ? await ctx.status() : null;
+    if (command === 'maintenance' && from && (old.state !== 'accepting' || old.gitShaFull !== from)) fail('active_release_mismatch');
+
+    const check = command === 'deploy' ? release => ctx.checkRelease(release, old) : undefined;
+    return await withRelease(ctx, to, { dryRun, noInstall: values['no-install'], protectedSha: from, check }, async () => {
+      if (dryRun || from === to) {
+        const result = { result: dryRun ? 'dry_run' : 'already_current', from, to };
+        print(JSON.stringify(result));
+        return result;
+      }
+      const latest = old ? await ctx.status() : null;
+      if (old && (latest.state !== 'accepting' || latest.bootId !== old.bootId || latest.gitShaFull !== from)) {
+        fail('active_release_changed');
+      }
+      if (command === 'deploy' && (!latest.ready || !profileSupported(latest.services))) fail('profile_unsupported');
+      const intent = { mode: command, deployId, from, to, oldBootId: old?.bootId ?? null,
+        overflowBefore: ctx.overflows() };
+      return command === 'maintenance' ? ctx.maintenance(intent, latest) : ctx.regular(intent, latest, ctx.codexWait);
+    });
+  } finally { unlock?.(); }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.umask(0o077);
+  deployCli(process.argv.slice(2)).then(result => {
+    if (['cancelled', 'drain_deadline', 'drain_cancelled', 'drain_rejected', 'not_idle', 'commit_rejected',
+      'rolled_back', 'first_cutover_rolled_back', 'accepting_unverified', 'recovery_required'].includes(result.result)) process.exitCode = 1;
+    if (['scheduled', 'nothing_to_recover'].includes(result.result)) console.log(JSON.stringify(result));
+  }, error => {
+    console.error(safeError(error));
+    process.exitCode = 1;
+  });
+}
