@@ -9,7 +9,7 @@ import {
   atomicWrite, DeployError, fail, readSettings, removeDurably, runCommand, safeError,
   SERVICE, SHA, SOCKET, syncDirectory,
 } from './common.mjs';
-import { acquireLock, backupAndMigrate, planReleaseMigrations, restoreBeforeAdmit } from './database.mjs';
+import { acquireLock, backupAndMigrate, canonicalDb, planReleaseMigrations, restoreBeforeAdmit } from './database.mjs';
 import { createControlClient, healthProbe, listenOverflows, shGeneration, WORK_KINDS } from './probes.mjs';
 import { candidateGeneration, installedReleases, resolveCandidate, withRelease } from './releases.mjs';
 
@@ -80,6 +80,31 @@ class Deployment {
   async unitProperty(unit, property) {
     const { stdout } = await this.systemctl('show', `--property=${property}`, '--value', unit);
     return stdout.trim();
+  }
+
+  async verifyUnitEnvironment() {
+    const files = await this.unitProperty(SERVICE, 'EnvironmentFiles');
+    const match = /^(\/[^\r\n]+) \(ignore_errors=(?:yes|no)\)$/.exec(files);
+    if (!match || /[*?\[\]]/.test(match[1])) fail('unit_environment_unverified');
+    let actual;
+    try {
+      actual = fs.realpathSync(match[1]);
+      if (actual !== fs.realpathSync(this.settings.envFile)) fail('unit_environment_mismatch');
+    } catch (error) {
+      if (error instanceof DeployError) throw error;
+      fail('unit_environment_unverified');
+    }
+    const settings = readSettings({ home: this.settings.home, envFile: actual });
+    if (!settings.db) fail('db_path_unverified');
+    try { settings.db = canonicalDb(settings.db); }
+    catch { fail('db_path_unverified'); }
+    this.settings = settings;
+  }
+
+  dbAgrees(status) {
+    if (typeof status?.dbPath !== 'string' || !path.isAbsolute(status.dbPath)) return false;
+    try { return canonicalDb(status.dbPath) === this.settings.db; }
+    catch { return false; }
   }
 
   async status(timeoutMs) {
@@ -174,6 +199,7 @@ class Deployment {
     if (!from || await this.unitState(SOCKET) !== 'active') fail('socket_mode_required');
     const old = await this.status();
     if (old.state !== 'accepting' || old.ready !== true || old.gitShaFull !== from) fail('active_release_mismatch');
+    if (!this.dbAgrees(old)) fail('db_path_unverified');
     if (!profileSupported(old.services)) fail('profile_unsupported');
     if (!await this.confirmedHealth(old, 'accepting', 1500)) fail('socket_mode_required');
     return old;
@@ -223,7 +249,10 @@ class Deployment {
           const latest = await this.availableStatus(Math.min(1500, remaining()));
           if (latest?.bootId === status.bootId && latest.gitShaFull === sha) {
             if (latest.state === 'accepting') return { status: latest, accepting: true };
-            if (latest.state === 'held' && latest.ready && this.now() < deadline) return { status: latest, held: true };
+            if (latest.state === 'held' && latest.ready && this.now() < deadline) {
+              const verified = this.dbAgrees(latest);
+              return { status: latest, held: verified, dbUnverified: !verified };
+            }
           }
         }
       }
@@ -278,6 +307,7 @@ class Deployment {
   async verify(intent) {
     const candidate = await this.waitCandidate(intent, intent.to);
     if (candidate.accepting) return this.alreadyAccepting(intent, 'accepting_unverified');
+    if (candidate.dbUnverified) this.print('warning: db_path_unverified');
     if (candidate.held) {
       if (intent.from !== null || await this.firstCutoverCgroups()) return this.admit(intent, candidate.status, 'deployed');
       this.print('warning: first_cutover_requires_distinct_app_and_sh1_cgroups');
@@ -417,6 +447,8 @@ class Deployment {
     const current = currentRelease(this.settings);
     const unit = await this.unitState(SERVICE);
     const status = await this.availableStatus();
+    if (intent.mode === 'maintenance' && ((intent.dbPath && intent.dbPath !== this.settings.db)
+      || (status && !this.dbAgrees(status)))) this.manual(intent, status, unit);
     if (current !== intent.from && current !== intent.to) this.manual(intent, status, unit);
 
     // Reconcile an admit sent just before interruption, including auto-admit.
@@ -588,7 +620,6 @@ export async function deployCli(argv, deps = {}) {
     git: (...argv) => run('git', argv, { cwd: settings.repo, env: commandEnv }),
   });
   if (command === 'status') return ctx.describe(readIntent(settings));
-  if (mutating && !settings.db) fail('production_database_path_required');
 
   let unlock;
   if (!dryRun || fs.existsSync(settings.lock)) {
@@ -605,6 +636,7 @@ export async function deployCli(argv, deps = {}) {
       return result;
     }
     if (command === 'gc') return ctx.gc(pending);
+    if (mutating || (command === 'recover' && pending && pending.phase !== 'admitted')) await ctx.verifyUnitEnvironment();
     if (command === 'recover') return pending ? await ctx.recover(pending) : { result: 'nothing_to_recover' };
     if (pending) await ctx.recover(pending);
 
@@ -612,6 +644,7 @@ export async function deployCli(argv, deps = {}) {
     const to = await resolveCandidate(ctx.git, sha);
     const old = command === 'deploy' ? await ctx.preflight(from) : from ? await ctx.status() : null;
     if (command === 'maintenance' && from && (old.state !== 'accepting' || old.gitShaFull !== from)) fail('active_release_mismatch');
+    if (old && !ctx.dbAgrees(old)) fail('db_path_unverified');
 
     const check = command === 'deploy' ? release => ctx.checkRelease(release, old) : undefined;
     return await withRelease(ctx, to, { dryRun, noInstall: values['no-install'], protectedSha: from, check }, async () => {
@@ -624,8 +657,9 @@ export async function deployCli(argv, deps = {}) {
       if (old && (latest.state !== 'accepting' || latest.bootId !== old.bootId || latest.gitShaFull !== from)) {
         fail('active_release_changed');
       }
+      if (latest && !ctx.dbAgrees(latest)) fail('db_path_unverified');
       if (command === 'deploy' && (!latest.ready || !profileSupported(latest.services))) fail('profile_unsupported');
-      const intent = { mode: command, deployId, from, to, oldBootId: old?.bootId ?? null,
+      const intent = { mode: command, deployId, from, to, oldBootId: old?.bootId ?? null, dbPath: ctx.settings.db,
         overflowBefore: ctx.overflows() };
       return command === 'maintenance' ? ctx.maintenance(intent, latest) : ctx.regular(intent, latest, ctx.codexWait);
     });

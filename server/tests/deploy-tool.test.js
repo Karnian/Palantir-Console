@@ -62,6 +62,7 @@ async function fixture(t, options = {}) {
     `PALANTIR_TOKEN=${token}`, `PALANTIR_CONTROL_SOCKET=${controlSocket}`, '',
   ].join('\n'));
   const settings = readSettings({ home, envFile });
+  old.dbPath = dbFile;
   for (const dir of [settings.deployDir, settings.releases, settings.repo]) fs.mkdirSync(dir, { recursive: true });
   createDb(dbFile);
 
@@ -183,6 +184,9 @@ async function fixture(t, options = {}) {
     const action = argv[1];
     if (action === 'show') {
       const name = argv.at(-1);
+      if (argv[2] === '--property=EnvironmentFiles') {
+        return { stdout: options.unitEnvironment ?? `${envFile} (ignore_errors=no)\n` };
+      }
       if (argv[2] === '--property=ControlGroup') {
         return { stdout: options.sharedCgroup ? '/shared' : `/user.slice/${name}` };
       }
@@ -243,6 +247,7 @@ async function fixture(t, options = {}) {
 const ops = fixture => fixture.events.filter(event => event[0] === 'control').map(event => event[1]);
 const ctl = (command, ...fields) => ['control', command, ...fields];
 const show = name => unit('show', '--property=ActiveState', '--value', name);
+const showEnv = unit('show', '--property=EnvironmentFiles', '--value', serviceUnit);
 
 test('dry-run with an installed candidate leaves the tree and app untouched', async t => {
   const f = await fixture(t);
@@ -304,7 +309,7 @@ test('refuses a candidate without planMigrations and mismatched SH1 generation',
   // A fresh candidate path avoids deliberately reloading an immutable release.
   f.setStatus({ ...f.old, services: { ...services, owned: { protocol_generation: 2 } } });
   const isolated = await fixture(t);
-  isolated.setStatus(f.state());
+  isolated.setStatus({ ...f.state(), dbPath: isolated.settings.db });
   await assert.rejects(isolated.cli(), /sh1_generation_mismatch/);
   assert.deepEqual(ops(isolated), ['status']);
 });
@@ -340,12 +345,13 @@ test('successful deploy follows the exact fake command and control sequence', as
   assert.equal((await f.cli()).result, 'deployed');
   const id = ['deployId', 'test-deploy'];
   assert.deepEqual(f.events, [
+    showEnv,
     ['git', 'rev-parse', '--verify', newSha + '^{commit}'],
     ['git', 'merge-base', '--is-ancestor', newSha, 'origin/main'],
     show(socketUnit), ctl('status'), ['probe', '/api/health', 'accepting'],
     ['git', 'worktree', 'add', '--detach', f.release(newSha), newSha],
     [f.settings.node, path.join(path.dirname(f.settings.node), 'npm'), 'ci', '--omit=dev'],
-    [f.settings.node, '--permission', '--allow-fs-read=*', f.events[7][3], '--allow-addons',
+    [f.settings.node, '--permission', '--allow-fs-read=*', f.events[8][3], '--allow-addons',
       path.resolve(__dirname, '../../scripts/deploy/smoke.cjs'), path.join(f.release(newSha), 'server/index.js')],
     ctl('status'), ctl('drain', id, ['deadlineMs', 100_004]), ctl('status'), ctl('commit', id),
     unit('restart', serviceUnit), ctl('status'), ['probe', '/api/health', 'held'], ctl('status'), ctl('admit', id),
@@ -470,7 +476,7 @@ for (const phase of ['restarting', 'rolling_back']) {
     f.setStatus({ ...f.old, gitShaFull: newSha, state: 'accepting', bootId: 'new-boot' });
     assert.equal((await f.cli(['recover'])).result, 'accepting_unverified');
     assert.equal(f.current(), newSha);
-    assert.deepEqual(f.events, [show(serviceUnit), ctl('status')]);
+    assert.deepEqual(f.events, [showEnv, show(serviceUnit), ctl('status')]);
     assert.equal(fs.existsSync(f.settings.intent), false);
   });
 }
@@ -673,3 +679,28 @@ test('another process cannot acquire the lock while the first deploy is restarti
   } finally { f.unblock(); }
   assert.equal((await first).result, 'deployed');
 });
+
+test('declines to deploy if the selected env file differs from the unit EnvironmentFile', async t => {
+  const options = {};
+  const f = await fixture(t, options);
+  const another = path.join(f.settings.home, 'other server.env');
+  fs.copyFileSync(f.settings.envFile, another);
+  options.unitEnvironment = another + ' (ignore_errors=no)\n';
+  await assert.rejects(f.cli(), /unit_environment_mismatch/);
+  assert.deepEqual(f.events, [showEnv]);
+});
+
+for (const command of ['deploy', 'maintenance']) {
+  test(command + ' refuses a missing or different app DB path', async t => {
+    const f = await fixture(t);
+    const wrong = path.join(f.settings.home, 'other.sqlite');
+    fs.copyFileSync(f.settings.db, wrong);
+    for (const dbPath of [undefined, wrong]) {
+      f.setStatus({ ...f.old, dbPath });
+      await assert.rejects(f.cli([command, newSha, '--foreground']), /db_path_unverified/);
+    }
+    assert.ok(!ops(f).includes('drain'));
+    assert.ok(!f.events.some(event => event[2] === 'stop'));
+    assert.equal(f.current(), oldSha);
+  });
+}
