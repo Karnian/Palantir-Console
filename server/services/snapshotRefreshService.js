@@ -12,6 +12,39 @@ const { prepareSnapshotCli, runSnapshotCli, reapCliRun, cancelCliRun } = require
 const fail = (code, status = 400) => Object.assign(new Error(code), { code, status });
 const expectedMachineId = target => target.machineId ?? target.expectedId;
 
+function linkSnapshot(source, destination) {
+  try { fs.linkSync(source, destination); }
+  catch (err) {
+    if (err.code === 'EEXIST') throw fail('machine_unlinked');
+    throw err;
+  }
+}
+
+function adoptSnapshot(root, dir, machineId, dest) {
+  const existing = store.readSnapshot({ on: true, root }, machineId);
+  if (existing.ok) return true;
+  if (existing.reason === 'not_found') return false;
+  if (fs.lstatSync(dest, { throwIfNoEntry: false })?.isDirectory()) throw fail('invalid_output');
+
+  // Check the displaced file before discarding it. A manual export may have
+  // replaced the invalid file since it was read.
+  const previousRoot = fs.mkdtempSync(path.join(dir, 'previous-'));
+  const previous = path.join(previousRoot, path.basename(dest));
+  try { fs.renameSync(dest, previous); }
+  catch (err) {
+    if (err.code === 'ENOENT') return false;
+    throw err;
+  }
+  if (fs.lstatSync(previous).isDirectory()) throw Object.assign(fail('invalid_output'), { preserveStaging: true });
+  if (!store.readSnapshot({ on: true, root: previousRoot }, machineId).ok) return false;
+  try { linkSnapshot(previous, dest); }
+  catch (err) {
+    if (err.code !== 'machine_unlinked') err.preserveStaging = true;
+    throw err;
+  }
+  throw fail('machine_unlinked');
+}
+
 function integer(raw, fallback, minimum) {
   if (raw === undefined) return fallback;
   if (!/^\d+$/.test(String(raw))) throw fail('snapshot_refresh_config_invalid');
@@ -135,6 +168,7 @@ function createSnapshotRefreshService(options = {}) {
   async function execute(entry, run) {
     let dir;
     let validating = false;
+    let preserveStaging = false;
     const target = run.target;
     const expectedId = expectedMachineId(target);
     try {
@@ -176,26 +210,23 @@ function createSnapshotRefreshService(options = {}) {
       if (fs.realpathSync(observe.root) !== observe.root) return { code: 'invalid_output' };
       const source = path.join(dir, `${machineId}.json`);
       const dest = path.join(observe.root, `${machineId}.json`);
-      const install = replace => {
+      const install = (replace, adopt) => {
+        if (!replace && adopt && adoptSnapshot(observe.root, dir, machineId, dest)) return;
         fs.chmodSync(source, 0o600);
         if (replace) {
           fs.renameSync(source, dest);
           return;
         }
-        try {
-          // Staging cleanup unlinks the source after the pin transaction completes.
-          fs.linkSync(source, dest);
-        } catch (err) {
-          if (err.code === 'EEXIST') throw fail('machine_unlinked');
-          throw err;
-        }
+        // Staging cleanup unlinks the source after the pin transaction completes.
+        linkSnapshot(source, dest);
       };
       if (target.generation)
-        return { code: registry.publish(target, machineId, targets, fs.existsSync(dest), install) };
+        return { code: registry.publish(target, machineId, targets, install) };
       if (registry && !registry.current(target, targets)) return { code: 'target_changed' };
       install(true);
       return { code: 'ok' };
     } catch (err) {
+      preserveStaging = err.preserveStaging;
       if (run.pgid) {
         try { await reap(run); } catch { entry.locked = true; return { code: 'reap_failed' }; }
       }
@@ -204,7 +235,7 @@ function createSnapshotRefreshService(options = {}) {
       return { code: run.cancelled || (validating ? 'invalid_output' : 'failed'),
         ...(!run.cancelled && !validating ? { status_code: null } : {}) };
     } finally {
-      if (dir) fs.rmSync(dir, { recursive: true, force: true });
+      if (dir && !preserveStaging) fs.rmSync(dir, { recursive: true, force: true });
     }
   }
   const reap = run => reapCliRun(run, options.reapOptions);

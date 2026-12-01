@@ -663,6 +663,43 @@ test('manually exported snapshots can be adopted by their registered native ID a
   assert.equal((await request(restarted).get('/api/observe/snapshots/alpha').set('Cookie',COOKIE)).status,404);
 });
 
+for (const concurrent of [null, 'before removal', 'before install']) test(
+  concurrent ? `repair of a corrupt export preserves a manual writer ${concurrent}`
+    : 'explicit adoption repairs a corrupt existing snapshot with validated collection output', async t => {
+    const fx = setup(t);
+    await fx.service.shutdown();
+    const dest = path.join(fx.dir, 'alpha.json');
+    fs.writeFileSync(dest, '{corrupt');
+    const app = fx.app({ snapshotRefreshServiceOptions: { ...fx.options,
+      env: { ...fx.env, PALANTIR_SNAPSHOT_TARGETS: '[]' } } });
+    const node = app.services.nodeService.createNode({ name: 'workstation', kind: 'ssh', ssh_user: 'u',
+      ssh_host: 'h', exposed_roots: ['/work'], snapshot_machine_id: 'alpha' });
+    const manual = Buffer.concat([fx.original, Buffer.from('\n\n')]);
+    if (concurrent === 'before removal') {
+      const renamed = fs.renameSync;
+      const exported = path.join(fx.dir, '.manual.tmp');
+      fs.writeFileSync(exported, manual);
+      t.mock.method(fs, 'renameSync', (source, destination) => {
+        if (source === dest) renamed(exported, dest);
+        return renamed(source, destination);
+      });
+    } else if (concurrent === 'before install') {
+      const linked = fs.linkSync;
+      t.mock.method(fs, 'linkSync', (source, destination) => {
+        if (destination === dest) fs.writeFileSync(dest, manual, { flag: 'wx' });
+        return linked(source, destination);
+      });
+    }
+    const service = app.snapshotRefreshService;
+    const target = () => service.state().targets.find(t => t.node_id === node.id);
+    service.refresh([target().name]);
+    await service.settled();
+    assert.deepEqual(target().last_result, { code: concurrent ? 'machine_unlinked' : 'ok' });
+    assert.equal(target().machine_id, concurrent ? null : 'alpha');
+    const expected = concurrent ? manual : Buffer.concat([fx.original, Buffer.from('\n')]);
+    assert.ok(fs.readFileSync(dest).equals(expected), 'canonical bytes must match the winning snapshot');
+  });
+
 async function configuredFleetNode(t, readerOptions = {}, refreshOptions = {}) {
   const fx = setup(t);
   await fx.service.shutdown();
