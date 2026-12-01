@@ -2,6 +2,7 @@
 const { randomUUID } = require('node:crypto');
 const { StringDecoder } = require('node:string_decoder');
 const { assertSpawnAllowed } = require('../utils/spawnGuard');
+const { createPlatformIdentityProbe } = require('../sessionHost/psIdentity');
 const { redactSecrets } = require('./memorySanitize');
 const { error } = require('./managerWorkHost');
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
@@ -11,10 +12,15 @@ const inFlight = "state = 'running' OR (state = 'uncertain' AND resolved_at IS N
 const resolvedText = '결과 불명 — 사람이 종료 처리';
 
 // Only start/resume thread IDs obtained from the CLI for this binding. User input travels over stdin.
-function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = launchCodex }) {
+function createManagerCodexHost({
+  db, nodeService, clock = Date.now, launch = launchCodex, identityProbe = createPlatformIdentityProbe(),
+}) {
   const children = new Set();
   const pendingKeys = new Set();
+  const localChildren = new Set();
+  const localExits = new Set();
   let closed = false;
+  let shutdownPromise;
   const sessionById = db.prepare('SELECT * FROM manager_codex_sessions WHERE id=? AND binding=?');
   const byKey = db.prepare(
     'SELECT t.*, s.incarnation FROM manager_codex_turns t JOIN manager_codex_sessions s ON s.id=t.session_id WHERE t.request_key=? AND s.binding=?'
@@ -22,6 +28,7 @@ function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = la
   const finish = db.prepare(
     "UPDATE manager_codex_turns SET state=?,result=?,ended_at=? WHERE request_key=? AND state='running'"
   );
+  const saveChild = db.prepare('UPDATE manager_codex_turns SET child_pid=?,child_started_at=? WHERE request_key=?');
   function receipt(row) {
     if (!row) return null;
     return {
@@ -45,13 +52,20 @@ function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = la
   const unavailable = db.prepare(
     "SELECT 1 FROM manager_codex_turns WHERE session_id=? AND (state='failed' OR resolved_at IS NOT NULL)"
   );
-  const resolveTurn = db.transaction((s, turn, actor, needsRemoteConfirmation) => {
+  const resolveTurn = db.transaction((s, turn, p, request) => {
     if (turn?.state === 'running') throw error('turn_running');
     if (turn?.state !== 'uncertain' || turn.resolved_at != null) throw error('invalid_stage');
-    if (needsRemoteConfirmation) throw error('remote_confirmation_required');
+    if (p.kind === 'ssh' && request.remoteStoppedConfirmed !== true) throw error('remote_confirmation_required');
+    if (p.node === 'local') {
+      const status = turn.child_pid && turn.child_started_at
+        ? identityProbe.check(turn.child_pid, turn.child_started_at) : 'query_failed';
+      if (status === 'match') throw error('turn_maybe_running');
+      if (status !== 'mismatch_confirmed' && request.localStoppedConfirmed !== true)
+        throw Object.assign(error('turn_maybe_running'), { localConfirmationRequired: true });
+    }
     const change = db.prepare(
       "UPDATE manager_codex_turns SET resolved_at=?,resolved_by=? WHERE seq=? AND state='uncertain' AND resolved_at IS NULL"
-    ).run(clock(), actor, turn.seq);
+    ).run(clock(), request.actor, turn.seq);
     if (!change.changes) throw error('invalid_stage');
     // Keep the owning card in sync even when the operator resolves from the project inventory.
     db.prepare(`UPDATE manager_work SET stage='finished',outcome='outcome_resolved',summary=NULL
@@ -130,7 +144,7 @@ function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = la
         ? byKey.get(key, binding)
         : db.prepare('SELECT * FROM manager_codex_turns WHERE session_id=? AND seq=?').get(session, request.seq);
       if (turn && turn.session_id !== session) throw error('target_changed');
-      resolveTurn(s, turn, request.actor, p.kind === 'ssh' && request.remoteStoppedConfirmed !== true);
+      resolveTurn(s, turn, p, request);
       return { resolved: true };
     }
     if (op === 'session' || op === 'conversation') {
@@ -194,7 +208,7 @@ function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = la
     pendingKeys.add(key);
     let child;
     try {
-      child = await spawn([
+      const launching = spawn([
         '--sandbox',
         'workspace-write',
         '--ask-for-approval',
@@ -205,8 +219,9 @@ function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = la
         '--skip-git-repo-check',
         '-',
       ]);
+      child = await (p.node === 'local' ? trackLocalLaunch(launching, key) : launching);
       if (closed) {
-        child.kill();
+        stopChild(child);
         throw error('host_unreachable');
       }
       track(child, s, key, request.instruction);
@@ -224,6 +239,40 @@ function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = la
         args,
       });
     }
+  }
+  function stopChild(child) {
+    try { child.kill(); } catch { /* A surviving child remains guarded by its recorded identity. */ }
+  }
+  function trackLocalLaunch(launching, key) {
+    const observed = Promise.resolve(launching).then((child) => {
+      localChildren.add(child);
+      const exited = new Promise((resolve) => {
+        const done = () => {
+          localChildren.delete(child);
+          child.off('exit', done);
+          child.off('close', done);
+          child.off('error', onError);
+          resolve();
+        };
+        const onError = () => { if (!child.pid) done(); };
+        child.once('exit', done);
+        child.once('close', done);
+        child.on('error', onError);
+      });
+      if (db.open && Number.isSafeInteger(child.pid) && child.pid > 0) {
+        const identity = identityProbe.readStartTime(child.pid);
+        try {
+          saveChild.run(child.pid, identity.status === 'ok' ? identity.startedAt : null, key);
+        } catch {
+          // Without a durable identity, resolution requires the operator's confirmation.
+        }
+      }
+      return { child, exited };
+    });
+    const exit = observed.then(({ exited }) => exited, () => {});
+    localExits.add(exit);
+    void exit.then(() => localExits.delete(exit));
+    return observed.then(({ child }) => child);
   }
   function track(child, s, key, instruction) {
     children.add(child);
@@ -299,11 +348,11 @@ function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = la
       if (buffer.length > LIMIT) broken = true;
       if (broken) {
         buffer = '';
-        child.kill();
+        stopChild(child);
       }
     });
     child.stderr.resume();
-    child.once('error', () => done('failed'));
+    child.once('error', () => done(localChildren.has(child) && child.pid ? 'uncertain' : 'failed'));
     child.stdin.on('error', () => {
       /* Process closure determines delivery. */
     });
@@ -321,12 +370,20 @@ function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = la
     child.stdin.end(instruction);
   }
   function shutdown() {
-    if (closed) return;
+    if (shutdownPromise) return shutdownPromise;
     closed = true;
+    shutdownPromise = localExits.size ? new Promise((resolve) => {
+      const timer = setTimeout(resolve, 5000);
+      void Promise.all([...localExits]).then(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    }) : Promise.resolve();
     for (const key of pendingKeys) finish.run('uncertain', null, clock(), key);
     pendingKeys.clear();
-    for (const child of children) child.kill();
+    for (const child of new Set([...children, ...localChildren])) stopChild(child);
     children.clear();
+    return shutdownPromise;
   }
   return { call, shutdown };
 }

@@ -294,6 +294,40 @@ for (const direct of [false, true]) {
   });
 }
 
+test('round 4.1 local Codex requires a second checkbox only when the server cannot verify exit', async (t) => {
+  const work = { ...row, provider: 'codex', stage: 'finished', outcome: 'outcome_unknown' };
+  const writes = [];
+  const e = setup(t, async (url, opts) => {
+    if (!opts) return { work: [work] };
+    writes.push(JSON.parse(opts.body));
+    if (writes.length === 1) {
+      const err = failure('turn_maybe_running');
+      err.data.local_confirmation_required = true;
+      throw err;
+    }
+    return { work: { ...work, outcome: 'outcome_resolved' } };
+  });
+  e.window.confirm = () => true;
+  e.cards();
+  await tick();
+  e.button('종료된 것으로 처리').click();
+  await tick();
+  assert.match(e.root.textContent, /이전 Codex 실행이 아직 이 기기에서 돌고 있습니다/);
+  const dialog = e.root.querySelector('[role=dialog]');
+  assert.ok(dialog);
+  const checks = [...dialog.querySelectorAll('input[type=checkbox]')];
+  assert.equal(checks.length, 2);
+  assert.match(checks[1].closest('label').textContent, /이 기기에서 Codex 작업이 끝난 것을 확인했습니다/);
+  checks[0].click();
+  await tick();
+  assert.equal(e.button('확인하고 종료 처리').disabled, true);
+  checks[1].click();
+  await tick();
+  e.button('확인하고 종료 처리').click();
+  await tick();
+  assert.deepEqual(writes, [{}, { local_stopped_confirmed: true }]);
+});
+
 test('review 4 archived cards allow human resolution while keeping send controls read-only', async (t) => {
   const work = { ...row, provider: 'codex', stage: 'finished', outcome: 'outcome_unknown' };
   const writes = [];

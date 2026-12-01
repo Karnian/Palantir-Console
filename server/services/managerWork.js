@@ -17,7 +17,7 @@ function providerFor(session, choice) {
   return choice ?? inferred;
 }
 const terminal = new Set(['finished', 'failed']);
-function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.now, codexLaunch }) {
+function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.now, codexLaunch, codexIdentityProbe }) {
   if (
     !peers ||
     typeof peers !== 'object' ||
@@ -52,6 +52,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     nodeService,
     clock,
     launch: codexLaunch,
+    identityProbe: codexIdentityProbe,
   });
   const catalog = db.prepare(`SELECT p.id, p.name, p.directory, n.id AS node, n.name AS machine, n.kind,
     n.ssh_host, n.ssh_user, n.ssh_port, n.exposed_roots, n.node_prefix, n.cordoned, n.reachable, n.last_heartbeat_at, n.can_execute, n.files_only
@@ -450,7 +451,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       before,
     });
   }
-  async function resolveWorkTurn(thread, id, actor, remoteStoppedConfirmed) {
+  async function resolveWorkTurn(thread, id, actor, confirmation) {
     return locked(id, async () => {
       const row = rowFor(thread, id);
       if (row.provider !== 'codex' || !row.session_id ||
@@ -462,7 +463,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
         incarnation: row.incarnation_id,
         key: requestKey(row, 'prompt'),
         actor,
-        remoteStoppedConfirmed,
+        ...confirmation,
       });
       return get(id);
     });
@@ -505,7 +506,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       before,
     });
   }
-  async function resolveDirectTurn(project, scope, seq, actor, remoteStoppedConfirmed) {
+  async function resolveDirectTurn(project, scope, seq, actor, confirmation) {
     if (providerFor(scope.session) !== 'codex') throw error('invalid_stage');
     if (!Number.isSafeInteger(seq) || seq < 1) throw error('invalid_request', 400);
     const endpoint = await directEndpoint(project, scope);
@@ -515,7 +516,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       incarnation: scope.incarnation,
       seq,
       actor,
-      remoteStoppedConfirmed,
+      ...confirmation,
     });
   }
   async function readEvent(row, seq) {

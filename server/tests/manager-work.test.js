@@ -362,6 +362,11 @@ function syntheticCodex(t) {
   const { PassThrough } = require('node:stream');
   const { randomUUID } = require('node:crypto');
   const calls = [];
+  const identities = new Map();
+  const identityProbe = {
+    readStartTime: (pid) => ({ status: 'ok', startedAt: identities.get(pid) }),
+    check: (pid, startedAt) => identities.get(pid) === startedAt ? 'match' : 'mismatch_confirmed',
+  };
   function launch({ args, node, directory }) {
     const child = new EventEmitter();
     for (const name of ['stdin', 'stdout', 'stderr']) child[name] = new PassThrough();
@@ -373,6 +378,12 @@ function syntheticCodex(t) {
         child.emit('close', 0);
       });
     } else {
+      child.pid = 80000 + calls.length;
+      const pid = child.pid;
+      identities.set(pid, randomUUID());
+      const exited = () => identities.delete(pid);
+      child.once('exit', exited);
+      child.once('close', exited);
       const input = [];
       child.stdin.on('data', (chunk) => input.push(chunk));
       const thread = args.includes('resume') ? args[args.indexOf('resume') + 1] : randomUUID();
@@ -399,12 +410,12 @@ function syntheticCodex(t) {
     return child;
   }
   t.after(() => calls.forEach((c) => c.child.removeAllListeners()));
-  return { launch, calls };
+  return { launch, calls, identityProbe };
 }
 
 test('Claude and Codex proposals in the same folder stay distinct and Codex follow-ups resume only the recorded thread', async (t) => {
   const cli = syntheticCodex(t);
-  const { work, local, propose } = setup(t, { codexLaunch: cli.launch });
+  const { work, local, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const a = await propose('p2'),
     b = await propose('p2', { provider: 'codex' });
   assert.notEqual(a.id, b.id);
@@ -457,7 +468,7 @@ test('Claude and Codex proposals in the same folder stay distinct and Codex foll
 
 test('Codex stream loss preserves unknown receipt, blocks overlapping follow-up and never repeats execution', async (t) => {
   const cli = syntheticCodex(t),
-    { work, propose } = setup(t, { codexLaunch: cli.launch });
+    { work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const row = await propose('p1', { provider: 'codex' }),
     preview = await work.preview('thread', row.id);
   await work.execute('thread', row.id, preview.confirmation);
@@ -510,7 +521,7 @@ test('closed owned sessions appear in the project inventory and open read-only',
 
 test('Codex-only SSH projects work without a Claude bridge', async (t) => {
   const cli = syntheticCodex(t);
-  const { work, propose } = setup(t, { peers: {}, codexLaunch: cli.launch });
+  const { work, propose } = setup(t, { peers: {}, codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   assert.deepEqual(work.targets().find((p) => p.project === 'p2').providers, ['codex']);
   assert.deepEqual((await work.sessions('p2')).sessions, []);
   await assert.rejects(propose('p2', { provider: 'claude' }), {
@@ -525,7 +536,7 @@ test('Codex-only SSH projects work without a Claude bridge', async (t) => {
 
 test('an unexpected Codex resume thread never supplies a result for the original session', async (t) => {
   const cli = syntheticCodex(t);
-  const { work, propose } = setup(t, { codexLaunch: cli.launch });
+  const { work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const row = await propose('p1', { provider: 'codex' });
   const preview = await work.preview('thread', row.id);
   await work.execute('thread', row.id, preview.confirmation);
@@ -554,7 +565,7 @@ const human = (call) => call.set('Cookie', COOKIE).set('Origin', 'http://localho
 
 test('B1 work resolution after shutdown unblocks the recorded Codex thread and persists without replay', async (t) => {
   const cli = syntheticCodex(t);
-  const { work, openWork, db, propose } = setup(t, { codexLaunch: cli.launch });
+  const { work, openWork, db, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const row = await propose('p2', { provider: 'codex' });
   const preview = await work.preview('thread', row.id);
   const { work: started } = await work.execute('thread', row.id, preview.confirmation);
@@ -598,7 +609,7 @@ test('B1 work resolution after shutdown unblocks the recorded Codex thread and p
 
 test('B1 direct resolution rejects running and stale scopes, and ends a Codex session without a vendor thread', async (t) => {
   const cli = syntheticCodex(t);
-  const { db, work, propose } = setup(t, { codexLaunch: cli.launch });
+  const { db, work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const row = await propose('p1', { provider: 'codex' });
   const preview = await work.preview('thread', row.id);
   const { work: started } = await work.execute('thread', row.id, preview.confirmation);
@@ -633,9 +644,116 @@ test('B1 direct resolution rejects running and stale scopes, and ends a Codex se
   assert.equal(cli.calls.length, 1);
 });
 
+test('round 4.1 local resolution refuses a live identity and requires confirmation when the probe fails', async (t) => {
+  const cli = syntheticCodex(t);
+  const pid = 81234;
+  const startedAt = 'test-start-identity';
+  let identityStatus = 'match';
+  const codexIdentityProbe = {
+    readStartTime: (actualPid) => {
+      assert.equal(actualPid, pid);
+      return { status: 'ok', startedAt };
+    },
+    check: (actualPid, actualStart) => {
+      assert.deepEqual([actualPid, actualStart], [pid, startedAt]);
+      return identityStatus;
+    },
+  };
+  const { db, work, openWork, propose } = setup(t, {
+    codexIdentityProbe,
+    codexLaunch: (input) => Object.assign(cli.launch(input), { pid }),
+  });
+  const row = await propose('p1', { provider: 'codex' });
+  const preview = await work.preview('thread', row.id);
+  const { work: started } = await work.execute('thread', row.id, preview.confirmation);
+  await work.shutdown();
+  const recovered = openWork();
+  const api = workApi(recovered);
+  const query = new URLSearchParams({ binding: row.binding, incarnation: started.incarnation_id });
+  const seq = (await recovered.conversation('thread', row.id)).resolvable_turn;
+  const direct = (confirmed) => human(api.post(workBase + '/projects/p1/sessions/' + started.session_id + '/resolve?' + query))
+    .send({ seq, local_stopped_confirmed: confirmed });
+  const card = (confirmed) => human(api.post(workBase + '/threads/thread/' + row.id + '/resolve'))
+    .send({ local_stopped_confirmed: confirmed });
+  for (const resolve of [direct, card]) {
+    const denied = await resolve(true);
+    assert.equal(denied.status, 409);
+    assert.equal(denied.body.error, 'turn_maybe_running');
+    assert.equal(denied.body.local_confirmation_required, undefined);
+  }
+  assert.deepEqual(db.prepare('SELECT child_pid, child_started_at FROM manager_codex_turns').get(), {
+    child_pid: pid, child_started_at: startedAt,
+  });
+  identityStatus = 'query_failed';
+  for (const resolve of [direct, card]) {
+    const denied = await resolve('true');
+    assert.equal(denied.status, 409);
+    assert.equal(denied.body.error, 'turn_maybe_running');
+    assert.equal(denied.body.local_confirmation_required, true);
+  }
+  assert.equal((await direct(true)).status, 200);
+});
+
+test('round 4.1 shutdown waits for a killed local Codex child to exit', async (t) => {
+  const cli = syntheticCodex(t);
+  const { work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
+  const row = await propose('p1', { provider: 'codex' });
+  const preview = await work.preview('thread', row.id);
+  await work.execute('thread', row.id, preview.confirmation);
+  const { child } = cli.calls[0];
+  let killed = false, settled = false;
+  child.kill = () => { killed = true; };
+  const stopped = Promise.resolve(work.shutdown()).then(() => { settled = true; });
+  await new Promise(setImmediate);
+  assert.equal(killed, true);
+  assert.equal(settled, false);
+  child.emit('exit', null, 'SIGTERM');
+  await stopped;
+  assert.equal(settled, true);
+});
+
+test('round 4.1 shutdown stops waiting after five seconds when a local child does not exit', async (t) => {
+  const cli = syntheticCodex(t);
+  const { work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
+  const row = await propose('p1', { provider: 'codex' });
+  const preview = await work.preview('thread', row.id);
+  await work.execute('thread', row.id, preview.confirmation);
+  cli.calls[0].child.kill = () => {};
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let settled = false;
+  const stopped = work.shutdown().then(() => { settled = true; });
+  t.mock.timers.tick(4999);
+  await Promise.resolve();
+  assert.equal(settled, false);
+  t.mock.timers.tick(1);
+  await stopped;
+  assert.equal(settled, true);
+});
+
+test('round 4.1 migration 101 adds nullable child identity to a database at migration 100', (t) => {
+  const fs = require('node:fs');
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'manager-migrations-'));
+  const migrations = path.join(__dirname, '../db/migrations');
+  const database = createDatabase(':memory:');
+  t.after(() => { database.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  for (const file of fs.readdirSync(migrations).filter((name) => /^\d+_.+\.sql$/.test(name) && Number(name.split('_')[0]) <= 100)) {
+    fs.symlinkSync(path.join(migrations, file), path.join(dir, file));
+  }
+  database.migrate(dir);
+  const { db } = database;
+  assert.equal(db.prepare('SELECT max(version) AS version FROM schema_version').get().version, 100);
+  db.prepare(`INSERT INTO manager_codex_sessions
+    (id,incarnation,binding,directory,start_key,created_at) VALUES('cx_old','old','binding',?,'start-old',1)`).run(cwd);
+  db.prepare(`INSERT INTO manager_codex_turns(request_key,session_id,instruction,state,owner_pid,created_at)
+    VALUES('old-turn','cx_old','work','uncertain',1,1)`).run();
+  database.migrate();
+  assert.deepEqual(db.prepare('SELECT state, child_pid, child_started_at FROM manager_codex_turns').get(),
+    { state: 'uncertain', child_pid: null, child_started_at: null });
+});
+
 test('review 3 both SSH Codex resolution routes require a boolean remote stop confirmation', async (t) => {
   const cli = syntheticCodex(t);
-  const { work, propose } = setup(t, { codexLaunch: cli.launch });
+  const { work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const api = workApi(work);
   for (const direct of [false, true]) {
     const row = await propose('p2', { provider: 'codex', instruction: direct ? 'direct' : 'card' });
@@ -659,7 +777,7 @@ test('review 3 both SSH Codex resolution routes require a boolean remote stop co
 
 test('review 4 an archived work card can resolve its uncertain Codex turn', async (t) => {
   const cli = syntheticCodex(t);
-  const { db, work, propose } = setup(t, { codexLaunch: cli.launch });
+  const { db, work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const row = await propose('p1', { provider: 'codex' });
   const preview = await work.preview('thread', row.id);
   await work.execute('thread', row.id, preview.confirmation);
@@ -676,7 +794,7 @@ test('review 4 an archived work card can resolve its uncertain Codex turn', asyn
 
 test('review 4 direct resolution and follow-up find an older Codex session outside the recent 50', async (t) => {
   const cli = syntheticCodex(t);
-  const { db, work, propose } = setup(t, { codexLaunch: cli.launch });
+  const { db, work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const row = await propose('p1', { provider: 'codex' });
   const preview = await work.preview('thread', row.id);
   const { work: started } = await work.execute('thread', row.id, preview.confirmation);
@@ -708,7 +826,7 @@ test('review 4 direct resolution and follow-up find an older Codex session outsi
 
 test('B1 startup recovers a legacy running turn even when its PID belongs to this process', async (t) => {
   const cli = syntheticCodex(t);
-  const { db, openWork, work } = setup(t, { codexLaunch: cli.launch });
+  const { db, openWork, work } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const { binding } = await work.sessions('p1', 'codex');
   db.prepare('INSERT INTO manager_codex_sessions(id,incarnation,binding,directory,start_key,created_at) VALUES(?,?,?,?,?,?)')
     .run('cx_legacy', 'legacy-inc', binding, cwd, 'legacy-start', 1);

@@ -51,6 +51,7 @@ const errorLabel = {
   node_offline: '기기가 오프라인입니다.',
   request_conflict: '이 요청은 다른 지시로 이미 접수됐습니다.',
   turn_running: '이 작업은 아직 이 서버에서 실행 중입니다.',
+  turn_maybe_running: '이전 Codex 실행이 아직 이 기기에서 돌고 있습니다',
   remote_confirmation_required: '원격 기기에서 Codex 작업이 끝났는지 확인해 주세요.',
   node_cordoned: '이 기기는 새 작업을 받지 않습니다.',
   question_changed: '이 질문은 이미 처리됐거나 바뀌었습니다.',
@@ -150,34 +151,35 @@ function ResolveTurnButton({ remote, disabled, onResolve }) {
   const [open, setOpen] = useState(false);
   const [acknowledged, setAcknowledged] = useState(false);
   const [stopped, setStopped] = useState(false);
-  function confirm() {
-    if (disabled) return;
-    if (!remote) {
-      if (window.confirm(resolveWarning)) onResolve({});
-      return;
-    }
+  function showConfirmation() {
     setAcknowledged(false);
     setStopped(false);
     setOpen(true);
   }
+  async function confirm() {
+    if (disabled) return;
+    if (remote) showConfirmation();
+    else if (window.confirm(resolveWarning) && await onResolve({})) showConfirmation();
+  }
   return html`
     <button type="button" class="ghost" disabled=${disabled} onClick=${confirm}>종료된 것으로 처리</button>
-    ${remote && html`<${Modal} open=${open} ariaLabel="Codex 작업 종료 처리" onClose=${() => setOpen(false)}>
+    ${open && html`<${Modal} open=${true} ariaLabel="Codex 작업 종료 처리" onClose=${() => setOpen(false)}>
       <div class="modal-header"><h2>Codex 작업 종료 처리</h2></div>
       <div class="modal-body">
         <p>${resolveWarning}</p>
-        <p>원격 작업이 끝나기 전에 이어서 지시하면 두 실행이 같은 대화를 동시에 사용할 수 있습니다.</p>
+        <p>이전 작업이 끝나기 전에 이어서 지시하면 두 실행이 같은 대화를 동시에 사용할 수 있습니다.</p>
         <p><label><input type="checkbox" checked=${acknowledged}
           onChange=${(e) => setAcknowledged(e.target.checked)} /> 결과를 확인할 수 없는 작업으로 남기는 데 동의합니다.</label></p>
         <p><label><input type="checkbox" checked=${stopped}
-          onChange=${(e) => setStopped(e.target.checked)} /> 원격 기기에서 codex 작업이 끝난 것을 확인했습니다</label></p>
+          onChange=${(e) => setStopped(e.target.checked)} />
+          ${remote ? '원격 기기에서 codex 작업이 끝난 것을 확인했습니다' : '이 기기에서 Codex 작업이 끝난 것을 확인했습니다'}</label></p>
       </div>
       <div class="modal-footer">
         <button type="button" class="ghost" onClick=${() => setOpen(false)}>취소</button>
         <button type="button" class="primary" disabled=${disabled || !acknowledged || !stopped} onClick=${() => {
           if (disabled || !acknowledged || !stopped) return;
           setOpen(false);
-          onResolve({ remote_stopped_confirmed: true });
+          onResolve(remote ? { remote_stopped_confirmed: true } : { local_stopped_confirmed: true });
         }}>확인하고 종료 처리</button>
       </div>
     </${Modal}>`}
@@ -280,6 +282,7 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
           setConfirmed(false);
         }
         setError(describe(err));
+        if (name === 'resolve') return err.data?.local_confirmation_required === true;
       }
     } finally {
       pending.current = false;
@@ -688,7 +691,10 @@ export function ManagerWorkDetail({ selection }) {
         refresh();
       }
     } catch (err) {
-      if (mounted.current) setError(describe(err));
+      if (mounted.current) {
+        setError(describe(err));
+        return err.data?.local_confirmation_required === true;
+      }
     } finally {
       lock.current = false;
       if (mounted.current) setBusy(false);

@@ -15,6 +15,10 @@ const sshTransportErrors = new Set([
 
 function createManagerWorkRouter({ work, hub }) {
   const router = express.Router();
+  const resolutionConsent = (req) => ({
+    remoteStoppedConfirmed: req.body?.remote_stopped_confirmed === true,
+    localStoppedConfirmed: req.body?.local_stopped_confirmed === true,
+  });
   const human = (row) => ({
     id: row.id,
     turn: row.turn_id,
@@ -192,7 +196,7 @@ function createManagerWorkRouter({ work, hub }) {
   router.post(
     '/projects/:project/sessions/:session/resolve',
     handle((req) => work.resolveDirectTurn(
-      req.params.project, selection(req), req.body?.seq, resolutionActor, req.body?.remote_stopped_confirmed
+      req.params.project, selection(req), req.body?.seq, resolutionActor, resolutionConsent(req)
     ))
   );
   router.post(
@@ -236,7 +240,7 @@ function createManagerWorkRouter({ work, hub }) {
     '/threads/:thread/:id/resolve',
     handle(async (req) => ({
       work: human(await work.resolveWorkTurn(
-        req.params.thread, req.params.id, resolutionActor, req.body?.remote_stopped_confirmed
+        req.params.thread, req.params.id, resolutionActor, resolutionConsent(req)
       )),
     }))
   );
@@ -258,7 +262,9 @@ function createManagerWorkRouter({ work, hub }) {
     const code =
       typeof err.code === 'string' && /^[a-z_]{1,64}$/.test(err.code) ? err.code : 'work_unavailable';
     const status = err.status >= 400 && err.status < 600 ? err.status : eventStatus.get(code) ?? 503;
-    res.status(status).json({ error: code, reason: code });
+    res.status(status).json({
+      error: code, reason: code, ...(err.localConfirmationRequired ? { local_confirmation_required: true } : {}),
+    });
   });
   return router;
 }
