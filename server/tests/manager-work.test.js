@@ -674,12 +674,13 @@ test('review 4 an archived work card can resolve its uncertain Codex turn', asyn
   assert.equal(resolved.body.work.outcome, 'outcome_resolved');
 });
 
-test('review 4 direct resolution finds an older Codex session outside the recent 50', async (t) => {
+test('review 4 direct resolution and follow-up find an older Codex session outside the recent 50', async (t) => {
   const cli = syntheticCodex(t);
   const { db, work, propose } = setup(t, { codexLaunch: cli.launch });
   const row = await propose('p1', { provider: 'codex' });
   const preview = await work.preview('thread', row.id);
   const { work: started } = await work.execute('thread', row.id, preview.confirmation);
+  cli.calls[0].child.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: cli.calls[0].thread }) + '\n');
   cli.calls[0].child.emit('close', 255);
   const seq = (await work.conversation('thread', row.id)).resolvable_turn;
   const addSession = db.prepare(`INSERT INTO manager_codex_sessions
@@ -693,7 +694,16 @@ test('review 4 direct resolution finds an older Codex session outside the recent
   const address = workBase + '/projects/p1/sessions/' + started.session_id;
   const result = await human(api.post(address + '/resolve?' + query)).send({ seq });
   assert.equal(result.status, 200);
-  assert.equal((await human(api.get(address + '/conversation?' + query))).body.send_reason, 'codex_thread_unavailable');
+  assert.equal((await human(api.get(address + '/conversation?' + query))).body.can_send, true);
+  const next = await human(api.post(address + '/followup?' + query)).send({
+    thread: 'thread', request_id: 'older-session-followup', instruction: '이어서 작업',
+  });
+  assert.equal(next.status, 200);
+  assert.equal(next.body.work.stage, 'delivered');
+  assert.equal(cli.calls.length, 2);
+  assert.ok(cli.calls[1].args.includes('resume'));
+  assert.equal(cli.calls[1].thread, cli.calls[0].thread);
+  work.shutdown();
 });
 
 test('B1 startup recovers a legacy running turn even when its PID belongs to this process', async (t) => {

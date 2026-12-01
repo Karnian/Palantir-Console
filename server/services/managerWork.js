@@ -475,16 +475,18 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
   async function directTarget(project, scope, writable = true) {
     const { binding, session, incarnation } = scope;
     const endpoint = await directEndpoint(project, scope);
-    const listed = await endpoint.call({ op: 'sessions' });
-    if (
-      !listed.some(
+    if (endpoint.provider === 'codex') {
+      const status = await endpoint.call({ op: 'session', session, incarnation });
+      if (writable && !status.can_send) throw error('target_changed');
+    } else {
+      const listed = await endpoint.call({ op: 'sessions' });
+      if (!listed.some(
         (item) =>
           item.session === session &&
           item.incarnation === incarnation &&
           (!writable || item.state === 'alive')
-      )
-    )
-      throw error('target_changed');
+      )) throw error('target_changed');
+    }
     return {
       project_id: project,
       session_id: session,

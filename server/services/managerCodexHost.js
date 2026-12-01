@@ -133,15 +133,17 @@ function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = la
       resolveTurn(s, turn, request.actor, p.kind === 'ssh' && request.remoteStoppedConfirmed !== true);
       return { resolved: true };
     }
-    if (op === 'conversation') {
+    if (op === 'session' || op === 'conversation') {
+      const busy = activeTurn.get(session);
+      const cannotResume = !s.vendor_thread && unavailable.get(session);
+      const canSend = !busy && !cannotResume;
+      if (op === 'session') return { can_send: canSend };
       const rows = db
         .prepare('SELECT * FROM manager_codex_turns WHERE session_id=? AND seq<? ORDER BY seq DESC LIMIT 17')
         .all(session, request.before ?? Number.MAX_SAFE_INTEGER);
-      const busy = activeTurn.get(session);
       const page = rows.slice(0, 16);
-      const cannotResume = !s.vendor_thread && unavailable.get(session);
       return {
-        can_send: !busy && !cannotResume,
+        can_send: canSend,
         send_reason: cannotResume ? 'codex_thread_unavailable' : null,
         resolvable_turn: busy?.state === 'uncertain' ? busy.seq : null,
         prompts: [],
