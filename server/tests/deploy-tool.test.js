@@ -415,7 +415,7 @@ test('install-units refuses wildcard and resolves all placeholders without leaki
   assert.match(units[serviceUnit], /ExecStart="\/opt\/pinned\/bin\/node" server\/index.js/);
   assert.match(units[serviceUnit], /PALANTIR_SESSION_HOST_UNIT=sh1-test.service/);
   assert.match(units[serviceUnit], /PALANTIR_SESSION_HOST_RUNTIME_DIR=\/var\/sh1/);
-  assert.ok(units[serviceUnit].includes(`EnvironmentFile="${envFile}"`));
+  assert.ok(units[serviceUnit].includes(`EnvironmentFile=${envFile}\n`));
   assert.ok(units[serviceUnit].includes(`PALANTIR_CONTROL_SOCKET=${f.settings.controlSocket}`));
   assert.doesNotMatch(f.printed.join('\n'), /@[A-Z_]+@|private-env-token-fixture/);
   await installUnits(argv, opts);
