@@ -30,6 +30,9 @@ const stageLabel = {
 };
 const stageOrder = Object.keys(stageLabel);
 const pollsStage = (stage) => ['starting', 'sending', 'delivered'].includes(stage);
+const lateResultWindow = 10 * 60_000;
+const waitingForClaudeResult = (row) => row?.provider === 'claude' && row.stage === 'finished' &&
+  row.outcome === 'outcome_unknown' && !row.summary;
 const errorLabel = {
   invalid_request: '요청을 확인해 주세요. 지시는 UTF-8 기준 8000바이트까지 보낼 수 있습니다.',
   invalid_stage: '현재 작업 상태에서는 이 조작을 할 수 없습니다.',
@@ -190,12 +193,15 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
     [confirmed, setConfirmed] = useState(false);
   const pending = useRef(false),
     mounted = useRef(true),
-    epoch = useRef(0);
+    epoch = useRef(0),
+    lateDeadline = useRef(null);
   const address = url(thread, work.id);
-  const row = live && work.outcome !== 'outcome_resolved' &&
+  const resultUpdated = waitingForClaudeResult(live?.work) && work.stage === 'finished' && !waitingForClaudeResult(work);
+  const row = live && work.outcome !== 'outcome_resolved' && !resultUpdated &&
     stageOrder.indexOf(live.work.stage) >= stageOrder.indexOf(work.stage) ? live.work : work;
   const canPreview = !row.session && ['proposed', 'starting'].includes(row.stage);
-  const pollable = pollsStage(row.stage);
+  const lateResult = waitingForClaudeResult(row);
+  const pollable = pollsStage(row.stage) || lateResult;
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -208,7 +214,14 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
     let closed = false,
       timer;
     const backoff = pollBackoff();
+    let lateDelay = 5000;
+    function rememberDeadline(since) {
+      const deadline = (Number.isSafeInteger(since) ? since : Date.now()) + lateResultWindow;
+      lateDeadline.current = Math.min(lateDeadline.current ?? deadline, deadline);
+    }
+    if (lateResult) rememberDeadline(row.outcome_unknown_at);
     const refresh = async () => {
+      if (lateResult && Date.now() >= lateDeadline.current) return;
       const version = epoch.current;
       let failure;
       try {
@@ -217,7 +230,8 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
           if (!closed && version === epoch.current) {
             setLive(next);
             setPollError('');
-            if (!pollsStage(next.work.stage)) return;
+            if (waitingForClaudeResult(next.work)) rememberDeadline(next.work.outcome_unknown_at);
+            if (lateResult ? !waitingForClaudeResult(next.work) : !pollsStage(next.work.stage)) return;
           }
         }
       } catch (err) {
@@ -226,14 +240,17 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
           setPollError(describe(err));
         }
       }
-      if (!closed) timer = setTimeout(refresh, backoff(failure));
+      if (closed) return;
+      const delay = lateResult ? lateDelay : backoff(failure);
+      if (!lateResult || Date.now() + delay < lateDeadline.current) timer = setTimeout(refresh, delay);
+      lateDelay = Math.min(lateDelay * 2, 60_000);
     };
     void refresh();
     return () => {
       closed = true;
       clearTimeout(timer);
     };
-  }, [address, pollable]);
+  }, [address, pollable, lateResult]);
   async function act(name, body = {}) {
     if (pending.current || (readOnly && name !== 'resolve')) return;
     pending.current = true;

@@ -104,6 +104,28 @@ test('same folder on two devices starts and sends separate work, reports only th
   const history = await work.conversation('thread', b.id);
   assert.equal(JSON.parse(history.prompts[0].text), '독립 작업');
 });
+test('review 5 a Claude unknown receipt exposes its timestamp and reconciles a late result', async (t) => {
+  const { start, work, remote } = setup(t);
+  const row = await start('p2');
+  const [delivery] = remote.f.core.snapshot(row.session_id).state.deliveries;
+  remote.f.core.onEvent({
+    incarnation_id: row.incarnation_id, type: 'lifecycle', command_uuid: delivery.message_uuid, state: 'completed',
+  });
+  const address = workBase + '/threads/thread/' + row.id;
+  const api = workApi(work);
+  const unknown = (await human(api.get(address))).body.work;
+  assert.equal(unknown.outcome, 'outcome_unknown');
+  assert.equal(unknown.outcome_unknown_at, remote.f.time);
+  remote.f.advance(5000);
+  remote.f.core.onEvent({
+    incarnation_id: row.incarnation_id, type: 'result', user_message_uuids: [delivery.message_uuid],
+    subtype: 'success', is_error: false, result_preview: '결과 도착',
+  });
+  const late = (await human(api.get(address))).body.work;
+  assert.equal(late.outcome, 'completed');
+  assert.equal(late.summary, '결과 도착');
+});
+
 test('unknown transport acceptance reconciles by key even after a retry, never submits on read', async (t) => {
   const { peer, work, remote, propose, start } = setup(t);
   const parent = await start('p2');

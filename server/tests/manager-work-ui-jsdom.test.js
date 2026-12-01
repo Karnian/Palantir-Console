@@ -431,7 +431,7 @@ test('F6 terminal work cards stop polling after a finished summary and after a f
   await tick();
   let terminalReads = 0;
   const terminal = setup(t, async (url) => {
-    if (url === base) return { work: [{ ...row, stage: 'finished', outcome: 'outcome_unknown' }] };
+    if (url === base) return { work: [{ ...row, provider: 'codex', stage: 'finished', outcome: 'outcome_unknown' }] };
     terminalReads++;
     return { work: { ...row, stage: 'finished', outcome: 'outcome_unknown' } };
   });
@@ -440,6 +440,48 @@ test('F6 terminal work cards stop polling after a finished summary and after a f
   assert.equal(terminalReads, 0);
   assert.match(terminal.root.textContent, /결과 불명/);
   assert.doesNotMatch(terminal.root.textContent, /기기에서 상태를 확인하지 못했습니다/);
+});
+
+test('review 5 a late Claude receipt replaces the unknown result and stops polling', async (t) => {
+  let reads = 0;
+  const unknown = { ...row, stage: 'finished', outcome: 'outcome_unknown' };
+  const e = setup(t, async (url) => {
+    if (url === base) return { work: [unknown] };
+    const work = ++reads === 1 ? unknown : { ...unknown, outcome: 'completed', summary: '늦게 도착한 결과' };
+    return { work };
+  });
+  const timers = scheduledTimers(e);
+  e.cards();
+  await tick();
+  assert.equal(reads, 1);
+  assert.match(e.root.textContent, /결과 불명/);
+  const [id, pending] = [...timers.entries()].find(([, timer]) => timer.ms === 5000) || [];
+  assert.ok(pending);
+  timers.delete(id);
+  await pending.callback();
+  await tick();
+  assert.equal(reads, 2);
+  assert.match(e.root.textContent, /늦게 도착한 결과/);
+  assert.doesNotMatch(e.root.textContent, /결과 불명/);
+  assert.ok([...timers.values()].every(({ ms }) => ms === 8000));
+});
+
+test('review 5 unknown Claude results back off to 60 seconds and stop within the original ten-minute window', async (t) => {
+  let now = 1_000_000;
+  const work = { ...row, stage: 'finished', outcome: 'outcome_unknown', outcome_unknown_at: now - 400_000 };
+  const e = setup(t, async (url) => url === base ? { work: [{ ...work, outcome_unknown_at: undefined }] } : { work });
+  e.window.Date.now = () => now;
+  const timers = scheduledTimers(e);
+  e.cards();
+  await tick();
+  for (const ms of [5000, 10000, 20000, 40000, 60000, 60000]) {
+    const [id, pending] = [...timers.entries()].find(([, timer]) => timer.ms !== 8000) || [];
+    assert.equal(pending?.ms, ms);
+    timers.delete(id);
+    now += ms;
+    await pending.callback();
+  }
+  assert.ok([...timers.values()].every(({ ms }) => ms === 8000));
 });
 
 test('F6 repeated card errors back off up to 60 seconds', async (t) => {

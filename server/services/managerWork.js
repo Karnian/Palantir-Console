@@ -258,12 +258,14 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     }
     if (receipt.incarnation && receipt.incarnation !== row.incarnation_id) throw error('target_changed');
     if (receipt.outcome || receipt.state === 'completed') {
-      return update(
+      const next = update(
         row,
         receipt.outcome === 'errored' ? 'failed' : 'finished',
         receipt.outcome || receipt.state,
         receipt.summary ? redactSecrets(receipt.summary).text : null
       );
+      if (next.outcome === 'outcome_unknown') next.outcome_unknown_at = receipt.outcome_unknown_at;
+      return next;
     }
     return update(row, 'delivered', receipt.state);
   }

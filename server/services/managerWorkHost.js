@@ -31,6 +31,8 @@ function receipt(row) {
     session: row.session_id,
     incarnation: row.incarnation_id,
     summary,
+    ...(outcome === 'outcome_unknown' && Number.isSafeInteger(row.updated_at)
+      ? { outcome_unknown_at: row.updated_at } : {}),
   };
 }
 
