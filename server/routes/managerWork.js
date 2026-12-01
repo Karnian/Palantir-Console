@@ -7,6 +7,11 @@ const { error } = require('../services/managerWorkHost');
 // Cookie authentication identifies the installation's shared operator.
 const resolutionActor = 'cookie_operator';
 const eventStatus = new Map([['event_not_found', 404], ['event_too_large', 413]]);
+const sshTransportErrors = new Set([
+  'SSH_TRANSPORT', 'ETIMEDOUT', 'EPIPE', 'ECONNRESET', 'ECONNABORTED', 'ECONNREFUSED',
+  'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'ERR_STREAM_DESTROYED', 'EOF',
+  'MCP_WRAPPER_RUNTIME_UNAVAILABLE',
+]);
 
 function createManagerWorkRouter({ work, hub }) {
   const router = express.Router();
@@ -248,6 +253,8 @@ function createManagerWorkRouter({ work, hub }) {
   router.use((req, res) => res.status(404).json({ error: 'not_found' }));
   router.use((err, req, res, next) => {
     if (res.headersSent) return next(err);
+    if (sshTransportErrors.has(err.code))
+      return res.status(503).json({ error: 'host_unreachable', reason: 'host_unreachable' });
     const code =
       typeof err.code === 'string' && /^[a-z_]{1,64}$/.test(err.code) ? err.code : 'work_unavailable';
     const status = err.status >= 400 && err.status < 600 ? err.status : eventStatus.get(code) ?? 503;

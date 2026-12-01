@@ -845,6 +845,21 @@ test('F1 retry after transport loss before acceptance delivers once with the ori
   assert.equal(deliveries.filter((delivery) => delivery.request_key === submissions[0].key).length, 1);
 });
 
+test('review 8 manager routes normalize SSH channel and timeout errors to host_unreachable', async (t) => {
+  const { start, work, peer } = setup(t);
+  const row = await start('p2');
+  const api = workApi(work);
+  const address = workBase + '/threads/thread/' + row.id;
+  for (const code of ['SSH_TRANSPORT', 'ETIMEDOUT', 'ECONNRESET', 'MCP_WRAPPER_RUNTIME_UNAVAILABLE']) {
+    peer.managerWork = async () => { throw Object.assign(new Error('peer failure'), { code, status: 504 }); };
+    const response = await human(api.get(address));
+    assert.equal(response.status, 503, code);
+    assert.deepEqual(response.body, { error: 'host_unreachable', reason: 'host_unreachable' }, code);
+  }
+  peer.managerWork = async () => { throw Object.assign(new Error('invalid path'), { code: 'EXPOSED_ROOTS' }); };
+  assert.equal((await human(api.get(address))).body.error, 'work_unavailable');
+});
+
 test('F4 accepts 8000 UTF-8 bytes even if escaping the instruction makes the JSON body larger', async (t) => {
   const { work, start } = setup(t);
   const parent = await start('p1');
