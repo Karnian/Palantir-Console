@@ -45,9 +45,10 @@ function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = la
   const unavailable = db.prepare(
     "SELECT 1 FROM manager_codex_turns WHERE session_id=? AND (state='failed' OR resolved_at IS NOT NULL)"
   );
-  const resolveTurn = db.transaction((s, turn, actor) => {
+  const resolveTurn = db.transaction((s, turn, actor, needsRemoteConfirmation) => {
     if (turn?.state === 'running') throw error('turn_running');
     if (turn?.state !== 'uncertain' || turn.resolved_at != null) throw error('invalid_stage');
+    if (needsRemoteConfirmation) throw error('remote_confirmation_required');
     const change = db.prepare(
       "UPDATE manager_codex_turns SET resolved_at=?,resolved_by=? WHERE seq=? AND state='uncertain' AND resolved_at IS NULL"
     ).run(clock(), actor, turn.seq);
@@ -129,7 +130,7 @@ function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = la
         ? byKey.get(key, binding)
         : db.prepare('SELECT * FROM manager_codex_turns WHERE session_id=? AND seq=?').get(session, request.seq);
       if (turn && turn.session_id !== session) throw error('target_changed');
-      resolveTurn(s, turn, request.actor);
+      resolveTurn(s, turn, request.actor, p.kind === 'ssh' && request.remoteStoppedConfirmed !== true);
       return { resolved: true };
     }
     if (op === 'conversation') {

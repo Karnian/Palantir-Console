@@ -548,7 +548,9 @@ test('B1 work resolution after shutdown unblocks the recorded Codex thread and p
   assert.equal(history.body.can_send, false);
   assert.equal((await api.post(address + '/resolve').set('Authorization', 'Bearer ' + TOKEN).send({})).status, 403);
   assert.equal((await api.post(address + '/resolve').set('Cookie', COOKIE).set('Origin', 'http://other').send({})).status, 403);
-  const resolved = await human(api.post(address + '/resolve')).send({ actor: 'forged', resolved_by: 'forged' });
+  const resolved = await human(api.post(address + '/resolve')).send({
+    actor: 'forged', resolved_by: 'forged', remote_stopped_confirmed: true,
+  });
   assert.equal(resolved.status, 200);
   assert.equal(resolved.body.work.outcome, 'outcome_resolved');
   const audit = db.prepare('SELECT state, resolved_at, resolved_by, owner_pid, owner_boot_id FROM manager_codex_turns').get();
@@ -607,6 +609,30 @@ test('B1 direct resolution rejects running and stale scopes, and ends a Codex se
   assert.equal(ended.resolvable_turn, null);
   assert.equal(work.list('thread')[0].outcome, 'outcome_resolved');
   assert.equal(cli.calls.length, 1);
+});
+
+test('review 3 both SSH Codex resolution routes require a boolean remote stop confirmation', async (t) => {
+  const cli = syntheticCodex(t);
+  const { work, propose } = setup(t, { codexLaunch: cli.launch });
+  const api = workApi(work);
+  for (const direct of [false, true]) {
+    const row = await propose('p2', { provider: 'codex', instruction: direct ? 'direct' : 'card' });
+    const preview = await work.preview('thread', row.id);
+    const { work: started } = await work.execute('thread', row.id, preview.confirmation);
+    cli.calls.at(-1).child.emit('close', 255);
+    const scope = new URLSearchParams({ binding: row.binding, incarnation: started.incarnation_id });
+    const address = direct ? workBase + '/projects/p2/sessions/' + started.session_id
+      : workBase + '/threads/thread/' + row.id;
+    const path = address + '/resolve' + (direct ? '?' + scope : '');
+    const result = await work.conversation('thread', row.id);
+    const body = direct ? { seq: result.resolvable_turn } : {};
+    for (const flag of [undefined, false, 'true']) {
+      const denied = await human(api.post(path)).send({ ...body, remote_stopped_confirmed: flag });
+      assert.equal(denied.status, 409);
+      assert.equal(denied.body.error, 'remote_confirmation_required');
+    }
+    assert.equal((await human(api.post(path)).send({ ...body, remote_stopped_confirmed: true })).status, 200);
+  }
 });
 
 test('B1 startup recovers a legacy running turn even when its PID belongs to this process', async (t) => {

@@ -448,7 +448,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       before,
     });
   }
-  async function resolveWorkTurn(thread, id, actor) {
+  async function resolveWorkTurn(thread, id, actor, remoteStoppedConfirmed) {
     return locked(id, async () => {
       const row = rowFor(thread, id);
       active(thread);
@@ -462,6 +462,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
         incarnation: row.incarnation_id,
         key: requestKey(row, 'prompt'),
         actor,
+        remoteStoppedConfirmed,
       });
       return get(id);
     });
@@ -495,7 +496,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       before,
     });
   }
-  async function resolveDirectTurn(project, scope, seq, actor) {
+  async function resolveDirectTurn(project, scope, seq, actor, remoteStoppedConfirmed) {
     if (providerFor(scope.session) !== 'codex') throw error('invalid_stage');
     if (!Number.isSafeInteger(seq) || seq < 1) throw error('invalid_request', 400);
     const target = await directTarget(project, scope, false);
@@ -505,6 +506,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       incarnation: target.incarnation_id,
       seq,
       actor,
+      remoteStoppedConfirmed,
     });
   }
   async function readEvent(row, seq) {

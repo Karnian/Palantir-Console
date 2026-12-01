@@ -4,6 +4,7 @@ import htm from '../../vendor/htm.module.js';
 import { apiFetch } from '../lib/api.js';
 import { createClientMessageKey } from '../lib/clientMessageKey.js';
 import { OWNED_COPY } from '../lib/copy.js';
+import { Modal } from './Modal.js';
 import { OwnedQuestion } from './owned/OwnedQuestion.js';
 import { ownedLabel, parseOwnedJson } from './owned/format.js';
 
@@ -47,6 +48,7 @@ const errorLabel = {
   node_offline: '기기가 오프라인입니다.',
   request_conflict: '이 요청은 다른 지시로 이미 접수됐습니다.',
   turn_running: '이 작업은 아직 이 서버에서 실행 중입니다.',
+  remote_confirmation_required: '원격 기기에서 Codex 작업이 끝났는지 확인해 주세요.',
   node_cordoned: '이 기기는 새 작업을 받지 않습니다.',
   question_changed: '이 질문은 이미 처리됐거나 바뀌었습니다.',
   thread_not_active: '현재 대화에서만 전달할 수 있습니다.',
@@ -139,6 +141,44 @@ function StartPreview({ preview, confirmed, setConfirmed, busy, onStart }) {
     <button class="primary" disabled=${!canConfirm || !confirmed}
       onClick=${onStart}>설정 확인 후 시작</button>
   </section>`;
+}
+
+function ResolveTurnButton({ remote, disabled, onResolve }) {
+  const [open, setOpen] = useState(false);
+  const [acknowledged, setAcknowledged] = useState(false);
+  const [stopped, setStopped] = useState(false);
+  function confirm() {
+    if (disabled) return;
+    if (!remote) {
+      if (window.confirm(resolveWarning)) onResolve({});
+      return;
+    }
+    setAcknowledged(false);
+    setStopped(false);
+    setOpen(true);
+  }
+  return html`
+    <button type="button" class="ghost" disabled=${disabled} onClick=${confirm}>종료된 것으로 처리</button>
+    ${remote && html`<${Modal} open=${open} ariaLabel="Codex 작업 종료 처리" onClose=${() => setOpen(false)}>
+      <div class="modal-header"><h2>Codex 작업 종료 처리</h2></div>
+      <div class="modal-body">
+        <p>${resolveWarning}</p>
+        <p>원격 작업이 끝나기 전에 이어서 지시하면 두 실행이 같은 대화를 동시에 사용할 수 있습니다.</p>
+        <p><label><input type="checkbox" checked=${acknowledged}
+          onChange=${(e) => setAcknowledged(e.target.checked)} /> 결과를 확인할 수 없는 작업으로 남기는 데 동의합니다.</label></p>
+        <p><label><input type="checkbox" checked=${stopped}
+          onChange=${(e) => setStopped(e.target.checked)} /> 원격 기기에서 codex 작업이 끝난 것을 확인했습니다</label></p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="ghost" onClick=${() => setOpen(false)}>취소</button>
+        <button type="button" class="primary" disabled=${disabled || !acknowledged || !stopped} onClick=${() => {
+          if (disabled || !acknowledged || !stopped) return;
+          setOpen(false);
+          onResolve({ remote_stopped_confirmed: true });
+        }}>확인하고 종료 처리</button>
+      </div>
+    </${Modal}>`}
+  `;
 }
 
 function WorkCard({ thread, work, readOnly, onOpen }) {
@@ -256,9 +296,8 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
             </button>`)
       }
       ${row.provider === 'codex' && row.outcome === 'outcome_unknown' && !readOnly &&
-        html`<button class="ghost" disabled=${busy} onClick=${() => {
-          if (!pending.current && window.confirm(resolveWarning)) void act('resolve');
-        }}>종료된 것으로 처리</button>`}
+        html`<${ResolveTurnButton} remote=${row.node !== 'local'} disabled=${busy}
+          onResolve=${(body) => act('resolve', body)} />`}
     </footer>
     ${
       preview && canPreview && !readOnly &&
@@ -605,13 +644,13 @@ export function ManagerWorkDetail({ selection }) {
       if (mounted.current) setBusy(false);
     }
   }
-  async function resolve() {
-    if (!canResolve || lock.current || !window.confirm(resolveWarning)) return;
+  async function resolve(body) {
+    if (!canResolve || lock.current) return;
     lock.current = true;
     setBusy(true);
     setError('');
     try {
-      await post(endpoint('resolve'), { seq: data.resolvable_turn });
+      await post(endpoint('resolve'), { ...body, seq: data.resolvable_turn });
       if (mounted.current) {
         setData((value) => ({ ...value, resolvable_turn: null }));
         refresh();
@@ -664,10 +703,10 @@ export function ManagerWorkDetail({ selection }) {
         onClick=${() => openEvent(r.seq)}>${r.full?.loading ? OWNED_COPY.loading : '전문 보기'}</button>`}
       ${r.full?.error && html`<p role="status">${r.full.error}</p>`}
     </div>`)}
-    ${data?.resolvable_turn != null && html`<p>결과 불명
-      ${canResolve && html`<button type="button" class="ghost" disabled=${busy}
-        onClick=${resolve}>종료된 것으로 처리</button>`}
-    </p>`}
+    ${data?.resolvable_turn != null && html`<div><p>결과 불명</p>
+      ${canResolve && html`<${ResolveTurnButton} key=${data.resolvable_turn} remote=${work.node !== 'local'}
+        disabled=${busy} onResolve=${resolve} />`}
+    </div>`}
     ${data?.send_reason && html`<p>${workLabel(data.send_reason)}</p>`}
     ${checking && html`<p role="status">${checkingReceipt}</p>`}
     ${(error || pollError) && html`<p role="status">${error || pollError}</p>`}

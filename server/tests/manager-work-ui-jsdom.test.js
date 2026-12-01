@@ -20,6 +20,8 @@ function setup(t, apiFetch) {
   t.after(env.cleanup);
   env.context.apiFetch = apiFetch;
   env.context.TextEncoder = TextEncoder;
+  env.context.useEscape = () => {};
+  env.loadComponent('Modal');
   env.loadComponent('owned/format');
   env.loadComponent('owned/OwnedQuestion');
   const source = fs.readFileSync(path.join(__dirname, '../public/app/components/ManagerWork.js'), 'utf8');
@@ -253,6 +255,42 @@ for (const direct of [false, true]) {
       ? [['/api/session-hub/work/projects/project/sessions/session/resolve?binding=bound&incarnation=inc', { seq: 17 }]]
       : [[base + '/work/resolve', {}]]);
     assert.equal(e.button('종료된 것으로 처리'), undefined);
+  });
+}
+
+for (const direct of [false, true]) {
+  test('review 3 remote ' + (direct ? 'conversation' : 'card') + ' requires both resolution checkboxes', async (t) => {
+    const writes = [];
+    const work = { ...row, node: 'ssh-machine', provider: 'codex', stage: 'finished', outcome: 'outcome_unknown' };
+    const e = setup(t, async (url, opts) => {
+      if (opts) {
+        writes.push(JSON.parse(opts.body));
+        return { work: { ...work, outcome: 'outcome_resolved' } };
+      }
+      if (direct) return { ...conversation, can_send: false, resolvable_turn: writes.length ? null : 17 };
+      return { work: [work] };
+    });
+    e.window.confirm = () => true;
+    if (direct) e.detail({ work, projectId: 'project', binding: 'bound', incarnation: 'inc' });
+    else e.cards();
+    await tick();
+    e.button('종료된 것으로 처리').click();
+    await tick();
+    assert.equal(writes.length, 0);
+    const dialog = e.root.querySelector('[role=dialog]');
+    assert.match(dialog.textContent, /두 실행이 같은 대화를 동시에/);
+    const checks = [...dialog.querySelectorAll('input[type=checkbox]')];
+    assert.equal(checks.length, 2);
+    assert.match(checks[1].closest('label').textContent, /원격 기기에서 codex 작업이 끝난 것을 확인했습니다/);
+    checks[0].click();
+    await tick();
+    assert.equal(e.button('확인하고 종료 처리').disabled, true);
+    checks[1].click();
+    await tick();
+    e.button('확인하고 종료 처리').click();
+    await tick();
+    assert.deepEqual(writes, [direct ? { seq: 17, remote_stopped_confirmed: true }
+      : { remote_stopped_confirmed: true }]);
   });
 }
 

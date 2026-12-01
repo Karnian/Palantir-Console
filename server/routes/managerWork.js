@@ -185,7 +185,9 @@ function createManagerWorkRouter({ work, hub }) {
   );
   router.post(
     '/projects/:project/sessions/:session/resolve',
-    handle((req) => work.resolveDirectTurn(req.params.project, selection(req), req.body?.seq, resolutionActor))
+    handle((req) => work.resolveDirectTurn(
+      req.params.project, selection(req), req.body?.seq, resolutionActor, req.body?.remote_stopped_confirmed
+    ))
   );
   router.post(
     '/projects/:project/sessions/:session/followup',
@@ -227,7 +229,9 @@ function createManagerWorkRouter({ work, hub }) {
   router.post(
     '/threads/:thread/:id/resolve',
     handle(async (req) => ({
-      work: human(await work.resolveWorkTurn(req.params.thread, req.params.id, resolutionActor)),
+      work: human(await work.resolveWorkTurn(
+        req.params.thread, req.params.id, resolutionActor, req.body?.remote_stopped_confirmed
+      )),
     }))
   );
   router.post(
