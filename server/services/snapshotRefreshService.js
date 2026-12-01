@@ -10,6 +10,7 @@ const { acquireSnapshotRefreshLock } = require('../utils/snapshotRefreshLock');
 const { parseSnapshotTargets } = require('./snapshotTargets');
 const { prepareSnapshotCli, runSnapshotCli, reapCliRun, cancelCliRun } = require('./snapshotCliRunner');
 const fail = (code, status = 400) => Object.assign(new Error(code), { code, status });
+const expectedMachineId = target => target.machineId ?? target.expectedId;
 
 function integer(raw, fallback, minimum) {
   if (raw === undefined) return fallback;
@@ -135,7 +136,7 @@ function createSnapshotRefreshService(options = {}) {
     let dir;
     let validating = false;
     const target = run.target;
-    const expectedId = target.machineId ?? target.expectedId;
+    const expectedId = expectedMachineId(target);
     try {
       if (target.invalid) return { code: target.invalid };
       if (run.cancelled || closed || (target.generation && !registry.current(target, targets))) return { code: 'cancelled' };
@@ -210,11 +211,18 @@ function createSnapshotRefreshService(options = {}) {
   const cancel = cancelCliRun;
   function start(entry) {
     if (entry.running || entry.locked || closed) return entry.task;
-    if (entry.target.node && [...retired].some(old => old.target.node === entry.target.node && (old.running || old.locked))) {
+    const target = entry.target;
+    const machineId = expectedMachineId(target);
+    if (!target.invalid && [...entries, ...retired].some(old => {
+      if (old === entry || !(old.running || old.locked)) return false;
+      const collecting = old.run?.target || old.target;
+      return !collecting.invalid && ((target.node && collecting.node === target.node) ||
+        (machineId && (expectedMachineId(collecting) === machineId || expectedMachineId(old.target) === machineId)));
+    })) {
       entry.last_result = { code: 'previous_collection_pending' };
       return;
     }
-    const run = { target: entry.target, cancelled: null, pgid: null };
+    const run = { target, cancelled: null, pgid: null };
     run.cancellation = new Promise(resolve => { run.resolveCancellation = resolve; });
     entry.running = true; entry.run = run; entry.last_attempt_at = new Date().toISOString();
     entry.task = Promise.resolve().then(() => execute(entry, run)).then(result => {

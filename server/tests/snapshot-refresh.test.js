@@ -654,11 +654,11 @@ test('manually exported snapshots can be adopted by their registered native ID a
   assert.equal((await request(restarted).get('/api/observe/snapshots/alpha').set('Cookie',COOKIE)).status,404);
 });
 
-async function configuredFleetNode(t, readerOptions = {}) {
+async function configuredFleetNode(t, readerOptions = {}, refreshOptions = {}) {
   const fx = setup(t);
   await fx.service.shutdown();
   const dbPath = path.join(fx.root, 'fleet.sqlite');
-  const startApp = (host, envOverrides = {}) => fx.app({ dbPath, snapshotRefreshServiceOptions: { ...fx.options,
+  const startApp = (host, envOverrides = {}) => fx.app({ dbPath, snapshotRefreshServiceOptions: { ...fx.options, ...refreshOptions,
     env: { ...fx.env, PALANTIR_SNAPSHOT_TARGETS: JSON.stringify([
       { name: 'codev2', kind: 'ssh', host, machineId: 'alpha', ...readerOptions },
     ]), ...envOverrides },
@@ -766,6 +766,43 @@ test('configured snapshot collection and history survive deletion of the matchin
   await service.settled();
   assert.equal(service.state().targets[0].last_result.code, 'ok');
   assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, 2);
+});
+
+test('configured takeover waits for a deleted Fleet collection that ignores cancellation', async t => {
+  const fakePid = 123456789;
+  let spawns = 0, termIgnored = false, reaped = false;
+  const { app, node, service } = await configuredFleetNode(t, {}, {
+    spawn(command, argv, options) {
+      if (++spawns !== 2) return spawn(command, argv, options);
+      const child = new EventEmitter();
+      child.pid = fakePid;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      return child;
+    },
+    reapOptions: { termMs: 1000, pollMs: 5, kill(pid, signal) {
+      if (pid !== -fakePid) return process.kill(pid, signal);
+      if (signal === 'SIGTERM') termIgnored = true;
+      if (signal === 'SIGKILL') reaped = true;
+      if (reaped) throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+    } },
+  });
+  service.refresh();
+  await until(() => spawns === 2);
+  app.services.nodeService.deleteNode(node.id);
+  try {
+    service.refresh(['codev2']);
+    await until(() => termIgnored);
+    assert.equal(spawns, 2);
+    assert.deepEqual(service.state().targets[0].last_result, { code: 'previous_collection_pending' });
+  } finally {
+    reaped = true;
+    await service.settled();
+  }
+  service.refresh(['codev2']);
+  await service.settled();
+  assert.equal(spawns, 3);
+  assert.deepEqual(service.state().targets[0].last_result, { code: 'ok' });
 });
 
 test('a live Fleet owner collects once with configured reader options after the SSH host changes', async t => {
