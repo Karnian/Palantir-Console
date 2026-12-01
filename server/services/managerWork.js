@@ -451,11 +451,9 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
   async function resolveWorkTurn(thread, id, actor, remoteStoppedConfirmed) {
     return locked(id, async () => {
       const row = rowFor(thread, id);
-      active(thread);
       if (row.provider !== 'codex' || !row.session_id ||
           !['sending', 'delivered', 'finished'].includes(row.stage)) throw error('invalid_stage');
       const endpoint = await bound(row);
-      active(thread);
       await endpoint.call({
         op: 'resolve',
         session: row.session_id,
@@ -467,9 +465,14 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       return get(id);
     });
   }
-  async function directTarget(project, { binding, session, incarnation }, writable = true) {
+  async function directEndpoint(project, { binding, session }) {
     const endpoint = await resolve(project, providerFor(session));
     if (endpoint.binding !== binding) throw error('project_binding_changed');
+    return endpoint;
+  }
+  async function directTarget(project, scope, writable = true) {
+    const { binding, session, incarnation } = scope;
+    const endpoint = await directEndpoint(project, scope);
     const listed = await endpoint.call({ op: 'sessions' });
     if (
       !listed.some(
@@ -488,22 +491,24 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     };
   }
   async function directConversation(project, scope, before) {
-    const target = await directTarget(project, scope, false);
-    return (await bound(target)).call({
+    const endpoint = providerFor(scope.session) === 'codex'
+      ? await directEndpoint(project, scope)
+      : await bound(await directTarget(project, scope, false));
+    return endpoint.call({
       op: 'conversation',
-      session: target.session_id,
-      incarnation: target.incarnation_id,
+      session: scope.session,
+      incarnation: scope.incarnation,
       before,
     });
   }
   async function resolveDirectTurn(project, scope, seq, actor, remoteStoppedConfirmed) {
     if (providerFor(scope.session) !== 'codex') throw error('invalid_stage');
     if (!Number.isSafeInteger(seq) || seq < 1) throw error('invalid_request', 400);
-    const target = await directTarget(project, scope, false);
-    return (await bound(target)).call({
+    const endpoint = await directEndpoint(project, scope);
+    return endpoint.call({
       op: 'resolve',
-      session: target.session_id,
-      incarnation: target.incarnation_id,
+      session: scope.session,
+      incarnation: scope.incarnation,
       seq,
       actor,
       remoteStoppedConfirmed,

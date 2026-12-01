@@ -235,7 +235,7 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
     };
   }, [address, pollable]);
   async function act(name, body = {}) {
-    if (pending.current || readOnly) return;
+    if (pending.current || (readOnly && name !== 'resolve')) return;
     pending.current = true;
     const version = ++epoch.current;
     setBusy(true);
@@ -295,7 +295,7 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
               새 세션 설정 확인
             </button>`)
       }
-      ${row.provider === 'codex' && row.outcome === 'outcome_unknown' && !readOnly &&
+      ${row.provider === 'codex' && row.outcome === 'outcome_unknown' &&
         html`<${ResolveTurnButton} remote=${row.node !== 'local'} disabled=${busy}
           onResolve=${(body) => act('resolve', body)} />`}
     </footer>
@@ -560,7 +560,7 @@ export function ManagerWorkDetail({ selection }) {
   const overLimit = bytes > instructionLimit;
   const canSend = !readOnly && (data?.can_send || checking);
   const showComposer = !readOnly && (canSend || text.length > 0);
-  const canResolve = !readOnly && !page && projectId && data?.resolvable_turn != null;
+  const canResolve = !page && projectId && data?.resolvable_turn != null;
   useEffect(() => {
     mounted.current = true;
     return () => {

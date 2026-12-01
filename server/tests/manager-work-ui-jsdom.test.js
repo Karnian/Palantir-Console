@@ -294,6 +294,23 @@ for (const direct of [false, true]) {
   });
 }
 
+test('review 4 archived cards allow human resolution while keeping send controls read-only', async (t) => {
+  const work = { ...row, provider: 'codex', stage: 'finished', outcome: 'outcome_unknown' };
+  const writes = [];
+  const e = setup(t, async (url, opts) => {
+    if (!opts) return { work: [work] };
+    writes.push(url);
+    return { work: { ...work, outcome: 'outcome_resolved' } };
+  });
+  e.window.confirm = () => true;
+  e.mount('ManagerWorkCards', { thread: 'thread', readOnly: true, onOpen() {} });
+  await tick();
+  assert.equal(e.button('이 세션에 전달'), undefined);
+  e.button('종료된 것으로 처리').click();
+  await tick();
+  assert.deepEqual(writes, [base + '/work/resolve']);
+});
+
 test('F4 work errors explain the failure and unknown codes use a generic request message', async (t) => {
   const samples = new Map([
     ['invalid_request', /8000바이트/], ['invalid_stage', /작업 상태/],

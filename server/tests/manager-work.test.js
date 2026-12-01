@@ -635,6 +635,45 @@ test('review 3 both SSH Codex resolution routes require a boolean remote stop co
   }
 });
 
+test('review 4 an archived work card can resolve its uncertain Codex turn', async (t) => {
+  const cli = syntheticCodex(t);
+  const { db, work, propose } = setup(t, { codexLaunch: cli.launch });
+  const row = await propose('p1', { provider: 'codex' });
+  const preview = await work.preview('thread', row.id);
+  await work.execute('thread', row.id, preview.confirmation);
+  cli.calls[0].child.emit('close', 255);
+  db.prepare("UPDATE assistant_threads SET archived_at='now' WHERE id='thread'").run();
+
+  const api = workApi(work);
+  const path = workBase + '/threads/thread/' + row.id;
+  assert.equal((await human(api.post(path + '/send')).send({})).body.error, 'thread_not_active');
+  const resolved = await human(api.post(path + '/resolve')).send({});
+  assert.equal(resolved.status, 200);
+  assert.equal(resolved.body.work.outcome, 'outcome_resolved');
+});
+
+test('review 4 direct resolution finds an older Codex session outside the recent 50', async (t) => {
+  const cli = syntheticCodex(t);
+  const { db, work, propose } = setup(t, { codexLaunch: cli.launch });
+  const row = await propose('p1', { provider: 'codex' });
+  const preview = await work.preview('thread', row.id);
+  const { work: started } = await work.execute('thread', row.id, preview.confirmation);
+  cli.calls[0].child.emit('close', 255);
+  const seq = (await work.conversation('thread', row.id)).resolvable_turn;
+  const addSession = db.prepare(`INSERT INTO manager_codex_sessions
+    (id,incarnation,binding,directory,start_key,created_at) VALUES(?,?,?,?,?,?)`);
+  for (let i = 0; i < 50; i++) {
+    addSession.run('cx_new-' + i, 'inc-' + i, row.binding, cwd, 'start-' + i, row.created_at + i + 1);
+  }
+  assert.ok(!(await work.sessions('p1', 'codex')).sessions.some((s) => s.session === started.session_id));
+  const api = workApi(work);
+  const query = new URLSearchParams({ binding: row.binding, incarnation: started.incarnation_id });
+  const address = workBase + '/projects/p1/sessions/' + started.session_id;
+  const result = await human(api.post(address + '/resolve?' + query)).send({ seq });
+  assert.equal(result.status, 200);
+  assert.equal((await human(api.get(address + '/conversation?' + query))).body.send_reason, 'codex_thread_unavailable');
+});
+
 test('B1 startup recovers a legacy running turn even when its PID belongs to this process', async (t) => {
   const cli = syntheticCodex(t);
   const { db, openWork, work } = setup(t, { codexLaunch: cli.launch });
