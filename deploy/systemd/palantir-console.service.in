@@ -1,0 +1,23 @@
+[Unit]
+Description=Palantir Console
+Requires=palantir-console.socket
+After=palantir-console.socket
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/palantir/current
+ExecStart="@NODE@" server/index.js
+Environment="PALANTIR_LISTEN_MODE=socket" "PALANTIR_EXPECT_LISTEN=@LISTEN@"
+Environment="PALANTIR_CONTROL_SOCKET=@CONTROL_SOCKET@"
+Environment="PALANTIR_SESSION_HOST_UNIT=@SESSION_HOST_UNIT@"
+Environment="PALANTIR_SESSION_HOST_RUNTIME_DIR=@SESSION_HOST_RUNTIME_DIR@"
+EnvironmentFile="@ENV_FILE@"
+UMask=0077
+KillMode=mixed
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
