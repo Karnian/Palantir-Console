@@ -3301,6 +3301,30 @@ for (const [kind, machine, targetName] of [['manual', 'alpha', null], ['configur
   });
 }
 
+for (const [description, selection, device] of [
+  ['files-only machine', { selectedMachine: 'alpha' }, { node_id: 'readonly', machine_id: 'alpha', reason: 'execution_disabled' }],
+  ['execution-disabled node', { selectedNode: 'offline' }, { node_id: 'offline', machine_id: null, reason: 'execution_disabled' }],
+  ['local alias', { selectedMachine: 'fleet/alias' }, { node_id: 'alias', machine_id: null, reason: 'local_alias' }],
+]) test(`a selected ${description} disables snapshot refresh without posting for all targets`, async t => {
+  const env = setup(t), requests = [];
+  const { alpha } = fixture(t);
+  const status = { enabled: true, targets: [{ name: 'codev2', machine_id: 'beta' }], inactive_devices: [device] };
+  env.context.fetch = async (url, options = {}) => {
+    if (url.endsWith('/refresh')) requests.push(JSON.parse(options.body));
+    return response(status, url.endsWith('/refresh') ? 202 : 200);
+  };
+  env.render(env.h(env.context.SnapshotRefreshControls, {
+    ...selection, load: { entries: [{ machine_id: 'alpha', generated_at: alpha.generated_at }], snapshots: [alpha] },
+    now: Date.parse(alpha.generated_at),
+  }), env.root);
+  await flushEffects(); await flushEffects();
+  const button = env.root.querySelector('.session-hub-snapshot-line button');
+  button.click();
+  await flushEffects();
+  assert.deepEqual({ disabled: button.disabled, title: button.title, requests },
+    { disabled: true, title: '이 기기는 수집 대상이 아님', requests: [] });
+});
+
 for (const [code, label] of [
   ['invalid_node_prefix', 'Node 경로 접두사 설정 확인'],
   ['machine_unlinked', "기존 스냅샷이 이 기기에 연결되지 않음 — 기기 화면에서 '기존 스냅샷 연결'"],

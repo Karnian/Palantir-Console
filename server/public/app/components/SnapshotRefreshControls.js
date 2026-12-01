@@ -15,10 +15,14 @@ export function SnapshotRefreshControls({ load, now, loading, reload, onStatus, 
   const scoped = !!(selectedNode || selectedMachine);
   const target = scoped && refresh.status?.targets.find(t =>
     selectedNode ? t.node_id === selectedNode : t.machine_id === selectedMachine);
-  const refreshAll = scoped && refresh.status && !target;
-  const actionLabel = refreshAll ? '전체 스냅샷 새로 만들기' : '새로 만들기';
-  const title = target ? (target.display_name || target.name) + ' 스냅샷 새로 만들기'
-    : refreshAll ? actionLabel : '스냅샷 새로 만들기';
+  const inactive = scoped && refresh.status?.inactive_devices?.some(device =>
+    (selectedNode && device.node_id === selectedNode) ||
+    (selectedMachine && (device.machine_id === selectedMachine || 'fleet/' + device.node_id === selectedMachine)));
+  const refreshAll = scoped && refresh.status && !target && !inactive;
+  const actionLabel = inactive ? '이 기기는 수집 대상이 아님' : refreshAll ? '전체 스냅샷 새로 만들기' : '새로 만들기';
+  const title = inactive || refreshAll ? actionLabel
+    : target ? (target.display_name || target.name) + ' 스냅샷 새로 만들기' : '스냅샷 새로 만들기';
+  const disabled = inactive || refresh.busy || refresh.status?.enabled === false || (scoped && !refresh.status);
   const label = refresh.busy ? '수집 중…' : actionLabel;
   const icon = refresh.busy ? '⋯' : '⟳';
   return html`<${Fragment}>
@@ -26,8 +30,8 @@ export function SnapshotRefreshControls({ load, now, loading, reload, onStatus, 
         <span>스냅샷 <${SnapshotTime} value=${oldest} now=${now} relativeOnly=${true} /></span>
         <button class=${compact ? 'ghost session-hub-icon' : 'ghost'} type="button" aria-label=${actionLabel}
           title=${title}
-          disabled=${refresh.busy || refresh.status?.enabled === false || (scoped && !refresh.status)}
-          onClick=${() => refresh.refresh(target ? [target.name] : undefined)}>${compact ? icon : label}</button>
+          disabled=${disabled}
+          onClick=${disabled ? undefined : () => refresh.refresh(target ? [target.name] : undefined)}>${compact ? icon : label}</button>
         <details class="session-hub-snapshot-details">
           <summary aria-label="스냅샷 상세">상세</summary>
           <div class="session-hub-snapshot-info">
