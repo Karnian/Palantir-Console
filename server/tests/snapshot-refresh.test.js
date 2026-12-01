@@ -723,6 +723,39 @@ test('an inactive Fleet duplicate blocks the configured endpoint even when anoth
   assert.equal(JSON.parse(fs.readFileSync(fx.log, 'utf8')).args.includes('--remote-node'), false);
 });
 
+test('an invalid Fleet prefix leaves the configured target on the default remote PATH', async t => {
+  const fx = setup(t);
+  await fx.service.shutdown();
+  const env = { ...fx.env, PALANTIR_SNAPSHOT_TARGETS: JSON.stringify([
+    { name: 'configured', kind: 'ssh', host: 'u@h', machineId: 'alpha' },
+  ]) };
+  const app = fx.app({ snapshotRefreshServiceOptions: { ...fx.options, env } });
+  const nodes = app.services.nodeService;
+  nodes.updateNode('local', { can_execute: 0, files_only: 1 });
+  const node = nodes.createNode({ name: 'workstation', kind: 'ssh', ssh_user: 'u',
+    ssh_host: 'h', exposed_roots: ['/work'], node_prefix: 'relative/bin' });
+  const service = app.snapshotRefreshService;
+  async function assertFallback() {
+    service.refresh();
+    await service.settled();
+    const targets = service.state().targets;
+    const fleet = targets.find(t => t.node_id === node.id);
+    const configured = targets.find(t => t.name === 'configured');
+    assert.deepEqual(fleet.last_result, { code: 'invalid_node_prefix' });
+    assert.equal(configured?.node_id, undefined);
+    assert.deepEqual(configured?.last_result, { code: 'ok' });
+    const { args } = JSON.parse(fs.readFileSync(fx.log, 'utf8').trim().split('\n').at(-1));
+    assert.deepEqual(args.slice(0, 4), ['remote', '--host', 'u@h', 'snapshot']);
+  }
+  await assertFallback();
+  nodes.updateNode(node.id, { node_prefix: '/opt/node/bin' });
+  service.refresh();
+  await service.settled();
+  assert.equal(service.state().targets.find(t => t.node_id === node.id).machine_id, 'alpha');
+  nodes.updateNode(node.id, { node_prefix: 'relative/bin' });
+  await assertFallback();
+});
+
 test('configured snapshot collection and history survive deletion of the matching Fleet node', async t => {
   const { app, node, service, log } = await configuredFleetNode(t);
   app.services.nodeService.deleteNode(node.id);

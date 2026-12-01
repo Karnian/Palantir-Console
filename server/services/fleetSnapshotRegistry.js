@@ -38,6 +38,7 @@ function createFleetSnapshotRegistry(db) {
   function list(configured) {
     const targets = [];
     const used = new Set();
+    const invalidPrefixOwners = new Set();
     const blocked = inactive.all();
     const blockedTargets = configured.filter(t => isInactiveEndpoint(t, blocked));
     const available = configured.filter(t => !blockedTargets.includes(t));
@@ -47,22 +48,27 @@ function createFleetSnapshotRegistry(db) {
       const remote = n.kind === 'ssh';
       const host = remote ? n.ssh_user + '@' + n.ssh_host : undefined;
       const port = remote ? n.ssh_port || undefined : undefined;
+      const prefix = remote ? n.node_prefix ?? undefined : undefined;
+      const invalidPrefix = () => prefix !== undefined && !validSnapshotPathPrefix(prefix);
       // Legacy targets supply a trusted native ID and optional reader settings for the same account.
       const legacy = available.find(t => !used.has(t) && sameEndpoint(t, n) &&
         (!owners.get(t.machineId) || owners.get(t.machineId) === n.id) &&
-        (!n.machine_id || n.machine_id === t.machineId) && (!n.snapshot_machine_id || n.snapshot_machine_id === t.machineId));
+        (!n.machine_id || n.machine_id === t.machineId) && (!n.snapshot_machine_id || n.snapshot_machine_id === t.machineId) &&
+        (t.remoteNode || !invalidPrefix()));
       if (legacy) used.add(legacy);
       const settings = legacy || available.find(t => t.machineId === n.machine_id);
       const remoteNode = remote ? settings?.remoteNode : undefined;
-      const remotePathPrefix = remote && !remoteNode ? n.node_prefix ?? undefined : undefined;
-      const invalid = remotePathPrefix !== undefined && !validSnapshotPathPrefix(remotePathPrefix) ? 'invalid_node_prefix'
+      const remotePathPrefix = remoteNode ? undefined : prefix;
+      const invalid = !remoteNode && invalidPrefix() ? 'invalid_node_prefix'
         : remote && !validSnapshotHost(host) ? 'invalid_connection' : undefined;
+      if (invalid === 'invalid_node_prefix') invalidPrefixOwners.add(n.id);
       targets.push({ name: legacy?.name || 'fleet-' + n.generation, pinned: !!legacy, generation: n.generation, node: n.id,
         displayName: displayName(n), kind: n.kind, host, port, remoteNode, remotePathPrefix,
         label: settings?.label, orcaBin: settings?.orcaBin, orca: settings?.orca,
         expectedId: n.snapshot_machine_id, machineId: n.machine_id || legacy?.machineId || null, invalid });
     }
-    return [...targets, ...available.filter(t => !used.has(t) && !owners.get(t.machineId))];
+    return [...targets, ...available.filter(t => !used.has(t) &&
+      (!owners.get(t.machineId) || invalidPrefixOwners.has(owners.get(t.machineId))))];
   }
   function current(target, configured) {
     return list(configured).find(t => !t.invalid && t.generation === target.generation &&
