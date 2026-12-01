@@ -31,21 +31,28 @@ function createFleetSnapshotRegistry(db) {
   function setConfiguredTargets(targets) {
     configuredMachineIds = new Set(targets.map(target => target.machineId));
   }
+  function isInactiveEndpoint(target, blocked = inactive.all()) {
+    return blocked.some(node => sameEndpoint(target, node));
+  }
 
   function list(configured) {
     const targets = [];
     const used = new Set();
-    const owners = new Map(configured.map(t => [t.machineId, machine.get(t.machineId)?.node_id]));
+    const blocked = inactive.all();
+    const blockedTargets = configured.filter(t => isInactiveEndpoint(t, blocked));
+    const available = configured.filter(t => !blockedTargets.includes(t));
+    const owners = new Map(available.map(t => [t.machineId, machine.get(t.machineId)?.node_id]));
     for (const n of rows.all()) {
+      if (!n.machine_id && !n.snapshot_machine_id && blockedTargets.some(t => sameEndpoint(t, n))) continue;
       const remote = n.kind === 'ssh';
       const host = remote ? n.ssh_user + '@' + n.ssh_host : undefined;
       const port = remote ? n.ssh_port || undefined : undefined;
       // Legacy targets supply a trusted native ID and optional reader settings for the same account.
-      const legacy = configured.find(t => !used.has(t) && sameEndpoint(t, n) &&
+      const legacy = available.find(t => !used.has(t) && sameEndpoint(t, n) &&
         (!owners.get(t.machineId) || owners.get(t.machineId) === n.id) &&
         (!n.machine_id || n.machine_id === t.machineId) && (!n.snapshot_machine_id || n.snapshot_machine_id === t.machineId));
       if (legacy) used.add(legacy);
-      const settings = legacy || configured.find(t => t.machineId === n.machine_id);
+      const settings = legacy || available.find(t => t.machineId === n.machine_id);
       const remoteNode = remote ? settings?.remoteNode : undefined;
       const remotePathPrefix = remote && !remoteNode ? n.node_prefix ?? undefined : undefined;
       const invalid = remotePathPrefix !== undefined && !validSnapshotPathPrefix(remotePathPrefix) ? 'invalid_node_prefix'
@@ -55,9 +62,7 @@ function createFleetSnapshotRegistry(db) {
         label: settings?.label, orcaBin: settings?.orcaBin, orca: settings?.orca,
         expectedId: n.snapshot_machine_id, machineId: n.machine_id || legacy?.machineId || null, invalid });
     }
-    const blocked = inactive.all();
-    return [...targets, ...configured.filter(t => !used.has(t) && !owners.get(t.machineId) &&
-      !blocked.some(n => sameEndpoint(t, n)))];
+    return [...targets, ...available.filter(t => !used.has(t) && !owners.get(t.machineId))];
   }
   function current(target, configured) {
     return list(configured).find(t => !t.invalid && t.generation === target.generation &&
@@ -74,7 +79,8 @@ function createFleetSnapshotRegistry(db) {
     const ownsPin = prior?.generation === latest.generation;
     const belongsToAnotherNode = prior?.node_id && !ownsPin;
     const unclaimedFile = !prior && fileExists && latest.expectedId !== id;
-    const claimedByConfig = !latest.pinned && !ownsPin && configured.some(t => t.machineId === id);
+    const claimedByConfig = !latest.pinned && !ownsPin &&
+      configured.some(t => t.machineId === id && !isInactiveEndpoint(t));
     if (belongsToAnotherNode || claimedByConfig) return 'machine_conflict';
     if (unclaimedFile && !latest.pinned) return 'machine_unlinked';
     pin.run(id, latest.generation);

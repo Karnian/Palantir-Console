@@ -696,6 +696,33 @@ test('an execution-disabled Fleet endpoint blocks its configured snapshot target
   }, { listed: false, collected: false });
 });
 
+test('an inactive Fleet duplicate blocks the configured endpoint even when another node can execute', async t => {
+  const fx = setup(t);
+  await fx.service.shutdown();
+  const env = { ...fx.env, PALANTIR_SNAPSHOT_TARGETS: JSON.stringify([
+    { name: 'configured', kind: 'ssh', host: 'u@h', machineId: 'alpha', remoteNode: '/opt/configured/node' },
+  ]) };
+  const app = fx.app({ snapshotRefreshServiceOptions: { ...fx.options, env } });
+  const nodes = app.services.nodeService;
+  nodes.updateNode('local', { can_execute: 0, files_only: 1 });
+  const endpoint = { kind: 'ssh', ssh_user: 'u', ssh_host: 'h', exposed_roots: ['/work'] };
+  const active = nodes.createNode({ ...endpoint, name: 'active' });
+  nodes.createNode({ ...endpoint, name: 'inactive', can_execute: 0, files_only: 1 });
+  const service = app.snapshotRefreshService;
+  assert.deepEqual(service.state().targets, []);
+  assert.throws(() => service.refresh(), { code: 'snapshot_targets_unset' });
+  assert.equal(fs.existsSync(fx.log), false);
+
+  nodes.updateNode(active.id, { snapshot_machine_id: 'alpha' });
+  const [target] = service.state().targets;
+  assert.equal(target.node_id, active.id);
+  assert.notEqual(target.name, 'configured');
+  service.refresh();
+  await service.settled();
+  assert.deepEqual(service.state().targets[0].last_result, { code: 'ok' });
+  assert.equal(JSON.parse(fs.readFileSync(fx.log, 'utf8')).args.includes('--remote-node'), false);
+});
+
 test('configured snapshot collection and history survive deletion of the matching Fleet node', async t => {
   const { app, node, service, log } = await configuredFleetNode(t);
   app.services.nodeService.deleteNode(node.id);
