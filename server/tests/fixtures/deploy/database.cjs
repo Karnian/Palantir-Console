@@ -15,7 +15,9 @@ exports.planMigrations = (db, files) => {
 exports.createDatabase = file => {
   const db = new Database(file);
   return {
-    migrate() { db.exec('CREATE TABLE candidate_migration (id INTEGER)'); },
+    migrate() {
+      db.exec("CREATE TABLE candidate_migration (id INTEGER); INSERT INTO schema_version VALUES (2, 'candidate')");
+    },
     close() { db.close(); },
   };
 };

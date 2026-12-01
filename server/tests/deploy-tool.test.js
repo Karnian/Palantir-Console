@@ -766,3 +766,47 @@ test('maintenance stopping recovery proceeds once both units are inactive', asyn
   assert.equal((await f.cli(['recover'])).result, 'deployed');
   assert.equal(f.current(), newSha);
 });
+
+for (const interruptedStep of ['current_reverted', 'db_restored']) {
+  test('maintenance recovery rechecks DB after a crash before ' + interruptedStep, async t => {
+    const f = await fixture(t, { healthFails: true });
+    const dbFile = fs.realpathSync(f.settings.db);
+    const renameSync = fs.renameSync;
+    const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+      const revertsCurrent = to === f.settings.current && path.basename(fs.readlinkSync(from)) === oldSha;
+      if ((interruptedStep === 'current_reverted' && revertsCurrent)
+        || (interruptedStep === 'db_restored' && to === dbFile)) {
+        assert.equal(JSON.parse(fs.readFileSync(f.settings.intent)).rollbackStep, interruptedStep);
+        throw new Error('interrupted rollback');
+      }
+      return renameSync(from, to);
+    });
+    try { await assert.rejects(f.cli(['maintenance', newSha, '--foreground'])); }
+    finally { mock.mock.restore(); }
+    const saved = JSON.parse(fs.readFileSync(f.settings.intent));
+    assert.equal(saved.rollbackStep, interruptedStep);
+    assert.match(saved.backupSha256, /^[a-f0-9]{64}$/);
+    assert.equal(hasCandidateMigration(dbFile), true);
+    // Simulate a stale flag persisted by the older tool.
+    fs.writeFileSync(f.settings.intent, JSON.stringify({ ...saved, databaseRestored: true }));
+    assert.equal((await f.cli(['recover'])).result, 'rolled_back');
+    assert.equal(f.current(), oldSha);
+    assert.equal(hasCandidateMigration(dbFile), false);
+  });
+}
+
+test('maintenance recovery checks the prior boot migration ledger before admitting', async t => {
+  const { databaseChecksum } = await import('../../scripts/deploy/database.mjs');
+  const f = await fixture(t);
+  const backup = path.join(f.settings.deployDir, 'maintenance-test-deploy.sqlite');
+  fs.copyFileSync(f.settings.db, backup);
+  const db = new Database(f.settings.db);
+  db.exec("INSERT INTO schema_version VALUES (2, 'unexpected')");
+  db.close();
+  f.intent('maintenance_rolling_back', { mode: 'maintenance', rollbackStep: 'starting_previous',
+    backupSha256: databaseChecksum(backup), databaseRestored: true });
+  f.setStatus({ ...f.old, bootId: 'held-old-restart', state: 'held' });
+  await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+  assert.ok(!ops(f).includes('admit'));
+  assert.ok(!f.events.some(event => event[2] === 'stop'));
+});

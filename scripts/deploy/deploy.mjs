@@ -9,7 +9,10 @@ import {
   atomicWrite, DeployError, fail, readSettings, removeDurably, runCommand, safeError,
   SERVICE, SHA, SOCKET, syncDirectory,
 } from './common.mjs';
-import { acquireLock, backupAndMigrate, canonicalDb, planReleaseMigrations, restoreBeforeAdmit } from './database.mjs';
+import {
+  acquireLock, backupAndMigrate, canonicalDb, databaseChecksum, planReleaseMigrations, restoreBeforeAdmit,
+  sameMigrationState, verifyBackup,
+} from './database.mjs';
 import { createControlClient, healthProbe, listenOverflows, shGeneration, WORK_KINDS } from './probes.mjs';
 import { candidateGeneration, installedReleases, resolveCandidate, withRelease } from './releases.mjs';
 
@@ -420,7 +423,7 @@ class Deployment {
     try {
       await backupAndMigrate({ file: this.settings.db, backupPath: this.backupPath(intent),
         release: this.release(intent.to),
-        onBackup: () => this.mark(intent, 'maintenance_migrating', { closedAt: this.now() }) });
+        onBackup: backupSha256 => this.mark(intent, 'maintenance_migrating', { closedAt: this.now(), backupSha256 }) });
     } catch (error) {
       if (intent.phase === 'maintenance_migrating') return this.rollbackMaintenance(intent);
       throw error;
@@ -446,7 +449,7 @@ class Deployment {
     if (current === intent.to) {
       const gate = await this.rollbackGate(intent);
       if (gate.accepting) return this.alreadyAccepting(intent, 'accepting_unverified');
-    } else if (current !== intent.from || (intent.phase !== 'maintenance_rolling_back' && !await this.stopped())) {
+    } else if (current !== intent.from || !await this.stopped()) {
       this.manual(intent, await this.availableStatus());
     }
     this.mark(intent, 'maintenance_rolling_back', { admitBootId: null });
@@ -455,14 +458,27 @@ class Deployment {
       if (gate.accepting) this.manual(intent, gate.status);
     }
     await this.stop();
+    this.mark(intent, 'maintenance_rolling_back', { rollbackStep: 'current_reverted' });
     switchRelease(this.settings, intent.from);
-    if (!intent.databaseRestored) {
-      restoreBeforeAdmit(this.settings.db, this.backupPath(intent), intent.deployId);
-      this.mark(intent, 'maintenance_rolling_back', { databaseRestored: true });
+    this.mark(intent, 'maintenance_rolling_back', { rollbackStep: 'db_restored' });
+    try {
+      if (!/^[a-f0-9]{64}$/.test(intent.backupSha256 ?? '')) fail('maintenance_backup_checksum_unavailable');
+      restoreBeforeAdmit(this.settings.db, this.backupPath(intent), intent.deployId, { expectedChecksum: intent.backupSha256 });
+    } catch (error) {
+      this.print(safeError(error));
+      this.manual(intent);
     }
     if (intent.from === null) return this.finish(intent, 'first_cutover_rolled_back');
+    this.mark(intent, 'maintenance_rolling_back', { rollbackStep: 'starting_previous' });
     await this.start();
     return this.verifyRollback(intent);
+  }
+
+  verifyRestoredMigrationState(intent) {
+    try {
+      verifyBackup(this.backupPath(intent), intent.backupSha256);
+      return sameMigrationState(this.settings.db, this.backupPath(intent));
+    } catch { return false; }
   }
 
   async recover(intent) {
@@ -539,7 +555,8 @@ class Deployment {
         if ([socket, service].every(value => value.active === 'inactive') && !await this.availableStatus()) {
           // No migration was started if the backup phase is absent.
           if (fs.existsSync(this.backupPath(intent))) {
-            this.mark(intent, 'maintenance_rolling_back', { databaseRestored: true });
+            const backupSha256 = databaseChecksum(this.backupPath(intent));
+            this.mark(intent, 'maintenance_rolling_back', { backupSha256 });
             return this.rollbackMaintenance(intent);
           }
           fs.rmSync(`${this.backupPath(intent)}.tmp`, { force: true });
@@ -560,12 +577,12 @@ class Deployment {
         if (current === intent.to) return this.verify(intent);
         break;
       case 'maintenance_rolling_back':
-        if (current === null && intent.from === null && intent.databaseRestored && !status && await this.stopped()) {
-          return this.finish(intent, 'first_cutover_rolled_back');
+        if (current === intent.from && intent.rollbackStep === 'starting_previous' && status?.gitShaFull === intent.from
+          && status.bootId !== intent.oldBootId && ['held', 'accepting'].includes(status.state)) {
+          if (!this.verifyRestoredMigrationState(intent)) this.manual(intent, status, unit);
+          return this.verifyRollback(intent);
         }
-        if (current === intent.from && intent.databaseRestored && status?.gitShaFull === intent.from
-          && status.bootId !== intent.oldBootId && ['held', 'accepting'].includes(status.state)) return this.verifyRollback(intent);
-        if (!intent.admitBootId || current === intent.to) return this.rollbackMaintenance(intent);
+        if (!intent.admitBootId) return this.rollbackMaintenance(intent);
         break;
     }
     this.manual(intent, status, unit);

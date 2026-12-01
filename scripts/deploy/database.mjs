@@ -71,6 +71,32 @@ function integrityCheck(file) {
   } finally { db.close(); }
 }
 
+export function databaseChecksum(file) {
+  const digest = createHash('sha256');
+  const buffer = Buffer.alloc(64 * 1024);
+  const fd = fs.openSync(file, 'r');
+  try {
+    let bytes;
+    while ((bytes = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) digest.update(buffer.subarray(0, bytes));
+    return digest.digest('hex');
+  } finally { fs.closeSync(fd); }
+}
+
+export function verifyBackup(file, expectedChecksum) {
+  if (expectedChecksum !== databaseChecksum(file)) fail('maintenance_backup_checksum_mismatch');
+  integrityCheck(file);
+}
+
+export function sameMigrationState(file, backupPath) {
+  const read = filePath => {
+    const db = new DatabaseSync(filePath, { readOnly: true });
+    try { return db.prepare('SELECT * FROM schema_version ORDER BY version').all(); }
+    finally { db.close(); }
+  };
+  try { return JSON.stringify(read(file)) === JSON.stringify(read(backupPath)); }
+  catch { return false; }
+}
+
 export async function backupAndMigrate({ file, backupPath, release, onBackup }) {
   const dbPath = canonicalDb(file);
   const unlock = acquireLock(`${dbPath}.owner`, 'db_owner_locked', { owner: true });
@@ -84,7 +110,7 @@ export async function backupAndMigrate({ file, backupPath, release, onBackup }) 
     syncFile(tmp);
     fs.renameSync(tmp, backupPath);
     syncDirectory(path.dirname(backupPath));
-    onBackup();
+    onBackup(databaseChecksum(backupPath));
     const require = createRequire(path.join(release, 'package.json'));
     const database = require('./server/db/database.js').createDatabase(dbPath);
     try { database.migrate(); } finally { database.close(); }
@@ -94,14 +120,22 @@ export async function backupAndMigrate({ file, backupPath, release, onBackup }) 
   }
 }
 
-export function restoreBeforeAdmit(file, backupPath, deployId) {
+export function restoreBeforeAdmit(file, backupPath, deployId, { expectedChecksum } = {}) {
   const dbPath = canonicalDb(file);
   const unlock = acquireLock(`${dbPath}.owner`, 'db_owner_locked', { owner: true });
   const preserved = `${dbPath}.before-restore-${deployId}`;
   const tmp = `${dbPath}.restore-${deployId}.tmp`;
   try {
+    if (expectedChecksum !== undefined) {
+      verifyBackup(backupPath, expectedChecksum);
+      if (!fs.existsSync(dbPath + '-wal') && !fs.existsSync(dbPath + '-shm')
+        && databaseChecksum(dbPath) === expectedChecksum) return;
+    }
     fs.rmSync(tmp, { force: true });
     fs.copyFileSync(backupPath, tmp, fs.constants.COPYFILE_EXCL);
+    if (expectedChecksum !== undefined && databaseChecksum(tmp) !== expectedChecksum) {
+      fail('maintenance_backup_checksum_mismatch');
+    }
     integrityCheck(tmp);
     syncFile(tmp);
     // Keep the live main file in place until the atomic replacement. WAL
