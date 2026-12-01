@@ -719,6 +719,9 @@ test('B2 rejects a truncated event from another incarnation in the same Claude s
 test('F1 retry after transport loss before acceptance delivers once with the original key', async (t) => {
   const { work, peer, remote, start } = setup(t);
   const parent = await start('p2');
+  const { body: { work: card } } = await human(workApi(work).get(workBase + '/threads/thread/' + parent.id));
+  assert.equal(card.project_id, parent.project_id);
+  assert.equal(card.incarnation_id, parent.incarnation_id);
   const call = peer.managerWork;
   const submissions = [];
   const accepted = new Map();

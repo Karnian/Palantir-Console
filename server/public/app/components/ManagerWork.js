@@ -74,6 +74,35 @@ function describe(err) {
   return isTransport(err) ? connectionError : workLabel(errorCode(err));
 }
 
+function readPendingFollowup(key) {
+  try {
+    const request = JSON.parse(window.sessionStorage.getItem(key));
+    if (typeof request?.instruction === 'string' && request.instruction.trim() &&
+        new TextEncoder().encode(request.instruction).length <= instructionLimit &&
+        typeof request.request_id === 'string' && /^[a-zA-Z0-9_-]{12,100}$/.test(request.request_id))
+      return request;
+  } catch {
+    // In-memory retry remains available while the panel is open.
+  }
+  return null;
+}
+
+function savePendingFollowup(key, request) {
+  try {
+    window.sessionStorage.setItem(key, JSON.stringify(request));
+  } catch {
+    // Storage can be unavailable or blocked.
+  }
+}
+
+function clearPendingFollowup(key, requestId) {
+  try {
+    if (readPendingFollowup(key)?.request_id === requestId) window.sessionStorage.removeItem(key);
+  } catch {
+    // Storage can be unavailable or blocked.
+  }
+}
+
 function pollBackoff() {
   let previous, interval = 5000;
   return (err) => {
@@ -455,6 +484,9 @@ function conversationRecords(data, older, fullText) {
 
 export function ManagerWorkDetail({ selection }) {
   const { thread, work, readOnly, projectId, binding, incarnation } = selection;
+  const pendingKey = 'palantir.manager-work.followup:' +
+    JSON.stringify([thread, projectId ?? work.project_id, work.session, incarnation ?? work.incarnation_id]);
+  const [restored] = useState(() => readPendingFollowup(pendingKey));
   const address = projectId
     ? '/api/session-hub/work/projects/' +
       encodeURIComponent(projectId) +
@@ -473,14 +505,14 @@ export function ManagerWorkDetail({ selection }) {
   const [data, setData] = useState(null),
     [error, setError] = useState(''),
     [pollError, setPollError] = useState(''),
-    [text, setText] = useState(''),
+    [text, setText] = useState(restored?.instruction || ''),
     [busy, setBusy] = useState(false),
-    [checking, setChecking] = useState(false);
+    [checking, setChecking] = useState(!!restored);
   const [page, setPage] = useState(undefined),
     [older, setOlder] = useState([]),
     [reload, setReload] = useState(0),
     [fullText, setFullText] = useState({});
-  const retry = useRef(null),
+  const retry = useRef(restored),
     lock = useRef(false),
     readEpoch = useRef(0),
     pendingEvents = useRef(new Set()),
@@ -538,9 +570,12 @@ export function ManagerWorkDetail({ selection }) {
     lock.current = true;
     setBusy(true);
     setError('');
-    retry.current ??= { instruction: text, request_id: createClientMessageKey() };
+    const request = retry.current ??= { instruction: text, request_id: createClientMessageKey() };
+    savePendingFollowup(pendingKey, request);
     try {
-      const { work: receipt } = await post(endpoint('followup'), { ...retry.current, thread });
+      const { work: receipt } = await post(endpoint('followup'), { ...request, thread });
+      const settled = ['failed', 'delivered', 'finished'].includes(receipt.stage);
+      if (settled) clearPendingFollowup(pendingKey, request.request_id);
       if (!mounted.current) return;
       if (receipt.stage === 'failed') {
         retry.current = null;
@@ -557,9 +592,13 @@ export function ManagerWorkDetail({ selection }) {
         refresh();
       }
     } catch (err) {
+      // A rejection of a retry may have happened before lookup of the original request.
+      const rejected = !checking && err.status >= 400 && err.status < 500 &&
+        typeof err.data?.error === 'string' && !isTransport(err);
+      if (rejected) clearPendingFollowup(pendingKey, request.request_id);
       if (!mounted.current) return;
-      if (isTransport(err) || !err.status || err.status >= 500) setChecking(true);
-      else if (!checking) retry.current = null;
+      if (rejected) retry.current = null;
+      else setChecking(true);
       setError(describe(err));
     } finally {
       lock.current = false;

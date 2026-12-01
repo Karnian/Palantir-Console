@@ -9,7 +9,8 @@ const { createPreactEnv, flushEffects, transformComponentSource } = require('./h
 
 const base = '/api/session-hub/work/threads/thread';
 const row = { id: 'work', session: 'session', provider: 'claude', node: 'local', machine: 'Mac',
-  project: 'Project', directory: '/project', instruction: '지시', stage: 'proposed' };
+  project: 'Project', project_id: 'project', incarnation_id: 'inc', directory: '/project',
+  instruction: '지시', stage: 'proposed' };
 const conversation = { events: [], prompts: [], can_send: true };
 const tick = () => flushEffects(55);
 const failure = (code) => Object.assign(new Error(code), { data: { error: code }, status: 409 });
@@ -102,6 +103,59 @@ test('F1 a lost HTTP reply keeps the same request key, and a confirmed failure r
   assert.equal(e.root.querySelector('textarea').value, '초안');
   assert.equal(e.button('세션에 전달').disabled, true);
 });
+
+test('review 2 unreadable HTTP 200 response keeps the original follow-up key and locks the draft', async (t) => {
+  const requests = [];
+  const e = setup(t, async (url, opts) => {
+    if (!opts) return conversation;
+    requests.push(JSON.parse(opts.body));
+    if (requests.length === 1) throw Object.assign(new Error('Request failed: 200'), { status: 200 });
+    return { work: { stage: 'delivered' } };
+  });
+  e.detail();
+  await tick();
+  e.input('성공 응답의 본문이 끊긴 지시');
+  await tick();
+  await e.submit();
+  assert.equal(e.root.querySelector('textarea').readOnly, true);
+  assert.ok(e.button('같은 요청 다시 확인'));
+  await e.submit();
+  assert.deepEqual(requests, [requests[0], requests[0]]);
+  assert.equal(e.root.querySelector('textarea').value, '');
+});
+
+for (const stage of ['finished', 'failed']) {
+  test('review 2 reopening restores the scoped pending draft and clears storage on ' + stage, async (t) => {
+    const requests = [];
+    const e = setup(t, async (url, opts) => {
+      if (!opts) return conversation;
+      requests.push(JSON.parse(opts.body));
+      return { work: { stage: requests.length === 1 ? 'sending' : stage, outcome: 'session_busy' } };
+    });
+    e.detail();
+    await tick();
+    e.input('닫았다 다시 열 지시');
+    await tick();
+    await e.submit();
+    e.render(null, e.root);
+    e.detail({ projectId: 'project', binding: 'binding', incarnation: 'other' });
+    await tick();
+    assert.equal(e.root.querySelector('textarea').value, '');
+    e.render(null, e.root);
+    e.detail({ projectId: 'project', binding: 'binding', incarnation: 'inc' });
+    await tick();
+    assert.equal(e.root.querySelector('textarea').value, requests[0].instruction);
+    assert.equal(e.root.querySelector('textarea').readOnly, true);
+    await e.submit();
+    assert.deepEqual(requests, [requests[0], requests[0]]);
+    if (stage === 'failed') assert.equal(e.root.querySelector('textarea').value, requests[0].instruction);
+    e.render(null, e.root);
+    e.detail();
+    await tick();
+    assert.equal(e.root.querySelector('textarea').value, '');
+    assert.equal(e.button('같은 요청 다시 확인'), undefined);
+  });
+}
 
 test('F2 Claude settings preview lists the settings and warnings and requires checkbox consent', async (t) => {
   const settings = { ok: true, hooks: [{ event: 'PermissionRequest', paths: ['/hook-settings'] }],
