@@ -219,13 +219,14 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
       timer;
     const backoff = pollBackoff();
     let lateDelay = 5000;
-    function rememberDeadline(since) {
-      const deadline = (Number.isSafeInteger(since) ? since : Date.now()) + lateResultWindow;
+    function rememberDeadline(age) {
+      const elapsed = Number.isFinite(age) ? Math.max(0, age) : 0;
+      const deadline = performance.now() + Math.max(0, lateResultWindow - elapsed);
       lateDeadline.current = Math.min(lateDeadline.current ?? deadline, deadline);
     }
-    if (lateResult) rememberDeadline(row.outcome_unknown_at);
+    if (lateResult) rememberDeadline(row.outcome_unknown_age_ms);
     const refresh = async () => {
-      if (lateResult && Date.now() >= lateDeadline.current) return;
+      if (lateResult && performance.now() >= lateDeadline.current) return;
       const version = epoch.current;
       let failure;
       try {
@@ -234,7 +235,7 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
           if (!closed && version === epoch.current) {
             setLive(next);
             setPollError('');
-            if (waitingForClaudeResult(next.work)) rememberDeadline(next.work.outcome_unknown_at);
+            if (waitingForClaudeResult(next.work)) rememberDeadline(next.work.outcome_unknown_age_ms);
             if (lateResult ? !waitingForClaudeResult(next.work) : !pollsStage(next.work.stage)) return;
           }
         }
@@ -246,7 +247,7 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
       }
       if (closed) return;
       const delay = lateResult ? lateDelay : backoff(failure);
-      if (!lateResult || Date.now() + delay < lateDeadline.current) timer = setTimeout(refresh, delay);
+      if (!lateResult || performance.now() + delay < lateDeadline.current) timer = setTimeout(refresh, delay);
       lateDelay = Math.min(lateDelay * 2, 60_000);
     };
     void refresh();

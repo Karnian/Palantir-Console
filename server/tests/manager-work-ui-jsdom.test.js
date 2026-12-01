@@ -617,11 +617,12 @@ test('review 5 a late Claude receipt replaces the unknown result and stops polli
   assert.ok([...timers.values()].every(({ ms }) => ms === 8000));
 });
 
-test('review 5 unknown Claude results back off to 60 seconds and stop within the original ten-minute window', async (t) => {
+test('round 4.6 late-result polling uses server age with a skewed browser clock', async (t) => {
   let now = 1_000_000;
-  const work = { ...row, stage: 'finished', outcome: 'outcome_unknown', outcome_unknown_at: now - 400_000 };
-  const e = setup(t, async (url) => url === base ? { work: [{ ...work, outcome_unknown_at: undefined }] } : { work });
-  e.window.Date.now = () => now;
+  const work = { ...row, stage: 'finished', outcome: 'outcome_unknown', outcome_unknown_age_ms: 400_000 };
+  const e = setup(t, async (url) => url === base ? { work: [{ ...work, outcome_unknown_age_ms: undefined }] } : { work });
+  e.window.Date.now = () => 9_000_000_000 + now;
+  e.window.performance.now = () => now;
   const timers = scheduledTimers(e);
   e.cards();
   await tick();

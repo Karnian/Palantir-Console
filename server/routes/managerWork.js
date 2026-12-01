@@ -33,7 +33,7 @@ function createManagerWorkRouter({ work, hub }) {
     instruction: row.instruction,
     stage: row.stage,
     outcome: row.outcome,
-    outcome_unknown_at: row.outcome_unknown_at,
+    outcome_unknown_age_ms: row.outcome_unknown_age_ms,
     summary: row.summary,
   });
   const handle = (fn) => async (req, res, next) => {

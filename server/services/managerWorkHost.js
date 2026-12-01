@@ -4,7 +4,7 @@ const { validateCwd } = require('./ownedSessionService');
 const error = (code, status = 409) => Object.assign(new Error(code), { code, status });
 const EVENT_LIMIT = 256 * 1024;
 
-function receipt(row) {
+function receipt(row, clock) {
   if (!row || row.found === false) return null;
   let summary = null,
     outcome = row.outcome || null;
@@ -31,12 +31,12 @@ function receipt(row) {
     incarnation: row.incarnation_id,
     summary,
     ...(outcome === 'outcome_unknown' && Number.isSafeInteger(row.updated_at)
-      ? { outcome_unknown_at: row.updated_at } : {}),
+      ? { outcome_unknown_age_ms: Math.max(0, clock() - row.updated_at) } : {}),
   };
 }
 
 // This is also the complete interface of the SSH peer. The local host remains the authority on requests.
-async function managerHostCall(service, request) {
+async function managerHostCall(service, request, { clock = Date.now } = {}) {
   const { op, directory, session, incarnation, key } = request;
   const cwd = validateCwd(directory);
   if (cwd !== directory) throw error('project_binding_changed');
@@ -63,7 +63,7 @@ async function managerHostCall(service, request) {
   if (op === 'lookup') {
     const value = await service.lookup(key);
     if (value.host !== 'running') throw error('host_unreachable', 503);
-    return receipt(value.result);
+    return receipt(value.result, clock);
   }
   if (op === 'start') return accept({ kind: 'start', cwd, confirmed_settings: true, request_key: key });
   const value = await service.snapshot(session);
@@ -151,7 +151,7 @@ async function managerHostCall(service, request) {
         q.truncated = false;
       }
     }
-    return { receipt: receipt(delivery), questions };
+    return { receipt: receipt(delivery, clock), questions };
   }
   if (op === 'prompt')
     return accept({
@@ -172,8 +172,8 @@ async function managerHostCall(service, request) {
     if (decision && !['allow', 'deny'].includes(request.behavior)) throw error('invalid_decision', 400);
     const prior = await service.lookup(key);
     if (prior.host !== 'running') throw error('host_unreachable', 503);
-    if (!receipt(prior.result)) {
-      const detail = await managerHostCall(service, { ...request, op: 'detail', key: request.promptKey });
+    if (!receipt(prior.result, clock)) {
+      const detail = await managerHostCall(service, { ...request, op: 'detail', key: request.promptKey }, { clock });
       const card = detail.questions.find((q) => q.id === request.question);
       if (!card || card.truncated || (card.tool === 'AskUserQuestion') === decision)
         throw error('question_changed');
@@ -188,7 +188,7 @@ async function managerHostCall(service, request) {
   throw error('invalid_operation', 400);
   async function accept(command) {
     const r = await service.submit(command);
-    return { acceptance: r.acceptance, code: r.code, result: receipt(r.result) };
+    return { acceptance: r.acceptance, code: r.code, result: receipt(r.result, clock) };
   }
 }
 module.exports = { managerHostCall, error, EVENT_LIMIT };

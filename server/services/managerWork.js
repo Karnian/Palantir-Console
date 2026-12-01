@@ -142,7 +142,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
           ? codex.call({ binding, directory, p }, data)
           : executor
             ? executor.managerWork(peers[p.node], { ...data, directory })
-            : managerHostCall(owned, { ...data, directory }),
+            : managerHostCall(owned, { ...data, directory }, { clock }),
     };
   }
   async function bound(row) {
@@ -288,7 +288,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
         receipt.outcome || receipt.state,
         receipt.summary ? redactSecrets(receipt.summary).text : null
       );
-      if (next.outcome === 'outcome_unknown') next.outcome_unknown_at = receipt.outcome_unknown_at;
+      if (next.outcome === 'outcome_unknown') next.outcome_unknown_age_ms = receipt.outcome_unknown_age_ms;
       return next;
     }
     return update(row, 'delivered', receipt.state);

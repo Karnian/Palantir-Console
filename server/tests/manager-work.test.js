@@ -50,7 +50,7 @@ function setup(t, options = {}) {
     remote = host(t);
   const peer = {
     assertWithinRoots: async (dir) => dir,
-    managerWork: (script, data) => managerHostCall(remote.service, data),
+    managerWork: (script, data) => managerHostCall(remote.service, data, { clock: () => remote.f.time }),
   };
   const openWork = () => createManagerWork({
     db,
@@ -105,7 +105,7 @@ test('same folder on two devices starts and sends separate work, reports only th
   assert.equal(JSON.parse(history.prompts[0].text), '독립 작업');
   assert.equal(history.prompts[0].message_uuid, delivery.message_uuid);
 });
-test('review 5 a Claude unknown receipt exposes its timestamp and reconciles a late result', async (t) => {
+test('round 4.6 Claude unknown receipts expose age computed by the peer and reconcile a late result', async (t) => {
   const { start, work, remote } = setup(t);
   const row = await start('p2');
   const [delivery] = remote.f.core.snapshot(row.session_id).state.deliveries;
@@ -114,9 +114,11 @@ test('review 5 a Claude unknown receipt exposes its timestamp and reconciles a l
   });
   const address = workBase + '/threads/thread/' + row.id;
   const api = workApi(work);
+  remote.f.advance(5000);
   const unknown = (await human(api.get(address))).body.work;
   assert.equal(unknown.outcome, 'outcome_unknown');
-  assert.equal(unknown.outcome_unknown_at, remote.f.time);
+  assert.equal(unknown.outcome_unknown_age_ms, 5000);
+  assert.equal(unknown.outcome_unknown_at, undefined);
   remote.f.advance(5000);
   remote.f.core.onEvent({
     incarnation_id: row.incarnation_id, type: 'result', user_message_uuids: [delivery.message_uuid],
