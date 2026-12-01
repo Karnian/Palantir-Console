@@ -976,10 +976,30 @@ for (const [name, lines, masked] of [
     "password: 'x" + escape + "'y'",
     '{"private_key": "aa' + escape + '"bb cc", "mode":"read"}',
     'APP_CREDENTIAL=part1;part2,part3 mode=read',
-  ], ['[REDACTED]', '[REDACTED]', '{"private_key": "[REDACTED]", "mode":"read"}',
-    '[REDACTED] mode=read']],
+  ], ['PASSWORD="[REDACTED]"', "password: '[REDACTED]'", '{"private_key": "[REDACTED]", "mode":"read"}',
+    'APP_CREDENTIAL=[REDACTED];part2,part3 mode=read']],
+  ['entire Authorization header values', [
+    'Authorization: Bearer opaqueSessionValue',
+    'authorization: Basic abc==',
+    'Accept: application/json',
+  ], ['Authorization: [REDACTED]', 'authorization: [REDACTED]', 'Accept: application/json']],
+  ['scalar values without consuming structural delimiters or containers', [
+    '{"cookies":[],"status":200,"body":"healthy"}',
+    '{"cookies":{"count":0},"status":200}',
+    '{"cookie":"a=1"}',
+    'password=abc,next=1',
+    'password={nested:1};next=1',
+    '{"cookie":ok,"status":200}',
+  ], [
+    '{"cookies":[],"status":200,"body":"healthy"}',
+    '{"cookies":{"count":0},"status":200}',
+    '{"cookie":"[REDACTED]"}',
+    'password=[REDACTED],next=1',
+    'password={nested:1};next=1',
+    '{"cookie":[REDACTED],"status":200}',
+  ]],
 ]) {
-  test('round 5.1 full tool text masks ' + name, async (t) => {
+  test('full tool text masks ' + name, async (t) => {
     const { work, local, remote, start } = setup(t);
     const api = workApi(work);
     const padding = '기록\r\n'.repeat(900);

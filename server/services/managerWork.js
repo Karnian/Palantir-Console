@@ -10,27 +10,54 @@ const hash = (value) => createHash('sha256').update(JSON.stringify(value)).diges
 const { initializationDeadlineMs } = require('../sessionHost/pin');
 const { createManagerCodexHost } = require('./managerCodexHost');
 
-function redactEventString(value) {
-  const text = value.replace(/^([ \t]*(?:set-)?cookie[ \t]*:[ \t]*)[^\r\n\u2028\u2029]*/gim, '$1[REDACTED]');
-  const keys = /("(?:[^"\\]|\\[\s\S])*")\s*[:=]\s*|((?<![\w.-])[\w.-]+)[ \t]*[:=][ \t]*/g;
-  const content = /"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|["'][^\r\n\u2028\u2029]*|\S+/y;
-  let offset = 0;
-  let redacted = '';
+function* eventAssignments(text) {
+  const keys = /("(?:[^"\\]|\\[\s\S])*")\s*([:=])\s*|((?<![\w.-])[\w.-]+)[ \t]*([:=])[ \t]*/g;
+  const content = /"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|["'][^\r\n\u2028\u2029]*|(?![\[{])(?:\[REDACTED\]|[^\s,}\];])+/y;
   for (let pair; (pair = keys.exec(text));) {
-    let key = pair[1] ?? pair[2];
-    if (key.startsWith('"')) {
+    const rawKey = pair[1] ?? pair[3];
+    let key = rawKey;
+    if (pair[1]) {
       try { key = JSON.parse(key); } catch { /* Retain the raw key for malformed JSON. */ }
     }
     if (!credentialKey.test(key)) continue;
-    content.lastIndex = keys.lastIndex;
-    const match = content.exec(text);
-    if (!match) continue;
-    const quote = /^["']/.test(match[0]) ? match[0][0] : '';
-    redacted += text.slice(offset, match.index) + quote + '[REDACTED]' + quote;
-    offset = keys.lastIndex = content.lastIndex;
+    const start = keys.lastIndex;
+    content.lastIndex = start;
+    const value = content.exec(text)?.[0];
+    const end = start + (value?.length ?? 0);
+    const quote = value && /^["']/.test(value) ? value[0] : '';
+    const separator = pair.index + pair[0].indexOf(pair[2] ?? pair[4], rawKey.length);
+    yield { start, end, quote, separator, value, quotedKey: !!pair[1] };
+    keys.lastIndex = end;
   }
-  // Scan complete assignments before the shared redactor can split an escaped quoted value.
-  return redactSecrets(redacted + text.slice(offset)).text;
+}
+
+function redactEventString(value) {
+  // Keep the shared scanner's first pass over the complete string. Temporarily hide only
+  // assignment separators whose values it could split at quotes or consume past a delimiter.
+  let marker, offset = 0, protectedText = '';
+  for (const entry of eventAssignments(value)) {
+    if (entry.quotedKey) continue;
+    const needsProtection = !entry.value || (entry.quote
+      ? entry.value.includes('\\' + entry.quote) || !entry.value.endsWith(entry.quote)
+      : /[,}\];]/.test(value[entry.end] || ''));
+    if (!needsProtection) continue;
+    if (!marker) {
+      do { marker = '\uE000' + randomUUID().slice(0, 8) + '\uE001'; } while (value.includes(marker));
+    }
+    protectedText += value.slice(offset, entry.separator) + marker;
+    offset = entry.separator;
+  }
+  const shared = redactSecrets(protectedText + value.slice(offset)).text;
+  const text = (marker ? shared.replaceAll(marker, '') : shared)
+    .replace(/^([ \t]*(?:authorization|(?:set-)?cookie)[ \t]*:[ \t]*)[^\r\n\u2028\u2029]*/gim, '$1[REDACTED]');
+  let redacted = '';
+  offset = 0;
+  for (const { start, end, quote, value: scalar } of eventAssignments(text)) {
+    if (!scalar) continue;
+    redacted += text.slice(offset, start) + quote + '[REDACTED]' + quote;
+    offset = end;
+  }
+  return redacted + text.slice(offset);
 }
 
 function providerFor(session, choice) {
