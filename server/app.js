@@ -77,7 +77,7 @@ const { createAssistantMemoryService } = require('./services/assistantMemoryServ
 const { createSessionHubMemoryRouter } = require('./routes/sessionHubMemory');
 const { createSessionHubService } = require('./services/sessionHubService');
 const { createSessionHubChatRouter } = require('./routes/sessionHubChat');
-const { createOwnedSessionService } = require('./services/ownedSessionService');
+const { createOwnedSessionService, resolveSessionHostRuntimeDir } = require('./services/ownedSessionService');
 const { createOwnedSessionsRouter } = require('./routes/ownedSessions');
 const { createAnswerQueryService } = require('./services/answerQueryService');
 const { createSnapshotRefreshService } = require('./services/snapshotRefreshService');
@@ -1963,7 +1963,9 @@ function createApp(options = {}) {
     },
   });
   app.use('/api', auth);
-  const ownedSessionService = options.ownedSessionService || createOwnedSessionService(options.ownedSessionServiceOptions);
+  const ownedSessionService = options.ownedSessionService || createOwnedSessionService({
+    runtimeDir: resolveSessionHostRuntimeDir(), ...options.ownedSessionServiceOptions,
+  });
   app.ownedSessionService = ownedSessionService;
   app.use('/api/owned-sessions', createOwnedSessionsRouter({ service: ownedSessionService }));
   app.use('/api/session-hub/snapshots', createSnapshotRefreshRouter({ service: snapshotRefreshService }));
