@@ -11,13 +11,13 @@ const { initializationDeadlineMs } = require('../sessionHost/pin');
 const { createManagerCodexHost } = require('./managerCodexHost');
 
 function redactEventString(value) {
-  const text = redactSecrets(value).text;
-  const keys = /("(?:[^"\\]|\\[\s\S])*"|(?<![\w.-])[\w.-]+)\s*[:=]\s*/g;
-  const content = /"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\s"'{}\[\],;]+/y;
+  const text = value.replace(/^([ \t]*(?:set-)?cookie[ \t]*:[ \t]*)[^\r\n\u2028\u2029]*/gim, '$1[REDACTED]');
+  const keys = /("(?:[^"\\]|\\[\s\S])*")\s*[:=]\s*|((?<![\w.-])[\w.-]+)[ \t]*[:=][ \t]*/g;
+  const content = /"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|["'][^\r\n\u2028\u2029]*|\S+/y;
   let offset = 0;
   let redacted = '';
   for (let pair; (pair = keys.exec(text));) {
-    let key = pair[1];
+    let key = pair[1] ?? pair[2];
     if (key.startsWith('"')) {
       try { key = JSON.parse(key); } catch { /* Retain the raw key for malformed JSON. */ }
     }
@@ -29,7 +29,8 @@ function redactEventString(value) {
     redacted += text.slice(offset, match.index) + quote + '[REDACTED]' + quote;
     offset = keys.lastIndex = content.lastIndex;
   }
-  return redacted + text.slice(offset);
+  // Scan complete assignments before the shared redactor can split an escaped quoted value.
+  return redactSecrets(redacted + text.slice(offset)).text;
 }
 
 function providerFor(session, choice) {

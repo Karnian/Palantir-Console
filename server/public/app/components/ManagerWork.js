@@ -525,8 +525,8 @@ function conversationRecords(data, older, fullText) {
   events.sort((a, b) => a.seq == null || b.seq == null ? a.created_at - b.created_at : a.seq - b.seq);
   const messages = events.map((event) => {
     const full = fullText[event.seq];
-    const msg = (!event.truncated || full?.text !== undefined)
-      ? parseOwnedJson(full?.text ?? event.preview)?.message : undefined;
+    const displayed = event.truncated ? (full?.expanded ? full.text : undefined) : event.preview;
+    const msg = parseOwnedJson(displayed)?.message;
     return { event, full, msg, started: msg?.type === 'command_lifecycle' && msg.state === 'started' };
   });
   const seenStarts = new Set(messages.filter((message) => message.started).map(({ msg }) => msg.command_uuid));
@@ -548,7 +548,7 @@ function conversationRecords(data, older, fullText) {
       records.push({ ...record, text: event.text });
       continue;
     }
-    if (event.truncated && full?.text === undefined) {
+    if (event.truncated && !full?.expanded) {
       records.push({ ...record, text: collapsedEventText });
       continue;
     }

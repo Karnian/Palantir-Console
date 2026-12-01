@@ -964,6 +964,41 @@ test('round 4.2 full tool results redact embedded JSON, assignments and structur
   }
 });
 
+const escape = '\\';
+for (const [name, lines, masked] of [
+  ['entire Cookie and Set-Cookie headers', [
+    'Cookie: a=1; session=SECRET; sid=SECRET2',
+    'Set-Cookie: sid=SECRET3; Domain=private.example; HttpOnly',
+    'Accept: application/json',
+  ], ['Cookie: [REDACTED]', 'Set-Cookie: [REDACTED]', 'Accept: application/json']],
+  ['escaped quotes and unquoted assignment values', [
+    'PASSWORD="pa' + escape + '"ss word"',
+    "password: 'x" + escape + "'y'",
+    '{"private_key": "aa' + escape + '"bb cc", "mode":"read"}',
+    'APP_CREDENTIAL=part1;part2,part3 mode=read',
+  ], ['[REDACTED]', '[REDACTED]', '{"private_key": "[REDACTED]", "mode":"read"}',
+    '[REDACTED] mode=read']],
+]) {
+  test('round 5.1 full tool text masks ' + name, async (t) => {
+    const { work, local, remote, start } = setup(t);
+    const api = workApi(work);
+    const padding = '기록\r\n'.repeat(900);
+    for (const [project, host] of [['p1', local], ['p2', remote]]) {
+      const row = await start(project);
+      host.f.core.onEvent({ type: 'sdk_message', incarnation_id: row.incarnation_id, message: {
+        type: 'user', message: { content: [{ type: 'tool_result', content: padding + lines.join('\r\n') }] },
+      } });
+      const [event] = host.f.core.transcript(row.session_id).events;
+      assert.equal(event.truncated, true);
+      const response = await human(api.get(workBase + '/threads/thread/' + row.id + '/conversation/events/' + event.seq));
+      assert.equal(response.status, 200);
+      const report = JSON.parse(response.body.text).message.message.content[0].content;
+      assert.ok(report.startsWith(padding), project);
+      assert.deepEqual(report.slice(padding.length).split('\r\n'), masked, project);
+    }
+  });
+}
+
 test('B2 rejects a truncated event from another incarnation in the same Claude session', async () => {
   const { managerHostCall } = require('../services/managerWorkHost');
   const service = {

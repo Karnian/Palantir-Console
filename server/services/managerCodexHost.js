@@ -57,6 +57,8 @@ function createManagerCodexHost({
     if (turn?.state !== 'uncertain' || turn.resolved_at != null) throw error('invalid_stage');
     if (p.kind === 'ssh' && request.remoteStoppedConfirmed !== true) throw error('remote_confirmation_required');
     if (p.node === 'local') {
+      // PID identity only covers the spawned process. If CODEX_BIN points to a container
+      // launcher, the operator must verify that Codex itself has stopped before confirming.
       const status = turn.child_pid && turn.child_started_at
         ? identityProbe.check(turn.child_pid, turn.child_started_at) : 'query_failed';
       if (status === 'match') throw error('turn_maybe_running');

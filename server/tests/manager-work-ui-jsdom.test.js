@@ -423,7 +423,7 @@ test('F4 counts UTF-8 bytes and blocks over-limit follow-ups, including submit e
   assert.equal(writes, 1);
 });
 
-test('F5 fetches a truncated Claude event on demand and shows equal assistant and result text once', async (t) => {
+test('round 5.2 collapsing a Claude event restores the previously visible result and exact rendering', async (t) => {
   const report = '전문이 있는 Claude 보고서';
   const assistant = JSON.stringify({ message: { type: 'assistant', message: { content: [{ type: 'text', text: report }] } } });
   const result = JSON.stringify({ message: { type: 'result', result: report } });
@@ -442,11 +442,21 @@ test('F5 fetches a truncated Claude event on demand and shows equal assistant an
   e.detail();
   await tick();
   assert.equal(reads, 0);
+  const before = e.root.innerHTML;
+  assert.deepEqual([...e.root.querySelectorAll('.owned-message p')].map((node) => node.textContent),
+    ['긴 세션 기록 · 일부 생략', report, '별도 결과']);
   e.button('전문 보기').click();
   await tick();
   assert.equal(reads, 1);
   const messages = [...e.root.querySelectorAll('.owned-message p')].map((node) => node.textContent);
   assert.deepEqual(messages, [report, '별도 결과']);
+  e.button('전문 닫기').click();
+  await tick();
+  assert.equal(e.root.innerHTML, before);
+  e.button('전문 보기').click();
+  await tick();
+  assert.equal(reads, 1);
+  assert.deepEqual([...e.root.querySelectorAll('.owned-message p')].map((node) => node.textContent), messages);
 });
 
 test('F5 shows a non-truncated result that repeats the last Claude assistant report only once', async (t) => {
