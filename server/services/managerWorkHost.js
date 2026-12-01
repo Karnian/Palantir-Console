@@ -117,6 +117,7 @@ async function managerHostCall(service, request) {
           truncated: d.body_truncated,
           at: d.created_at,
           state: d.state,
+          message_uuid: d.message_uuid,
         })),
     };
   }

@@ -103,6 +103,7 @@ test('same folder on two devices starts and sends separate work, reports only th
   assert.equal((await work.inspect('thread', a.id)).work.summary, null);
   const history = await work.conversation('thread', b.id);
   assert.equal(JSON.parse(history.prompts[0].text), '독립 작업');
+  assert.equal(history.prompts[0].message_uuid, delivery.message_uuid);
 });
 test('review 5 a Claude unknown receipt exposes its timestamp and reconciles a late result', async (t) => {
   const { start, work, remote } = setup(t);

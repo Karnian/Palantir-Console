@@ -437,7 +437,10 @@ test('review 6 a Claude result matching the previous turn stays visible after a 
   const result = JSON.stringify({ message: { type: 'result', result: report } });
   const e = setup(t, async () => ({
     ...conversation,
-    prompts: [{ id: 'first', at: 1, text: '첫 작업' }, { id: 'second', at: 3, text: '두 번째 작업' }],
+    prompts: [
+      { id: 'first', at: 1, text: '첫 작업', state: 'completed' },
+      { id: 'second', at: 3, text: '두 번째 작업', state: 'completed' },
+    ],
     events: [
       { seq: 3, created_at: 5, preview: result },
       { seq: 2, created_at: 4, truncated: true },
@@ -449,6 +452,31 @@ test('review 6 a Claude result matching the previous turn stays visible after a 
   const messages = [...e.root.querySelectorAll('.owned-message p')].map((node) => node.textContent);
   assert.deepEqual(messages, ['첫 작업', report, '두 번째 작업', '긴 세션 기록 · 일부 생략', report]);
 });
+
+for (const state of ['queued', 'completed']) {
+  test('round 4.4 queued prompt timestamp does not break prior-turn deduplication (' + state + ')', async (t) => {
+    const report = '첫 작업 보고서';
+    const event = (seq, created_at, message) => ({ seq, created_at, preview: JSON.stringify({ message }) });
+    const e = setup(t, async () => ({
+      ...conversation,
+      prompts: [
+        { id: 'first', at: 1, text: '첫 작업', state: 'completed' },
+        { id: 'second', at: 3, text: '대기열의 작업', state, message_uuid: 'second-command' },
+      ],
+      events: [
+        ...(state === 'completed' ? [
+          event(3, 5, { type: 'command_lifecycle', state: 'started', command_uuid: 'second-command' }),
+        ] : []),
+        event(2, 4, { type: 'result', result: report }),
+        event(1, 2, { type: 'assistant', message: { content: [{ type: 'text', text: report }] } }),
+      ],
+    }));
+    e.detail();
+    await tick();
+    const messages = [...e.root.querySelectorAll('.owned-message p')].map((node) => node.textContent);
+    assert.deepEqual(messages, ['첫 작업', report, '대기열의 작업']);
+  });
+}
 
 test('review 7 full Claude events retain mixed tool input and tool result content', async (t) => {
   const longInput = 'a'.repeat(4500) + ' long-input-tail';

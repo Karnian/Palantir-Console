@@ -512,13 +512,24 @@ function conversationRecords(data, older, fullText) {
     at: prompt.at,
     role: 'user',
     text: parseOwnedJson(prompt.text) || prompt.text,
+    state: prompt.state,
+    messageUuid: prompt.message_uuid,
   })).sort((a, b) => a.at - b.at);
   const records = [...prompts];
   const events = [...older, ...(data?.events || [])];
   events.sort((a, b) => a.seq == null || b.seq == null ? a.created_at - b.created_at : a.seq - b.seq);
+  const messages = events.map((event) => {
+    const full = fullText[event.seq];
+    const msg = (!event.truncated || full?.text !== undefined)
+      ? parseOwnedJson(full?.text ?? event.preview)?.message : undefined;
+    return { event, full, msg, started: msg?.type === 'command_lifecycle' && msg.state === 'started' };
+  });
+  const seenStarts = new Set(messages.filter((message) => message.started).map(({ msg }) => msg.command_uuid));
+  const turnStarts = prompts.filter((prompt) =>
+    ['provider_observed', 'completed'].includes(prompt.state) && !seenStarts.has(prompt.messageUuid));
   let lastAssistant, promptIndex = 0;
-  for (const event of events) {
-    while (promptIndex < prompts.length && prompts[promptIndex].at <= event.created_at) {
+  for (const { event, full, msg, started } of messages) {
+    while (promptIndex < turnStarts.length && turnStarts[promptIndex].at <= event.created_at) {
       lastAssistant = undefined;
       promptIndex++;
     }
@@ -527,15 +538,13 @@ function conversationRecords(data, older, fullText) {
       records.push({ ...record, text: event.text });
       continue;
     }
-    const full = fullText[event.seq];
     if (event.truncated && full?.text === undefined) {
       records.push({ ...record, seq: event.seq, full, text: '긴 세션 기록 · 일부 생략' });
       continue;
     }
-    const msg = parseOwnedJson(full?.text ?? event.preview)?.message;
     const content = msg?.message?.content;
-    if (msg?.type === 'user' && !msg.parent_tool_use_id &&
-        (typeof content === 'string' || content?.some?.((block) => block.type === 'text')))
+    if (started || (msg?.type === 'user' && !msg.parent_tool_use_id &&
+        (typeof content === 'string' || content?.some?.((block) => block.type === 'text'))))
       lastAssistant = undefined;
     const assistant = msg?.type === 'assistant' && Array.isArray(content)
       ? content.filter((block) => block.type === 'text').map((block) => block.text).join('\n')
