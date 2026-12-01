@@ -505,15 +505,20 @@ export function ManagerInventory({ context, onOpen, onPrepare }) {
   </section>`;
 }
 function conversationRecords(data, older, fullText) {
-  const records = (data?.prompts || []).map((prompt) => ({
+  const prompts = (data?.prompts || []).map((prompt) => ({
     at: prompt.at,
     role: 'user',
     text: parseOwnedJson(prompt.text) || prompt.text,
-  }));
+  })).sort((a, b) => a.at - b.at);
+  const records = [...prompts];
   const events = [...older, ...(data?.events || [])];
   events.sort((a, b) => a.seq == null || b.seq == null ? a.created_at - b.created_at : a.seq - b.seq);
-  let lastAssistant;
+  let lastAssistant, promptIndex = 0;
   for (const event of events) {
+    while (promptIndex < prompts.length && prompts[promptIndex].at <= event.created_at) {
+      lastAssistant = undefined;
+      promptIndex++;
+    }
     const record = { at: event.created_at, role: event.role || 'assistant' };
     if (event.provider === 'codex') {
       records.push({ ...record, text: event.text });
@@ -526,10 +531,17 @@ function conversationRecords(data, older, fullText) {
     }
     const msg = parseOwnedJson(full?.text ?? event.preview)?.message;
     const content = msg?.message?.content;
+    if (msg?.type === 'user' && !msg.parent_tool_use_id &&
+        (typeof content === 'string' || content?.some?.((block) => block.type === 'text')))
+      lastAssistant = undefined;
     const assistant = msg?.type === 'assistant' && Array.isArray(content)
       ? content.filter((block) => block.type === 'text').map((block) => block.text).join('\n')
       : '';
-    if (msg?.type === 'result' && msg.result === lastAssistant) continue;
+    if (msg?.type === 'result') {
+      const duplicate = msg.result === lastAssistant;
+      lastAssistant = undefined;
+      if (duplicate) continue;
+    }
     const text = assistant || (msg?.type === 'result' ? msg.result : full?.text);
     if (text) records.push({ ...record, text });
     if (assistant) lastAssistant = assistant;

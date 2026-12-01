@@ -397,6 +397,25 @@ test('F5 shows a non-truncated result that repeats the last Claude assistant rep
   assert.equal([...e.root.querySelectorAll('.owned-message p')].filter((node) => node.textContent === report).length, 1);
 });
 
+test('review 6 a Claude result matching the previous turn stays visible after a new delivery', async (t) => {
+  const report = '완료';
+  const assistant = JSON.stringify({ message: { type: 'assistant', message: { content: [{ type: 'text', text: report }] } } });
+  const result = JSON.stringify({ message: { type: 'result', result: report } });
+  const e = setup(t, async () => ({
+    ...conversation,
+    prompts: [{ id: 'first', at: 1, text: '첫 작업' }, { id: 'second', at: 3, text: '두 번째 작업' }],
+    events: [
+      { seq: 3, created_at: 5, preview: result },
+      { seq: 2, created_at: 4, truncated: true },
+      { seq: 1, created_at: 2, preview: assistant },
+    ],
+  }));
+  e.detail();
+  await tick();
+  const messages = [...e.root.querySelectorAll('.owned-message p')].map((node) => node.textContent);
+  assert.deepEqual(messages, ['첫 작업', report, '두 번째 작업', '긴 세션 기록 · 일부 생략', report]);
+});
+
 function scheduledTimers(e) {
   const scheduled = new Map();
   const set = e.window.setTimeout.bind(e.window), clear = e.window.clearTimeout.bind(e.window);
