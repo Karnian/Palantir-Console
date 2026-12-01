@@ -76,7 +76,7 @@ function createFleetSnapshotRegistry(db) {
       (target.generation ? t.remoteNode === target.remoteNode && t.remotePathPrefix === target.remotePathPrefix
         : t.name === target.name));
   }
-  const publish = db.transaction((target, id, configured, install) => {
+  const publish = db.transaction((target, id, configured, fileExists, install) => {
     const latest = current(target, configured);
     if (!latest) return 'target_changed';
     if (latest.machineId && latest.machineId !== id) return 'machine_mismatch';
@@ -87,8 +87,9 @@ function createFleetSnapshotRegistry(db) {
     const claimedByConfig = !latest.pinned && !ownsPin &&
       configured.some(t => t.machineId === id && !isInactiveEndpoint(t));
     if (belongsToAnotherNode || claimedByConfig) return 'machine_conflict';
+    if (!prior && fileExists && !latest.pinned && latest.expectedId !== id) return 'machine_unlinked';
     pin.run(id, latest.generation);
-    install(ownsPin, latest.expectedId === id || latest.pinned);
+    install();
     return 'ok';
   });
   function labels() {

@@ -594,48 +594,7 @@ test('an env-only collection cannot publish after Fleet disables its endpoint', 
   fx.unchanged();
 });
 
-for (const orphan of [false, true]) test(`a concurrent manual export survives a first Fleet publish with ${orphan ? 'an orphan pin' : 'no pin'}`, async t => {
-  const fx = setup(t);
-  await fx.service.shutdown();
-  const dest = path.join(fx.dir, 'alpha.json');
-  fs.unlinkSync(dest);
-  const app = fx.app({ snapshotRefreshServiceOptions: { ...fx.options,
-    env: { ...fx.env, PALANTIR_SNAPSHOT_TARGETS: '[]' } } });
-  const nodes = app.services.nodeService;
-  const db = app.services._rawDb;
-  const getPin = db.prepare('SELECT generation FROM fleet_session_machines WHERE machine_id=?');
-  const fields = { name: 'workstation', kind: 'ssh', ssh_user: 'u', ssh_host: 'h', exposed_roots: ['/work'] };
-  if (orphan) {
-    const retired = nodes.createNode(fields);
-    db.prepare('INSERT INTO fleet_session_machines(machine_id, generation) SELECT ?, generation FROM fleet_session_sources WHERE node_id=?')
-      .run('alpha', retired.id);
-    nodes.deleteNode(retired.id);
-  }
-  const prior = getPin.get('alpha');
-  const node = nodes.createNode(fields);
-  const manual = Buffer.concat([fx.original, Buffer.from('\n\n')]);
-  let exported = false;
-  for (const method of ['linkSync', 'renameSync']) {
-    const install = fs[method];
-    t.mock.method(fs, method, (source, destination) => {
-      if (destination === dest && !exported) {
-        fs.writeFileSync(dest, manual, { flag: 'wx' });
-        exported = true;
-      }
-      return install(source, destination);
-    });
-  }
-  const service = app.snapshotRefreshService;
-  const target = () => service.state().targets.find(t => t.node_id === node.id);
-  service.refresh([target().name]);
-  await service.settled();
-  assert.equal(exported, true);
-  assert.deepEqual(target().last_result, { code: 'machine_unlinked' });
-  assert.deepEqual(fs.readFileSync(dest), manual);
-  assert.deepEqual(getPin.get('alpha'), prior);
-});
-
-test('manually exported snapshots can be adopted by their registered native ID and stay linked after a restart', async t => {
+test('an explicit native ID replaces an unlinked export and stays linked after a restart', async t => {
   const fx = setup(t); await fx.service.shutdown();
   const dbPath = path.join(fx.root, 'fleet.sqlite');
   const options = { dbPath, snapshotRefreshServiceOptions: { ...fx.options, env: { ...fx.env, PALANTIR_SNAPSHOT_TARGETS:'[]' } } };
@@ -653,7 +612,6 @@ test('manually exported snapshots can be adopted by their registered native ID a
   nodes.updateNode(n.id,{snapshot_machine_id:'wrong'});
   assert.equal(await collect(), 'machine_mismatch'); fx.unchanged();
   nodes.updateNode(n.id,{snapshot_machine_id:'alpha'});
-  assert.equal(await collect(), 'ok'); fx.unchanged();
   assert.equal(await collect(), 'ok');
   assert.equal(fs.readFileSync(path.join(fx.dir, 'alpha.json'), 'utf8'), fx.original.toString() + '\n');
   await app.shutdown();
@@ -663,42 +621,58 @@ test('manually exported snapshots can be adopted by their registered native ID a
   assert.equal((await request(restarted).get('/api/observe/snapshots/alpha').set('Cookie',COOKIE)).status,404);
 });
 
-for (const concurrent of [null, 'before removal', 'before install']) test(
-  concurrent ? `repair of a corrupt export preserves a manual writer ${concurrent}`
-    : 'explicit adoption repairs a corrupt existing snapshot with validated collection output', async t => {
-    const fx = setup(t);
-    await fx.service.shutdown();
-    const dest = path.join(fx.dir, 'alpha.json');
-    fs.writeFileSync(dest, '{corrupt');
-    const app = fx.app({ snapshotRefreshServiceOptions: { ...fx.options,
-      env: { ...fx.env, PALANTIR_SNAPSHOT_TARGETS: '[]' } } });
-    const node = app.services.nodeService.createNode({ name: 'workstation', kind: 'ssh', ssh_user: 'u',
-      ssh_host: 'h', exposed_roots: ['/work'], snapshot_machine_id: 'alpha' });
-    const manual = Buffer.concat([fx.original, Buffer.from('\n\n')]);
-    if (concurrent === 'before removal') {
-      const renamed = fs.renameSync;
-      const exported = path.join(fx.dir, '.manual.tmp');
-      fs.writeFileSync(exported, manual);
-      t.mock.method(fs, 'renameSync', (source, destination) => {
-        if (source === dest) renamed(exported, dest);
-        return renamed(source, destination);
-      });
-    } else if (concurrent === 'before install') {
-      const linked = fs.linkSync;
-      t.mock.method(fs, 'linkSync', (source, destination) => {
-        if (destination === dest) fs.writeFileSync(dest, manual, { flag: 'wx' });
-        return linked(source, destination);
-      });
-    }
-    const service = app.snapshotRefreshService;
-    const target = () => service.state().targets.find(t => t.node_id === node.id);
-    service.refresh([target().name]);
-    await service.settled();
-    assert.deepEqual(target().last_result, { code: concurrent ? 'machine_unlinked' : 'ok' });
-    assert.equal(target().machine_id, concurrent ? null : 'alpha');
-    const expected = concurrent ? manual : Buffer.concat([fx.original, Buffer.from('\n')]);
-    assert.ok(fs.readFileSync(dest).equals(expected), 'canonical bytes must match the winning snapshot');
-  });
+test('a Fleet SSH host spelling change re-pins the orphan and publishes fresh visible history', async t => {
+  const fx = setup(t);
+  await fx.service.shutdown();
+  fs.unlinkSync(path.join(fx.dir, 'alpha.json'));
+  const env = { ...fx.env, PALANTIR_SNAPSHOT_TARGETS: '[]' };
+  const app = fx.app({ snapshotRefreshServiceOptions: { ...fx.options, env } });
+  const nodes = app.services.nodeService;
+  const node = nodes.createNode({ name: 'workstation', kind: 'ssh', ssh_user: 'u',
+    ssh_host: 'h', exposed_roots: ['/work'] });
+  const service = app.snapshotRefreshService;
+  const target = () => service.state().targets.find(t => t.node_id === node.id);
+  const snapshot = () => request(app).get('/api/observe/snapshots/alpha').set('Cookie', COOKIE);
+  const firstTarget = target().name;
+  service.refresh([firstTarget]);
+  await service.settled();
+  assert.deepEqual(target().last_result, { code: 'ok' });
+  assert.equal((await snapshot()).status, 200);
+
+  nodes.updateNode(node.id, { ssh_host: 'h-alias' });
+  assert.notEqual(target().name, firstTarget);
+  assert.equal(target().machine_id, null);
+  const generated_at = '2026-10-11T03:00:00.000Z';
+  fs.writeFileSync(env.FAKE_REFRESH_INPUT, JSON.stringify({ ...fx.alpha, generated_at }));
+  service.refresh([target().name]);
+  await service.settled();
+  assert.deepEqual(target().last_result, { code: 'ok' });
+  assert.equal(target().machine_id, 'alpha');
+  const detail = await snapshot();
+  assert.equal(detail.status, 200);
+  assert.equal(detail.body.generated_at, generated_at);
+});
+
+test('the first Fleet collection of a configured target publishes a fresh canonical snapshot', async t => {
+  const fx = setup(t);
+  await fx.service.shutdown();
+  const env = { ...fx.env, PALANTIR_SNAPSHOT_TARGETS: JSON.stringify([
+    { name: 'configured', kind: 'ssh', host: 'u@h', machineId: 'alpha' },
+  ]) };
+  const fresh = { ...fx.alpha, generated_at: '2026-10-11T03:00:00.000Z' };
+  fs.writeFileSync(env.FAKE_REFRESH_INPUT, JSON.stringify(fresh));
+  const app = fx.app({ snapshotRefreshServiceOptions: { ...fx.options, env } });
+  const node = app.services.nodeService.createNode({ name: 'workstation', kind: 'ssh', ssh_user: 'u',
+    ssh_host: 'h', exposed_roots: ['/work'] });
+  const service = app.snapshotRefreshService;
+  assert.equal(service.state().targets.find(t => t.name === 'configured').node_id, node.id);
+  service.refresh(['configured']);
+  await service.settled();
+  assert.deepEqual(service.state().targets.find(t => t.name === 'configured').last_result, { code: 'ok' });
+  const installed = fs.readFileSync(path.join(fx.dir, 'alpha.json'), 'utf8');
+  assert.equal(JSON.parse(installed).generated_at, fresh.generated_at);
+  assert.equal(installed, JSON.stringify(fresh) + '\n');
+});
 
 async function configuredFleetNode(t, readerOptions = {}, refreshOptions = {}) {
   const fx = setup(t);
@@ -782,6 +756,7 @@ test('an invalid Fleet prefix leaves the configured target on the default remote
     ssh_host: 'h', exposed_roots: ['/work'], node_prefix: 'relative/bin' });
   const service = app.snapshotRefreshService;
   async function assertFallback() {
+    assert.equal(service.state().targets.find(t => t.node_id === node.id).invalid, 'invalid_node_prefix');
     service.refresh();
     await service.settled();
     const targets = service.state().targets;

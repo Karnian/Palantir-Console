@@ -3301,6 +3301,38 @@ for (const [kind, machine, targetName] of [['manual', 'alpha', null], ['configur
   });
 }
 
+for (const [code, validation] of [
+  ['invalid_node_prefix', { invalid: 'invalid_node_prefix' }],
+  ['invalid_connection', { last_result: { code: 'invalid_connection' } }],
+]) test(`a selected Fleet node with ${code} refreshes only its configured fallback`, async t => {
+  const env = setup(t), requests = [];
+  const { alpha } = fixture(t);
+  const status = { enabled: true, targets: [
+    { name: 'fleet-lab', node_id: 'lab', display_name: '작업실', machine_id: 'alpha', ...validation },
+    { name: 'configured', machine_id: 'alpha' },
+    { name: 'other', machine_id: 'beta' },
+  ] };
+  env.context.fetch = async (url, options = {}) => {
+    if (url.endsWith('/refresh')) requests.push(JSON.parse(options.body));
+    return response(status, url.endsWith('/refresh') ? 202 : 200);
+  };
+  env.render(env.h(env.context.SessionHubSidebar, { data: {
+    load: { entries: [{ machine_id: 'alpha', generated_at: alpha.generated_at }], snapshots: [alpha], failures: [], rev: REV },
+    cards: [], now: Date.parse(alpha.generated_at), reload() {},
+  } }), env.root);
+  await flushEffects(); await flushEffects();
+  env.root.querySelector('[aria-label="머신, 머신"]').click();
+  await flushEffects();
+  [...env.root.querySelectorAll('[role="option"]')].find(item => item.textContent === '작업실').click();
+  await flushEffects();
+  const button = env.root.querySelector('.session-hub-snapshot-line button');
+  assert.equal(button.disabled, false);
+  button.click();
+  await flushEffects();
+  assert.deepEqual(requests, [{ targets: ['configured'] }]);
+  assert.equal(button.title, 'configured 스냅샷 새로 만들기');
+});
+
 for (const [description, selection, device] of [
   ['files-only machine', { selectedMachine: 'alpha' }, { node_id: 'readonly', machine_id: 'alpha', reason: 'execution_disabled' }],
   ['execution-disabled node', { selectedNode: 'offline' }, { node_id: 'offline', machine_id: null, reason: 'execution_disabled' }],

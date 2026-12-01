@@ -13,8 +13,13 @@ export function SnapshotRefreshControls({ load, now, loading, reload, onStatus, 
   const oldest = times.filter(value => Number.isFinite(Date.parse(value)))
     .sort((a, b) => Date.parse(a) - Date.parse(b))[0];
   const scoped = !!(selectedNode || selectedMachine);
-  const target = scoped && refresh.status?.targets.find(t =>
+  const selectedTarget = scoped && refresh.status?.targets.find(t =>
     selectedNode ? t.node_id === selectedNode : t.machine_id === selectedMachine);
+  const selectedError = selectedTarget?.invalid || selectedTarget?.last_result?.code;
+  const fallback = selectedTarget?.node_id && selectedTarget.machine_id &&
+    (selectedError === 'invalid_node_prefix' || selectedError === 'invalid_connection') &&
+    refresh.status.targets.find(t => !t.node_id && !t.invalid && t.machine_id === selectedTarget.machine_id);
+  const target = fallback || selectedTarget;
   const inactive = scoped && refresh.status?.inactive_devices?.some(device =>
     (selectedNode && device.node_id === selectedNode) ||
     (selectedMachine && (device.machine_id === selectedMachine || 'fleet/' + device.node_id === selectedMachine)));
@@ -43,8 +48,8 @@ export function SnapshotRefreshControls({ load, now, loading, reload, onStatus, 
                 : target.last_result?.code === 'machine_conflict' ? '다른 수집 대상과 기기 ID 중복'
                 : target.last_result?.code === 'machine_unlinked' ? "기존 스냅샷이 이 기기에 연결되지 않음 — 기기 화면에서 '기존 스냅샷 연결'"
                 : target.last_result?.code === 'machine_mismatch' ? '등록한 기기 ID가 바뀜'
-                : target.last_result?.code === 'invalid_connection' ? 'SSH 연결 설정 확인'
-                : target.last_result?.code === 'invalid_node_prefix' ? 'Node 경로 접두사 설정 확인'
+                : target.invalid === 'invalid_connection' || target.last_result?.code === 'invalid_connection' ? 'SSH 연결 설정 확인'
+                : target.invalid === 'invalid_node_prefix' || target.last_result?.code === 'invalid_node_prefix' ? 'Node 경로 접두사 설정 확인'
                 : target.last_result ? '수집 실패' : '수집 전'}</p>`)}
             <button class="ghost" type="button" disabled=${loading} onClick=${reload}>스냅샷 새로고침</button>
           </div>
