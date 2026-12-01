@@ -30,12 +30,13 @@ function createSnapshotRefreshService(options = {}) {
     intervalMs = integer(env.PALANTIR_SNAPSHOT_REFRESH_MS, 300000, 0);
     timeoutMs = integer(env.PALANTIR_SNAPSHOT_TIMEOUT_MS, 120000, 1);
   } catch (err) {
-    code = err.code || 'snapshot_targets_invalid'; targets = [];
+    code = err.code || 'snapshot_targets_invalid';
     (options.warn || console.warn)(code);
   }
   const registry = options.registry;
   registry?.setConfiguredTargets(targets);
-  const configured = observe.on && !code;
+  const configValid = !code;
+  const configured = observe.on && configValid;
   let enabled = configured && (targets.length > 0 || !!registry);
   let releaseLock;
   if (enabled) {
@@ -52,7 +53,7 @@ function createSnapshotRefreshService(options = {}) {
   code ||= !observe.on ? 'observe_off' : !targets.length && !registry ? 'snapshot_targets_unset' : null;
   const makeEntry = target => ({ target, running: false, last_success_at: null, last_attempt_at: null,
     last_result: null, locked: false, task: null, run: null, failedPgid: null });
-  let entries = targets.map(makeEntry);
+  let entries = configValid ? targets.map(makeEntry) : [];
   const retired = new Set();
   let closed = false; let shutdownPromise; let timer;
   function reconcile() {
@@ -174,16 +175,31 @@ function createSnapshotRefreshService(options = {}) {
       if (fs.realpathSync(observe.root) !== observe.root) return { code: 'invalid_output' };
       const source = path.join(dir, `${machineId}.json`);
       const dest = path.join(observe.root, `${machineId}.json`);
-      const install = () => { fs.chmodSync(source, 0o600); fs.renameSync(source, dest); };
+      const install = replace => {
+        fs.chmodSync(source, 0o600);
+        if (replace) {
+          fs.renameSync(source, dest);
+          return;
+        }
+        try {
+          // Staging cleanup unlinks the source after the pin transaction completes.
+          fs.linkSync(source, dest);
+        } catch (err) {
+          if (err.code === 'EEXIST') throw fail('machine_unlinked');
+          throw err;
+        }
+      };
       if (target.generation)
         return { code: registry.publish(target, machineId, targets, fs.existsSync(dest), install) };
-      install();
+      if (registry && !registry.current(target, targets)) return { code: 'target_changed' };
+      install(true);
       return { code: 'ok' };
     } catch (err) {
       if (run.pgid) {
         try { await reap(run); } catch { entry.locked = true; return { code: 'reap_failed' }; }
       }
       if (err.code === 'reap_failed') { entry.locked = true; return { code: 'reap_failed' }; }
+      if (err.code === 'machine_unlinked') return { code: err.code };
       return { code: run.cancelled || (validating ? 'invalid_output' : 'failed'),
         ...(!run.cancelled && !validating ? { status_code: null } : {}) };
     } finally {

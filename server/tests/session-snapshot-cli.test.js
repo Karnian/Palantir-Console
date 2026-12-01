@@ -499,7 +499,7 @@ test('Fleet SSH ports are passed as SSH options, with invalid ports rejected bef
   }
 });
 
-test('remote Node PATH prefixes search each directory in order and then the remote PATH', async t => {
+test('remote Node PATH prefixes search each directory and the remote PATH without env', async t => {
   const f = fixture(t);
   const dirs = ['claude', 'node', 'default'].map(name => path.join(f.root, name));
   const [first, second, fallback] = dirs;
@@ -514,7 +514,7 @@ test('remote Node PATH prefixes search each directory in order and then the remo
   for (const dir of dirs) {
     const binary = path.join(dir, 'node');
     const probe = spawnSync('/bin/sh', ['-c', ssh.slice(4).join(' ')],
-      { env: { PATH: fallback + ':/usr/bin:/bin' }, encoding: 'utf8' });
+      { env: { PATH: fallback }, encoding: 'utf8' });
     assert.ifError(probe.error);
     assert.equal(probe.status, 0, probe.stderr);
     assert.equal(probe.stdout, binary + '\n--no-warnings\n-\n');

@@ -501,7 +501,6 @@ test('Fleet answer queries find Node in the second PATH prefix segment over fake
   const [first, second, defaultBin] = ['claude-bin', 'node-bin', 'default-bin'].map(name => path.join(fx.root, name));
   for (const dir of [first, second, defaultBin]) fs.mkdirSync(dir);
   fs.symlinkSync(process.execPath, path.join(second, 'node'));
-  fs.symlinkSync('/usr/bin/env', path.join(defaultBin, 'env'));
 
   // Execute the command recorded by fake SSH against an isolated remote PATH.
   const preload = path.join(fx.root, 'fake-remote-shell.cjs');
@@ -571,6 +570,62 @@ test('late collection from a replaced or deleted registration cannot publish', a
   assert.ok(!service.state().targets.some(t => t.node_id === n.id));
 });
 
+test('an env-only collection cannot publish after Fleet disables its endpoint', async t => {
+  const fx = setup(t);
+  await fx.service.shutdown();
+  const env = { ...fx.env, PALANTIR_SNAPSHOT_TARGETS: JSON.stringify([
+    { name: 'configured', kind: 'ssh', host: 'u@h', machineId: 'alpha' },
+  ]) };
+  let disabled;
+  const app = fx.app({ snapshotRefreshServiceOptions: { ...fx.options, env,
+    spawn(command, argv, options) {
+      const child = spawn(command, argv, options);
+      disabled = app.services.nodeService.createNode({ name: 'disabled', kind: 'ssh', ssh_user: 'u',
+        ssh_host: 'h', can_execute: 0, exposed_roots: ['/work'] });
+      return child;
+    },
+  } });
+  const service = app.snapshotRefreshService;
+  service.refresh(['configured']);
+  await service.settled();
+  // Restore availability so the retained result can be inspected without retiring the entry.
+  app.services.nodeService.deleteNode(disabled.id);
+  assert.deepEqual(service.state().targets.find(t => t.name === 'configured').last_result, { code: 'target_changed' });
+  fx.unchanged();
+});
+
+test('a concurrent manual export cannot be overwritten by a first Fleet publish', async t => {
+  const fx = setup(t);
+  await fx.service.shutdown();
+  const dest = path.join(fx.dir, 'alpha.json');
+  fs.unlinkSync(dest);
+  const app = fx.app({ snapshotRefreshServiceOptions: { ...fx.options,
+    env: { ...fx.env, PALANTIR_SNAPSHOT_TARGETS: '[]' } } });
+  const node = app.services.nodeService.createNode({ name: 'workstation', kind: 'ssh', ssh_user: 'u',
+    ssh_host: 'h', exposed_roots: ['/work'] });
+  const manual = Buffer.concat([fx.original, Buffer.from('\n\n')]);
+  let exported = false;
+  for (const method of ['linkSync', 'renameSync']) {
+    const install = fs[method];
+    t.mock.method(fs, method, (source, destination) => {
+      if (destination === dest && !exported) {
+        fs.writeFileSync(dest, manual, { flag: 'wx' });
+        exported = true;
+      }
+      return install(source, destination);
+    });
+  }
+  const service = app.snapshotRefreshService;
+  const target = () => service.state().targets.find(t => t.node_id === node.id);
+  service.refresh([target().name]);
+  await service.settled();
+  assert.equal(exported, true);
+  assert.deepEqual(target().last_result, { code: 'machine_unlinked' });
+  assert.deepEqual(fs.readFileSync(dest), manual);
+  assert.equal(app.services._rawDb.prepare('SELECT 1 FROM fleet_session_machines WHERE machine_id=?').get('alpha'),
+    undefined);
+});
+
 test('manually exported snapshots can be adopted by their registered native ID and stay linked after a restart', async t => {
   const fx = setup(t); await fx.service.shutdown();
   const dbPath = path.join(fx.root, 'fleet.sqlite');
@@ -589,7 +644,9 @@ test('manually exported snapshots can be adopted by their registered native ID a
   nodes.updateNode(n.id,{snapshot_machine_id:'wrong'});
   assert.equal(await collect(), 'machine_mismatch'); fx.unchanged();
   nodes.updateNode(n.id,{snapshot_machine_id:'alpha'});
+  assert.equal(await collect(), 'ok'); fx.unchanged();
   assert.equal(await collect(), 'ok');
+  assert.equal(fs.readFileSync(path.join(fx.dir, 'alpha.json'), 'utf8'), fx.original.toString() + '\n');
   await app.shutdown();
   const restarted = fx.app(options);
   assert.equal(restarted.snapshotRefreshService.state().targets.find(t => t.node_id === n.id).machine_id, 'alpha');
@@ -597,14 +654,14 @@ test('manually exported snapshots can be adopted by their registered native ID a
   assert.equal((await request(restarted).get('/api/observe/snapshots/alpha').set('Cookie',COOKIE)).status,404);
 });
 
-async function configuredFleetNode(t) {
+async function configuredFleetNode(t, readerOptions = {}) {
   const fx = setup(t);
   await fx.service.shutdown();
   const dbPath = path.join(fx.root, 'fleet.sqlite');
-  const startApp = host => fx.app({ dbPath, snapshotRefreshServiceOptions: { ...fx.options,
+  const startApp = (host, envOverrides = {}) => fx.app({ dbPath, snapshotRefreshServiceOptions: { ...fx.options,
     env: { ...fx.env, PALANTIR_SNAPSHOT_TARGETS: JSON.stringify([
-      { name: 'codev2', kind: 'ssh', host, machineId: 'alpha' },
-    ]) },
+      { name: 'codev2', kind: 'ssh', host, machineId: 'alpha', ...readerOptions },
+    ]), ...envOverrides },
   } });
   const app = startApp('codev@h2');
   app.services.nodeService.updateNode('local', { can_execute: 0, files_only: 1 });
@@ -651,8 +708,10 @@ test('configured snapshot collection and history survive deletion of the matchin
   assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, 2);
 });
 
-test('a live Fleet owner keeps collecting exactly once after the configured SSH host changes', async t => {
-  const { app, node, startApp, log } = await configuredFleetNode(t);
+test('a live Fleet owner collects once with configured reader options after the SSH host changes', async t => {
+  const { app, node, startApp, log } = await configuredFleetNode(t, {
+    remoteNode: '/opt/node/bin/node', orcaBin: '/opt/orca/bin/orca', label: 'reader-label',
+  });
   await app.shutdown();
   const restarted = startApp('codev2');
   const service = restarted.snapshotRefreshService;
@@ -661,8 +720,62 @@ test('a live Fleet owner keeps collecting exactly once after the configured SSH 
   await service.settled();
   assert.equal(service.state().targets[0].last_result.code, 'ok');
   const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
-  assert.deepEqual(calls.map(call => call.args.slice(0, 3)),
-    [['remote', '--host', 'codev@h2'], ['remote', '--host', 'codev@h2']]);
+  const readerArgs = args => args.filter((arg, i) => arg !== '--out-dir' && args[i - 1] !== '--out-dir');
+  const expected = ['remote', '--host', 'codev@h2', '--remote-node', '/opt/node/bin/node',
+    'snapshot', '--label', 'reader-label', '--orca-bin', '/opt/orca/bin/orca'];
+  assert.deepEqual(calls.map(call => readerArgs(call.args)), [expected, expected]);
+
+  await restarted.shutdown();
+  const withPrefix = startApp('codev2', { PALANTIR_SNAPSHOT_TARGETS: JSON.stringify([
+    { name: 'codev2', kind: 'ssh', host: 'codev2', machineId: 'alpha', orca: true, label: 'reader-label' },
+  ]) });
+  withPrefix.services.nodeService.updateNode(node.id, { node_prefix: '/opt/tools:/opt/node/bin' });
+  const prefixService = withPrefix.snapshotRefreshService;
+  prefixService.refresh();
+  await prefixService.settled();
+  assert.equal(prefixService.state().targets[0].last_result.code, 'ok');
+  const last = JSON.parse(fs.readFileSync(log, 'utf8').trim().split('\n').at(-1));
+  assert.deepEqual(readerArgs(last.args), ['remote', '--host', 'codev@h2', '--remote-path-prefix', '/opt/tools:/opt/node/bin',
+    'snapshot', '--label', 'reader-label', '--orca']);
+});
+
+test('an invalid refresh interval leaves configured history visible after its Fleet pin is orphaned', async t => {
+  const { app, node, startApp } = await configuredFleetNode(t);
+  app.services.nodeService.deleteNode(node.id);
+  await app.shutdown();
+  const restarted = startApp('codev@h2', { PALANTIR_SNAPSHOT_REFRESH_MS: 'invalid' });
+  const { enabled, code } = restarted.snapshotRefreshService.state();
+  assert.deepEqual({ enabled, code }, { enabled: false, code: 'snapshot_refresh_config_invalid' });
+  assert.equal((await request(restarted).get('/api/observe/snapshots/alpha').set('Cookie', COOKIE)).status, 200);
+});
+
+test('a configured Node binary overrides an invalid Fleet prefix for snapshots and answers', async t => {
+  const fx = setup(t);
+  await fx.service.shutdown();
+  const answerLog = path.join(fx.root, 'answers.log');
+  const env = { ...fx.env, FAKE_ANSWER_LOG: answerLog, PALANTIR_SNAPSHOT_TARGETS: JSON.stringify([
+    { name: 'configured', kind: 'ssh', host: 'u@h', machineId: 'alpha', remoteNode: '/opt/node/bin/node' },
+  ]) };
+  const app = fx.app({ snapshotRefreshServiceOptions: { ...fx.options, env },
+    answerQueryServiceOptions: { env, scriptPath: path.join(path.dirname(SCRIPT), 'fake-answer-cli.cjs') } });
+  const node = app.services.nodeService.createNode({ name: 'workstation', kind: 'ssh', ssh_user: 'u', ssh_host: 'h',
+    exposed_roots: ['/work'], node_prefix: 'relative/bin' });
+  const service = app.snapshotRefreshService;
+  service.refresh(['configured']);
+  await service.settled();
+  assert.deepEqual(service.state().targets.find(t => t.node_id === node.id).last_result, { code: 'ok' });
+  const { body } = await request(app).get('/api/observe/snapshots').set('Cookie', COOKIE);
+  const record = body.snapshots.find(item => item.machine_id === 'alpha');
+  const instruction = fx.alpha.instructions[0];
+  const answer = await request(app).get('/api/observe/answers?' + new URLSearchParams({
+    machine: 'alpha', key: instruction.session_key, instruction: instruction.id, rev: record.sha256,
+  })).set('Cookie', COOKIE);
+  assert.equal(answer.body.status, 'final');
+  for (const log of [fx.log, answerLog]) {
+    const { args } = JSON.parse(fs.readFileSync(log, 'utf8').trim());
+    assert.deepEqual(args.slice(0, 5), ['remote', '--host', 'u@h', '--remote-node', '/opt/node/bin/node']);
+    assert.equal(args.includes('--remote-path-prefix'), false);
+  }
 });
 
 test('Fleet collection forwards all Node PATH prefixes and reports invalid prefixes separately', async t => {

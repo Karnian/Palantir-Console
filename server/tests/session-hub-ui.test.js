@@ -3267,9 +3267,12 @@ test('a newly registered machine can be selected and collected before its first 
   assert.equal(env.root.querySelector('a[href="#resources/nodes"]').textContent, '기기 등록·관리');
 });
 
-for (const loaded of [false, true]) {
-  test(`a manually exported machine refreshes all targets ${loaded ? 'after' : 'before'} status loads`, async t => {
+for (const [kind, machine, targetName] of [['manual', 'alpha', null], ['configured', 'beta', 'codev2']]) {
+  test(`a selected ${kind} machine waits for refresh status and uses the available target scope`, async t => {
     const env = setup(t), statusRequest = deferred(), requests = [];
+    const { alpha, beta } = fixture(t);
+    const snapshots = [alpha, beta];
+    const entries = snapshots.map(snapshot => ({ machine_id: snapshot.machine.id, generated_at: snapshot.generated_at }));
     const status = { enabled: true, targets: [{ name: 'codev2', machine_id: 'beta' }] };
     env.context.fetch = async (url, options = {}) => {
       if (url.endsWith('/refresh')) {
@@ -3279,19 +3282,22 @@ for (const loaded of [false, true]) {
       return statusRequest.promise;
     };
     env.render(env.h(env.context.SnapshotRefreshControls, {
-      load: { entries: [], snapshots: [] }, selectedMachine: 'alpha',
+      load: { entries, snapshots }, selectedMachine: machine, now: Date.parse(alpha.generated_at),
     }), env.root);
     await flushEffects();
-    if (loaded) {
-      statusRequest.resolve(response(status));
-      await flushEffects();
-    }
-    const button = env.root.querySelector('[aria-label="새로 만들기"]');
-    assert.equal(button.disabled, false);
+    const button = env.root.querySelector('.session-hub-snapshot-line button');
+    assert.equal(button.disabled, true);
     button.click();
     await flushEffects();
-    assert.deepEqual(requests, [{}]);
+    assert.deepEqual(requests, []);
     statusRequest.resolve(response(status));
+    await flushEffects();
+    assert.equal(button.disabled, false);
+    assert.equal(button.title, targetName ? targetName + ' 스냅샷 새로 만들기' : '전체 스냅샷 새로 만들기');
+    assert.equal(button.getAttribute('aria-label'), targetName ? '새로 만들기' : '전체 스냅샷 새로 만들기');
+    button.click();
+    await flushEffects();
+    assert.deepEqual(requests, [targetName ? { targets: [targetName] } : {}]);
   });
 }
 

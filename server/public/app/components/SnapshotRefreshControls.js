@@ -15,14 +15,18 @@ export function SnapshotRefreshControls({ load, now, loading, reload, onStatus, 
   const scoped = !!(selectedNode || selectedMachine);
   const target = scoped && refresh.status?.targets.find(t =>
     selectedNode ? t.node_id === selectedNode : t.machine_id === selectedMachine);
-  const label = refresh.busy ? '수집 중…' : '새로 만들기';
+  const refreshAll = scoped && refresh.status && !target;
+  const actionLabel = refreshAll ? '전체 스냅샷 새로 만들기' : '새로 만들기';
+  const title = target ? (target.display_name || target.name) + ' 스냅샷 새로 만들기'
+    : refreshAll ? actionLabel : '스냅샷 새로 만들기';
+  const label = refresh.busy ? '수집 중…' : actionLabel;
   const icon = refresh.busy ? '⋯' : '⟳';
   return html`<${Fragment}>
       <div class="session-hub-snapshot-line">
         <span>스냅샷 <${SnapshotTime} value=${oldest} now=${now} relativeOnly=${true} /></span>
-        <button class=${compact ? 'ghost session-hub-icon' : 'ghost'} type="button" aria-label="새로 만들기"
-          title=${target ? (target.display_name || target.name) + ' 스냅샷 새로 만들기' : '스냅샷 새로 만들기'}
-          disabled=${refresh.busy || refresh.status?.enabled === false}
+        <button class=${compact ? 'ghost session-hub-icon' : 'ghost'} type="button" aria-label=${actionLabel}
+          title=${title}
+          disabled=${refresh.busy || refresh.status?.enabled === false || (scoped && !refresh.status)}
           onClick=${() => refresh.refresh(target ? [target.name] : undefined)}>${compact ? icon : label}</button>
         <details class="session-hub-snapshot-details">
           <summary aria-label="스냅샷 상세">상세</summary>

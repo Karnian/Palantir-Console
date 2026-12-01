@@ -97,7 +97,7 @@ export function runExecutor({ target, bundle, sshBin = 'ssh', env = process.env,
   const command = target.kind === 'local' ? process.execPath : resolveExecutable(sshBin, env);
   const prefix = target.remotePathPrefix;
   if (prefix !== undefined && !validSnapshotPathPrefix(prefix)) throw new Error('request_invalid');
-  const remoteNode = prefix ? `exec env PATH='${prefix}':"$PATH" node` : target.remoteNode || 'node';
+  const remoteNode = prefix ? `PATH='${prefix}':"$PATH" exec node` : target.remoteNode || 'node';
   const args = target.kind === 'local' ? ['--no-warnings', '-']
     : ['-o', 'BatchMode=yes', ...(target.port ? ['-p', String(target.port)] : []), '--', target.host, remoteNode, '--no-warnings', '-'];
   spawnGuard.assertSpawnAllowed({ command, source: 'session-snapshot:executor' });

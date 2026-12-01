@@ -45,12 +45,14 @@ function createFleetSnapshotRegistry(db) {
         (!owners.get(t.machineId) || owners.get(t.machineId) === n.id) &&
         (!n.machine_id || n.machine_id === t.machineId) && (!n.snapshot_machine_id || n.snapshot_machine_id === t.machineId));
       if (legacy) used.add(legacy);
-      const prefix = remote ? n.node_prefix ?? undefined : undefined;
-      const invalid = prefix !== undefined && !validSnapshotPathPrefix(prefix) ? 'invalid_node_prefix'
+      const settings = legacy || configured.find(t => t.machineId === n.machine_id);
+      const remoteNode = remote ? settings?.remoteNode : undefined;
+      const remotePathPrefix = remote && !remoteNode ? n.node_prefix ?? undefined : undefined;
+      const invalid = remotePathPrefix !== undefined && !validSnapshotPathPrefix(remotePathPrefix) ? 'invalid_node_prefix'
         : remote && !validSnapshotHost(host) ? 'invalid_connection' : undefined;
-      const remotePathPrefix = legacy?.remoteNode ? undefined : prefix;
-      targets.push({ ...legacy, name: legacy?.name || 'fleet-' + n.generation, pinned: !!legacy, generation: n.generation, node: n.id,
-        displayName: displayName(n), kind: n.kind, host, port, remotePathPrefix,
+      targets.push({ name: legacy?.name || 'fleet-' + n.generation, pinned: !!legacy, generation: n.generation, node: n.id,
+        displayName: displayName(n), kind: n.kind, host, port, remoteNode, remotePathPrefix,
+        label: settings?.label, orcaBin: settings?.orcaBin, orca: settings?.orca,
         expectedId: n.snapshot_machine_id, machineId: n.machine_id || legacy?.machineId || null, invalid });
     }
     const blocked = inactive.all();
@@ -58,9 +60,10 @@ function createFleetSnapshotRegistry(db) {
       !blocked.some(n => sameEndpoint(t, n)))];
   }
   function current(target, configured) {
-    return list(configured).find(t => t.generation === target.generation && t.host === target.host &&
-      t.remoteNode === target.remoteNode && t.remotePathPrefix === target.remotePathPrefix &&
-      t.port === target.port && !t.invalid);
+    return list(configured).find(t => !t.invalid && t.generation === target.generation &&
+      t.kind === target.kind && t.host === target.host && (t.port || 22) === (target.port || 22) &&
+      (target.generation ? t.remoteNode === target.remoteNode && t.remotePathPrefix === target.remotePathPrefix
+        : t.name === target.name));
   }
   const publish = db.transaction((target, id, configured, fileExists, install) => {
     const latest = current(target, configured);
@@ -75,7 +78,8 @@ function createFleetSnapshotRegistry(db) {
     if (belongsToAnotherNode || claimedByConfig) return 'machine_conflict';
     if (unclaimedFile && !latest.pinned) return 'machine_unlinked';
     pin.run(id, latest.generation);
-    install();
+    // An explicitly linked, existing export is adopted in place on the first collection.
+    if (prior || !fileExists) install(Boolean(prior));
     return 'ok';
   });
   function labels() {

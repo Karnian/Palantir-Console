@@ -26,7 +26,7 @@ function createAnswerQueryService(options = {}) {
   async function execute(machineId, expectedTarget, target, run) {
     let remoteUncertain = true;
     try {
-      const current = () => !target.generation || options.registry.current(target, targets)?.machineId === machineId;
+      const current = () => !options.registry || options.registry.current(target, targets)?.machineId === machineId;
       if (!current()) return status('unavailable', 'exec_failed');
       const cli = prepareSnapshotCli({ ...options, env, source: 'answer-query:cli' });
       const argv = target.kind === 'ssh' ? ['remote', '--host', target.host] : [];
