@@ -1,0 +1,226 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const net = require('node:net');
+const { setTimeout: delay } = require('node:timers/promises');
+const { EventEmitter } = require('node:events');
+const { ensureHost, hostEnvironment, EXPECTED_PROTOCOL_GENERATION } = require('../sessionHost/launcher');
+const { PROTOCOL_GENERATION } = require('../sessionHost/protocol');
+const hostProcess = require('../sessionHost/hostProcess');
+const { main } = require('../sessionHost/main');
+const { createFakeAdapter } = require('../sessionHost/fakeAdapter');
+const { createFakeIdentityProbe } = require('../sessionHost/identity');
+const { createOwnedSessionService, resolveSessionHostRuntimeDir } = require('../services/ownedSessionService');
+const { poll } = require('./helpers/session-host-process');
+
+function setEnv(t, key, value) {
+  const old = process.env[key];
+  t.after(() => {
+    if (old === undefined) delete process.env[key];
+    else process.env[key] = old;
+  });
+  if (value === undefined) delete process.env[key];
+  else process.env[key] = value;
+}
+
+function runtime(t) {
+  const runtimeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sh1-unit-')));
+  t.after(() => fs.rmSync(runtimeDir, { recursive: true, force: true }));
+  return runtimeDir;
+}
+
+function fakeHost(options) {
+  const identityProbe = createFakeIdentityProbe();
+  return hostProcess.startHost({ ...options, identityProbe, adapter: createFakeAdapter({ identityProbe }) });
+}
+
+test('runtime directory keeps both defaults and validates the environment override', async t => {
+  const name = 'PALANTIR_SESSION_HOST_RUNTIME_DIR';
+  setEnv(t, name, undefined);
+  const peerDefault = path.join(__dirname, '../../runtime/session-host');
+  let selected;
+  const createClient = ({ runtimeDir }) => { selected = runtimeDir; return { close() {} }; };
+
+  await createOwnedSessionService({ createClient }).shutdown();
+  assert.equal(selected, path.resolve(process.cwd(), 'runtime', 'session-host'));
+  assert.equal(resolveSessionHostRuntimeDir(peerDefault), peerDefault);
+
+  const override = path.join(os.tmpdir(), 'shared SH1 한글');
+  process.env[name] = override;
+  await createOwnedSessionService({ createClient }).shutdown();
+  assert.equal(selected, override);
+  assert.equal(resolveSessionHostRuntimeDir(peerDefault), override);
+
+  for (const invalid of ['', 'relative/host', './host', '/host\n', '/host\tname', '/host\x7f', '/host\u0085']) {
+    process.env[name] = invalid;
+    assert.throws(() => createOwnedSessionService({ createClient }), { code: 'invalid_session_host_runtime_dir' });
+    assert.throws(() => resolveSessionHostRuntimeDir(peerDefault), { code: 'invalid_session_host_runtime_dir' });
+  }
+});
+
+test('unit mode starts through guarded systemctl and retries until an authenticated hello', async t => {
+  const runtimeDir = runtime(t);
+  const unit = 'palantir-session-host@ocr2.service';
+  setEnv(t, 'PALANTIR_SESSION_HOST_UNIT', unit);
+  const calls = [];
+  const timeoutMs = 1000;
+  let host;
+  t.after(async () => { await host?.stop(); });
+  const options = { runtimeDir, timeoutMs,
+    assertSpawnAllowed: ({ command }) => calls.push(['guard', command]),
+    execFile(command, argv, options, done) {
+      calls.push(['exec', command, argv, options]);
+      done(null);
+    },
+    spawn: () => assert.fail('unit mode spawned a host'),
+  };
+  const readFile = fs.promises.readFile;
+  let readsAfterStart = 0;
+  t.mock.method(fs.promises, 'readFile', async (file, ...args) => {
+    if (file === path.join(runtimeDir, 'capability') && calls.length && ++readsAfterStart === 2) {
+      host = await fakeHost({ runtimeDir, noIdleExit: true });
+    }
+    return readFile(file, ...args);
+  });
+
+  const client = await ensureHost(options);
+  t.after(() => client.close());
+  assert.deepEqual(calls.map(call => call.slice(0, 3)), [['guard', 'systemctl'], ['exec', 'systemctl', ['--user', 'start', unit]]]);
+  const execOptions = calls[1][3];
+  assert.equal(execOptions.shell, false);
+  assert.ok(execOptions.timeout > 0 && execOptions.timeout <= timeoutMs);
+  assert.equal(client.hostBootId, host.hostBootId);
+  assert.equal(PROTOCOL_GENERATION, 1);
+  assert.equal(EXPECTED_PROTOCOL_GENERATION, PROTOCOL_GENERATION);
+  assert.equal(client.hostProtocolGeneration, PROTOCOL_GENERATION);
+
+  setEnv(t, 'PALANTIR_SESSION_HOST_RUNTIME_DIR', runtimeDir);
+  const service = createOwnedSessionService();
+  t.after(() => service.shutdown());
+  assert.equal((await service.list()).host_protocol_generation, PROTOCOL_GENERATION);
+  assert.equal((await service.reconnect()).host_protocol_generation, PROTOCOL_GENERATION);
+  const reconnected = await ensureHost(options);
+  reconnected.close();
+  assert.equal(calls.length, 2);
+});
+
+test('systemctl failures and a missing handshake use the existing start timeout', async t => {
+  const runtimeDir = runtime(t);
+  setEnv(t, 'PALANTIR_SESSION_HOST_UNIT', 'palantir-session-host.service');
+  let calls = 0;
+  const options = { runtimeDir, timeoutMs: 100, assertSpawnAllowed() {},
+    spawn: () => assert.fail('unit mode fell back to detached spawn') };
+  for (const error of [new Error('systemctl failed'), null]) {
+    await assert.rejects(ensureHost({ ...options, execFile(_command, _argv, _options, done) {
+      calls++;
+      done(error);
+    } }), { message: 'host_start_timeout' });
+  }
+  assert.equal(calls, 2);
+});
+
+test('invalid unit names fail before either process runner is called', async t => {
+  const runtimeDir = runtime(t);
+  const name = 'PALANTIR_SESSION_HOST_UNIT';
+  setEnv(t, name, undefined);
+  const forbidden = () => assert.fail('invalid unit reached a process runner');
+  for (const invalid of ['', 'host', '/host.service', 'host.service\n', 'host;id.service', 'two units.service']) {
+    process.env[name] = invalid;
+    await assert.rejects(ensureHost({ runtimeDir, execFile: forbidden, spawn: forbidden, assertSpawnAllowed: forbidden }),
+      { code: 'invalid_session_host_unit' });
+  }
+});
+
+test('unset unit preserves the detached Node launch', async t => {
+  const runtimeDir = runtime(t);
+  setEnv(t, 'PALANTIR_SESSION_HOST_UNIT', undefined);
+  let starting;
+  t.after(async () => { await (await starting)?.stop(); });
+  let unrefs = 0;
+  const entry = '/fixture/host.js';
+  const client = await ensureHost({ runtimeDir, entry,
+    execFile: () => assert.fail('detached mode called systemctl'),
+    spawn(command, argv, options) {
+      assert.equal(command, process.execPath);
+      assert.deepEqual(argv, [entry, '--runtime-dir', fs.realpathSync(runtimeDir)]);
+      assert.deepEqual(options, { detached: true, stdio: 'ignore', env: hostEnvironment() });
+      starting = fakeHost({ runtimeDir });
+      const child = new EventEmitter();
+      child.unref = () => { unrefs++; };
+      return child;
+    },
+  });
+  t.after(() => client.close());
+  const host = await starting;
+  assert.equal(unrefs, 1);
+  assert.equal(client.hostBootId, host.hostBootId);
+});
+
+test('a different or missing protocol generation still permits a handshake', async t => {
+  const runtimeDir = runtime(t);
+  const capability = 'fixture-capability';
+  fs.writeFileSync(path.join(runtimeDir, 'capability'), capability);
+  let generation = EXPECTED_PROTOCOL_GENERATION + 1;
+  const server = net.createServer(socket => socket.once('data', line => {
+    assert.deepEqual(JSON.parse(line), { type: 'hello', capability });
+    socket.write(JSON.stringify({ type: 'hello', host_boot_id: 'fixture', protocol_generation: generation }) + '\n');
+  }));
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(path.join(runtimeDir, 'host.sock'), resolve);
+  });
+  const services = [];
+  t.after(async () => {
+    for (const service of services) await service.shutdown();
+    await new Promise(resolve => server.close(resolve));
+  });
+
+  for (const expected of [generation, undefined]) {
+    generation = expected;
+    const service = createOwnedSessionService({ runtimeDir });
+    services.push(service);
+    assert.deepEqual(await service.reconnect(), { host: 'running', host_boot_id: 'fixture',
+      ...(expected === undefined ? {} : { host_protocol_generation: expected }) });
+  }
+});
+
+test('--no-idle-exit leaves the socket and core ticks running past idleMs', async t => {
+  const startHost = hostProcess.startHost;
+  const idleMs = 20;
+  let ticks = 0;
+  t.mock.method(hostProcess, 'startHost', options => {
+    const identityProbe = createFakeIdentityProbe();
+    return startHost({ ...options, identityProbe, adapter: createFakeAdapter({ identityProbe }), idleMs,
+      faults: { hit(point) { if (point === 'db_write') ticks++; } } });
+  });
+
+  const regular = await main(['--runtime-dir', runtime(t)]);
+  t.after(() => regular.stop());
+  assert.equal(fs.existsSync(regular.address), true);
+  await poll(() => !fs.existsSync(regular.address));
+
+  const persistent = await main(['--runtime-dir', runtime(t), '--no-idle-exit']);
+  t.after(() => persistent.stop());
+  const initialTicks = ticks;
+  await delay(idleMs * 4);
+  assert.ok(ticks > initialTicks, 'core.tick stopped');
+  const socket = net.createConnection(persistent.address);
+  try {
+    await new Promise((resolve, reject) => { socket.once('connect', resolve); socket.once('error', reject); });
+  } finally { socket.destroy(); }
+});
+
+test('unit template uses an empty environment and the fixed SH1 entry point', () => {
+  const unit = fs.readFileSync(path.join(__dirname, '../../deploy/systemd/palantir-session-host.service.in'), 'utf8');
+  const lines = unit.split('\n');
+  assert.ok(lines.includes('ExecStart=/usr/bin/env -i HOME=@HOME@ PATH=@PATH@ LANG=C.UTF-8 USER=@USER@ TMPDIR=@TMPDIR@ ' +
+    '@NODE@ @SH1_ROOT@/server/sessionHost/main.js --runtime-dir @RUNTIME_DIR@ --no-idle-exit'));
+  assert.doesNotMatch(unit, /EnvironmentFile|PALANTIR_TOKEN/);
+  for (const directive of ['KillMode=mixed', 'TimeoutStopSec=60', 'Restart=on-failure', 'UMask=0077']) {
+    assert.ok(lines.includes(directive), directive);
+  }
+});
