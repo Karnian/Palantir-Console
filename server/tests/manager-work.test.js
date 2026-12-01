@@ -126,6 +126,22 @@ test('review 5 a Claude unknown receipt exposes its timestamp and reconciles a l
   assert.equal(late.summary, '결과 도착');
 });
 
+test('round 4.3 late results reconcile a Claude delivery left unknown by child exit', async () => {
+  const request = { directory: cwd, op: 'lookup', key: 'prompt-key' };
+  for (const isError of [false, true]) {
+    const delivery = {
+      state: 'unknown', outcome: 'outcome_unknown', reason: 'child_exit',
+      result_json: JSON.stringify({ is_error: isError, result_preview: 'done' }),
+    };
+    const lookup = async () => ({ host: 'running', result: delivery });
+    const receipt = await managerHostCall({ lookup }, request);
+    assert.equal(receipt.outcome, isError ? 'errored' : 'completed');
+    assert.equal(receipt.summary, 'done');
+    delivery.tainted = true;
+    assert.equal((await managerHostCall({ lookup }, request)).outcome, 'outcome_unknown');
+  }
+});
+
 test('unknown transport acceptance reconciles by key even after a retry, never submits on read', async (t) => {
   const { peer, work, remote, propose, start } = setup(t);
   const parent = await start('p2');

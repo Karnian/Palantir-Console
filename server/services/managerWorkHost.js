@@ -13,7 +13,6 @@ function receipt(row) {
       const result = JSON.parse(row.result_json);
       summary = result.result_preview || null;
       if (
-        row.state === 'completed' &&
         outcome === 'outcome_unknown' &&
         typeof result.is_error === 'boolean'
       ) {
