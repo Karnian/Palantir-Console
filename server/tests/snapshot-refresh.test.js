@@ -594,15 +594,25 @@ test('an env-only collection cannot publish after Fleet disables its endpoint', 
   fx.unchanged();
 });
 
-test('a concurrent manual export cannot be overwritten by a first Fleet publish', async t => {
+for (const orphan of [false, true]) test(`a concurrent manual export survives a first Fleet publish with ${orphan ? 'an orphan pin' : 'no pin'}`, async t => {
   const fx = setup(t);
   await fx.service.shutdown();
   const dest = path.join(fx.dir, 'alpha.json');
   fs.unlinkSync(dest);
   const app = fx.app({ snapshotRefreshServiceOptions: { ...fx.options,
     env: { ...fx.env, PALANTIR_SNAPSHOT_TARGETS: '[]' } } });
-  const node = app.services.nodeService.createNode({ name: 'workstation', kind: 'ssh', ssh_user: 'u',
-    ssh_host: 'h', exposed_roots: ['/work'] });
+  const nodes = app.services.nodeService;
+  const db = app.services._rawDb;
+  const getPin = db.prepare('SELECT generation FROM fleet_session_machines WHERE machine_id=?');
+  const fields = { name: 'workstation', kind: 'ssh', ssh_user: 'u', ssh_host: 'h', exposed_roots: ['/work'] };
+  if (orphan) {
+    const retired = nodes.createNode(fields);
+    db.prepare('INSERT INTO fleet_session_machines(machine_id, generation) SELECT ?, generation FROM fleet_session_sources WHERE node_id=?')
+      .run('alpha', retired.id);
+    nodes.deleteNode(retired.id);
+  }
+  const prior = getPin.get('alpha');
+  const node = nodes.createNode(fields);
   const manual = Buffer.concat([fx.original, Buffer.from('\n\n')]);
   let exported = false;
   for (const method of ['linkSync', 'renameSync']) {
@@ -622,8 +632,7 @@ test('a concurrent manual export cannot be overwritten by a first Fleet publish'
   assert.equal(exported, true);
   assert.deepEqual(target().last_result, { code: 'machine_unlinked' });
   assert.deepEqual(fs.readFileSync(dest), manual);
-  assert.equal(app.services._rawDb.prepare('SELECT 1 FROM fleet_session_machines WHERE machine_id=?').get('alpha'),
-    undefined);
+  assert.deepEqual(getPin.get('alpha'), prior);
 });
 
 test('manually exported snapshots can be adopted by their registered native ID and stay linked after a restart', async t => {
