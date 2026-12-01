@@ -105,6 +105,10 @@ async function fixture(t, options = {}) {
       switch (message.cmd) {
         case 'status':
           assert.deepEqual(Object.keys(message), ['cmd']);
+          if (options.changeBeforeStop && fs.existsSync(settings.intent)
+            && JSON.parse(fs.readFileSync(settings.intent)).phase === 'maintenance_stopping') {
+            status = options.changeBeforeStop(status);
+          }
           response = status;
           break;
         case 'drain':
@@ -557,6 +561,29 @@ test('maintenance backs up, migrates, and verifies candidate before admitting', 
   ]);
   assert.equal(hasCandidateMigration(f.settings.db), true);
   assert.equal(hasCandidateMigration(result.backup), false);
+});
+
+for (const [label, changeBeforeStop] of [
+  ['inflight changes', status => ({ ...status, inflight: { ...status.inflight, work: 1 } })],
+  ['drain expires', status => ({ ...status, state: 'accepting', deployId: null })],
+]) {
+  test('maintenance refuses to stop if ' + label + ' after the drain poll', async t => {
+    const f = await fixture(t, { changeBeforeStop });
+    const result = await f.cli(['maintenance', newSha, '--foreground']);
+    assert.equal(result.result, 'drain_cancelled');
+    assert.ok(!f.events.some(event => event[2] === 'stop'));
+    assert.equal(f.current(), oldSha);
+    assert.equal(f.state().state, 'accepting');
+  });
+}
+
+test('maintenance drain deadline reserves enough time for the stop command', async t => {
+  const f = await fixture(t);
+  await f.cli(['maintenance', newSha, '--foreground']);
+  const drain = f.events.find(event => event[1] === 'drain');
+  assert.deepEqual(drain.at(-1), ['deadlineMs', 172_004]);
+  const stop = f.events.findIndex(event => event[2] === 'stop');
+  assert.deepEqual(f.events[stop - 1], ctl('status'));
 });
 
 function hasCandidateMigration(file) {

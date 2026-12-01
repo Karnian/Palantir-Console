@@ -17,6 +17,8 @@ const script = fileURLToPath(import.meta.url);
 const phases = new Set(['draining', 'switching', 'committing', 'restarting', 'rolling_back', 'admitted',
   'maintenance_stopping', 'maintenance_migrating', 'maintenance_starting', 'maintenance_rolling_back']);
 const states = new Set(['held', 'accepting', 'draining', 'committed']);
+const SYSTEMCTL_TIMEOUT_MS = 70_000;
+const STOP_RESERVE_MS = SYSTEMCTL_TIMEOUT_MS + 2000;
 const idPattern = /^[a-zA-Z0-9-]{1,80}$/;
 const idle = status => WORK_KINDS.every(kind => status.inflight?.[kind] === 0);
 
@@ -70,7 +72,7 @@ class Deployment {
   }
 
   async systemctl(...argv) {
-    return this.run('systemctl', ['--user', ...argv], { env: this.commandEnv, timeout: 70_000 });
+    return this.run('systemctl', ['--user', ...argv], { env: this.commandEnv, timeout: SYSTEMCTL_TIMEOUT_MS });
   }
 
   async unitState(unit) {
@@ -218,20 +220,22 @@ class Deployment {
     const start = this.now();
     const standard = start + this.drainMs;
     const extended = Math.max(standard, start + codexWait);
-    const deadlineMs = old.inflight?.codex_turn > 0 ? extended : standard;
+    const waitUntil = old.inflight?.codex_turn > 0 ? extended : standard;
+    const deadlineMs = waitUntil + (intent.mode === 'maintenance' ? STOP_RESERVE_MS : 0);
+    if (intent.mode === 'maintenance') this.mark(intent, 'draining', { drainDeadlineMs: deadlineMs });
     try { await this.control('drain', { deployId: intent.deployId, deadlineMs }); }
     catch {
       return { result: await this.cancel(intent, await this.availableStatus(), 'drain_rejected') };
     }
-    while (this.now() < deadlineMs) {
-      const status = await this.availableStatus(Math.max(1, Math.min(1500, deadlineMs - this.now())));
+    while (this.now() < waitUntil) {
+      const status = await this.availableStatus(Math.max(1, Math.min(1500, waitUntil - this.now())));
       if (status && (!this.isOld(intent, status) || status.state !== 'draining' || status.deployId !== intent.deployId)) {
         return { result: await this.cancel(intent, status, 'drain_cancelled') };
       }
-      if (status && idle(status) && this.now() < deadlineMs) return { status };
+      if (status && idle(status) && this.now() < waitUntil) return { status };
       if (this.now() >= standard && status && WORK_KINDS.some(kind =>
         kind !== 'codex_turn' && status.inflight?.[kind] !== 0)) break;
-      await this.sleep(Math.max(0, Math.min(this.pollMs, deadlineMs - this.now())));
+      await this.sleep(Math.max(0, Math.min(this.pollMs, waitUntil - this.now())));
     }
     return { result: await this.cancel(intent, await this.availableStatus(), 'drain_deadline') };
   }
@@ -392,7 +396,14 @@ class Deployment {
     return Boolean(app && sh1 && app !== sh1);
   }
 
-  async migrate(intent) {
+  async migrate(intent, { verifyDrain = false } = {}) {
+    if (verifyDrain) {
+      const latest = await this.availableStatus();
+      if (!this.isOld(intent, latest) || latest.state !== 'draining' || latest.deployId !== intent.deployId
+        || !idle(latest) || !this.dbAgrees(latest) || this.now() + SYSTEMCTL_TIMEOUT_MS >= intent.drainDeadlineMs) {
+        return this.cancel(intent, latest, 'drain_cancelled');
+      }
+    }
     await this.stop();
     try {
       await backupAndMigrate({ file: this.settings.db, backupPath: this.backupPath(intent),
@@ -415,7 +426,7 @@ class Deployment {
       if (drain.result) return drain.result;
     } else if (!await this.stopped()) fail('first_cutover_units_not_inactive');
     this.mark(intent, 'maintenance_stopping');
-    return this.migrate(intent);
+    return this.migrate(intent, { verifyDrain: Boolean(old) });
   }
 
   async rollbackMaintenance(intent) {
