@@ -358,7 +358,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
             )
           )
             return { acceptance: 'rejected', code: err.code };
-          // Reply loss and failure before acceptance look alike. Preserve the key for lookup.
+          // Reply loss and failure before acceptance look alike. Preserve the key for retry.
           return { acceptance: 'acceptance_unknown' };
         }
       }
@@ -385,8 +385,6 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
           row = absorb(row, phase, existing);
           return { work: row.stage === 'ready' ? await sendPrompt() : row };
         }
-        // A browser follow-up with an unconfirmed receipt may only check the original request.
-        if (row.stage === 'sending' && row.turn_id.startsWith('direct-')) return { work: row };
       }
       if (phase === 'start') {
         const settings = await endpoint.call({ op: 'preview' });

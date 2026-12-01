@@ -689,25 +689,43 @@ test('B2 rejects a truncated event from another incarnation in the same Claude s
   });
 });
 
-test('F1 a pending follow-up retry only looks up acceptance even when no receipt can be found', async (t) => {
-  const { work, peer, start } = setup(t);
+test('F1 retry after transport loss before acceptance delivers once with the original key', async (t) => {
+  const { work, peer, remote, start } = setup(t);
   const parent = await start('p2');
   const call = peer.managerWork;
-  let writes = 0;
-  peer.managerWork = (script, data) => {
-    if (data.op === 'prompt') {
-      writes++;
-      throw Error('transport loss');
+  const submissions = [];
+  const accepted = new Map();
+  peer.managerWork = async (script, data) => {
+    if (data.op !== 'prompt') return call(script, data);
+    submissions.push({ key: data.key, instruction: data.instruction });
+    if (submissions.length === 1) throw Error('SSH failed before the prompt reached the host');
+    const result = await call(script, data);
+    if (result.acceptance === 'accepted') {
+      accepted.set(data.key, (accepted.get(data.key) || 0) + 1);
     }
-    return call(script, data);
+    return result;
   };
   const body = { request_id: 'pending-retry-123', instruction: '한 번만 실행' };
   const first = await work.followup('thread', parent.id, body);
   assert.equal(first.work.stage, 'sending');
-  assert.equal((await work.followup('thread', parent.id, body)).work.id, first.work.id);
+  assert.equal(accepted.size, 0);
+  assert.equal((await work.inspect('thread', first.work.id)).work.stage, 'sending');
+  assert.equal(submissions.length, 1);
+  await assert.rejects(work.followup('thread', parent.id, { ...body, instruction: '다른 지시' }), {
+    code: 'request_conflict',
+  });
+
+  const retry = await work.followup('thread', parent.id, body);
+  assert.equal(retry.work.id, first.work.id);
+  assert.equal(retry.work.stage, 'delivered');
   const scope = { binding: parent.binding, session: parent.session_id, incarnation: parent.incarnation_id };
-  assert.equal((await work.directFollowup('thread', 'p2', scope, body)).work.stage, 'sending');
-  assert.equal(writes, 1);
+  assert.equal((await work.directFollowup('thread', 'p2', scope, body)).work.stage, 'delivered');
+  assert.equal(submissions.length, 2);
+  assert.equal(submissions[1].key, submissions[0].key);
+  assert.ok(submissions.every(({ instruction }) => instruction === body.instruction));
+  assert.deepEqual([...accepted], [[submissions[0].key, 1]]);
+  const deliveries = remote.f.core.snapshot(parent.session_id).state.deliveries;
+  assert.equal(deliveries.filter((delivery) => delivery.request_key === submissions[0].key).length, 1);
 });
 
 test('F4 accepts 8000 UTF-8 bytes even if escaping the instruction makes the JSON body larger', async (t) => {

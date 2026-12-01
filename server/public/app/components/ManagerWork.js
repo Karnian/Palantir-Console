@@ -14,7 +14,7 @@ const url = (thread, id) => base(thread) + '/' + encodeURIComponent(id);
 const post = (address, body) => apiFetch(address, { method: 'POST', body: JSON.stringify(body) });
 const instructionLimit = 8000;
 const resolveWarning = '작업이 일부 실행됐거나 원격 기기에서 아직 실행 중일 수 있습니다. 이 지시는 다시 보내지 않습니다. 종료된 것으로 처리할까요?';
-const checkingReceipt = '전달 확인 중 — 다시 보내기는 같은 요청으로 확인만 합니다';
+const checkingReceipt = '전달 확인 중 — 다시 보내도 같은 요청으로 처리합니다';
 const connectionError = '기기에서 상태를 확인하지 못했습니다. 연결 후 다시 확인하세요.';
 const transportCodes = new Set(['host_unreachable', 'peer_unavailable', 'node_unreachable', 'connection_lost',
   'transport_error', 'MCP_WRAPPER_RUNTIME_UNAVAILABLE']);

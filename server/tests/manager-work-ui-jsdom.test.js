@@ -54,7 +54,7 @@ test('F1 sending retains the instruction and request key even while the session 
   await tick();
   await e.submit();
   assert.equal(e.root.querySelector('textarea').value, '그대로 유지할 지시');
-  assert.match(e.root.textContent, /전달 확인 중 — 다시 보내기는 같은 요청으로 확인만 합니다/);
+  assert.match(e.root.textContent, /전달 확인 중 — 다시 보내도 같은 요청으로 처리합니다/);
   assert.equal(e.button('같은 요청 다시 확인').disabled, false);
   await e.submit();
   assert.equal(requests.length, 2);
