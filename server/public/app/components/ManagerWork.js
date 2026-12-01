@@ -16,6 +16,7 @@ const post = (address, body) => apiFetch(address, { method: 'POST', body: JSON.s
 const instructionLimit = 8000;
 const resolveWarning = '작업이 일부 실행됐거나 원격 기기에서 아직 실행 중일 수 있습니다. 이 지시는 다시 보내지 않습니다. 종료된 것으로 처리할까요?';
 const checkingReceipt = '전달 확인 중 — 다시 보내도 같은 요청으로 처리합니다';
+const collapsedEventText = '긴 세션 기록 · 일부 생략';
 const connectionError = '기기에서 상태를 확인하지 못했습니다. 연결 후 다시 확인하세요.';
 const transportCodes = new Set(['host_unreachable', 'peer_unavailable', 'node_unreachable', 'connection_lost',
   'transport_error', 'MCP_WRAPPER_RUNTIME_UNAVAILABLE']);
@@ -512,6 +513,7 @@ export function ManagerInventory({ context, onOpen, onPrepare }) {
 }
 function conversationRecords(data, older, fullText) {
   const prompts = (data?.prompts || []).map((prompt) => ({
+    key: prompt.id == null ? undefined : 'prompt:' + prompt.id,
     at: prompt.at,
     role: 'user',
     text: parseOwnedJson(prompt.text) || prompt.text,
@@ -536,13 +538,18 @@ function conversationRecords(data, older, fullText) {
       lastAssistant = undefined;
       promptIndex++;
     }
-    const record = { at: event.created_at, role: event.role || 'assistant' };
+    const record = {
+      key: event.seq == null ? undefined : 'event:' + event.seq,
+      at: event.created_at,
+      role: event.role || 'assistant',
+      ...(event.truncated ? { seq: event.seq, full } : {}),
+    };
     if (event.provider === 'codex') {
       records.push({ ...record, text: event.text });
       continue;
     }
     if (event.truncated && full?.text === undefined) {
-      records.push({ ...record, seq: event.seq, full, text: '긴 세션 기록 · 일부 생략' });
+      records.push({ ...record, text: collapsedEventText });
       continue;
     }
     const content = msg?.message?.content;
@@ -555,12 +562,15 @@ function conversationRecords(data, older, fullText) {
     if (msg?.type === 'result') {
       const duplicate = msg.result === lastAssistant;
       lastAssistant = undefined;
-      if (duplicate) continue;
+      if (duplicate) {
+        if (event.truncated) records.push({ ...record, text: '앞선 답변과 같은 결과입니다.' });
+        continue;
+      }
     }
     const text = assistant || (msg?.type === 'result' ? msg.result : '');
     const structured = full?.text !== undefined &&
       (!text || (Array.isArray(content) && content.some((block) => block.type !== 'text')));
-    if (structured) records.push({ ...record, text: text || '긴 세션 기록', seq: event.seq, full, structured });
+    if (event.truncated) records.push({ ...record, text: text || '긴 세션 기록', structured });
     else if (text) records.push({ ...record, text });
     if (assistant) lastAssistant = assistant;
   }
@@ -753,14 +763,14 @@ export function ManagerWorkDetail({ selection }) {
         setData(null);
       }}
     >이전 기록</button>`}
-    ${records.map((r) => html`<div class="owned-message">
+    ${records.map((r) => html`<div key=${r.key} class="owned-message">
       <small>${r.role === 'user' ? '사용자' : providerName(work.provider)}</small>
-      ${r.structured && r.full.expanded
-        ? html`<pre class="manager-work-event-text" tabindex="0">${r.full.text}</pre>`
-        : html`<p>${r.text}</p>`}
-      ${r.seq != null && html`<button type="button" class="ghost" disabled=${r.full?.loading}
+      ${r.seq != null && html`<button type="button" class="ghost" aria-disabled=${!!r.full?.loading}
         aria-expanded=${!!r.full?.expanded}
         onClick=${() => openEvent(r.seq)}>${r.full?.loading ? OWNED_COPY.loading : r.full?.expanded ? '전문 닫기' : '전문 보기'}</button>`}
+      ${r.structured && r.full.expanded
+        ? html`<pre class="manager-work-event-text" tabindex="0">${r.full.text}</pre>`
+        : html`<p>${r.seq != null && !r.full?.expanded ? collapsedEventText : r.text}</p>`}
       ${r.full?.error && html`<p role="status">${r.full.error}</p>`}
     </div>`)}
     ${data?.resolvable_turn != null && html`<div><p>결과 불명</p>

@@ -548,6 +548,39 @@ test('review 7 full Claude events retain mixed tool input and tool result conten
   assert.equal(reads, 2);
 });
 
+test('round 4.7 a text event keeps the same focused toggle through loading, expansion and collapse', async (t) => {
+  let complete;
+  const eventRead = new Promise((resolve) => { complete = resolve; });
+  const report = '긴 응답의 마지막 문장';
+  const e = setup(t, async (url) => url.endsWith('/events/1') ? eventRead : {
+    ...conversation, events: [{ seq: 1, created_at: 1, truncated: true }],
+  });
+  e.detail();
+  await tick();
+  const toggle = e.button('전문 보기');
+  toggle.focus();
+  toggle.click();
+  await tick();
+  assert.equal(toggle.disabled, false);
+  assert.equal(e.document.activeElement, toggle);
+  complete({ text: JSON.stringify({ message: { type: 'assistant', message: { content: [
+    { type: 'text', text: report },
+  ] } } }) });
+  await tick();
+  assert.equal(e.button('전문 닫기'), toggle);
+  assert.equal(e.document.activeElement, toggle);
+  assert.match(e.root.textContent, new RegExp(report));
+  toggle.click();
+  await tick();
+  assert.equal(e.button('전문 보기'), toggle);
+  assert.equal(e.document.activeElement, toggle);
+  assert.doesNotMatch(e.root.textContent, new RegExp(report));
+  toggle.click();
+  await tick();
+  assert.equal(e.button('전문 닫기'), toggle);
+  assert.equal(e.document.activeElement, toggle);
+});
+
 function scheduledTimers(e) {
   const scheduled = new Map();
   const set = e.window.setTimeout.bind(e.window), clear = e.window.clearTimeout.bind(e.window);
