@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
 const require = createRequire(import.meta.url);
 const policy = require('../../server/services/observeSnapshotPolicy.js');
+const { validSnapshotPathPrefix } = require('../../server/services/snapshotTargets.js');
 const { computeReaderBuild } = require('./sessionSnapshotLauncher.cjs');
 const spawnGuard = require('../../server/utils/spawnGuard.js');
 const { reapProcessGroup } = require('../../server/utils/reapProcessGroup.js');
@@ -94,8 +95,11 @@ export function runExecutor({ target, bundle, sshBin = 'ssh', env = process.env,
   maxStdoutBytes = 16 * 1024 * 1024, timeoutMs = 120000, spawnImpl = spawn }) {
   const detached = env.PALANTIR_SNAPSHOT_EXECUTOR_GROUP !== 'inherit';
   const command = target.kind === 'local' ? process.execPath : resolveExecutable(sshBin, env);
+  const prefix = target.remotePathPrefix;
+  if (prefix !== undefined && !validSnapshotPathPrefix(prefix)) throw new Error('request_invalid');
+  const remoteNode = prefix ? `exec env PATH='${prefix}':"$PATH" node` : target.remoteNode || 'node';
   const args = target.kind === 'local' ? ['--no-warnings', '-']
-    : ['-o', 'BatchMode=yes', ...(target.port ? ['-p', String(target.port)] : []), '--', target.host, target.remoteNode || 'node', '--no-warnings', '-'];
+    : ['-o', 'BatchMode=yes', ...(target.port ? ['-p', String(target.port)] : []), '--', target.host, remoteNode, '--no-warnings', '-'];
   spawnGuard.assertSpawnAllowed({ command, source: 'session-snapshot:executor' });
   return new Promise((resolve, reject) => {
     const child = spawnImpl(command, args, { shell: false, detached, env, stdio: ['pipe', 'pipe', 'pipe'] });

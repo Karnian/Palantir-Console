@@ -3266,3 +3266,48 @@ test('a newly registered machine can be selected and collected before its first 
   assert.deepEqual(requests,[{ targets:['fleet-test'] }]);
   assert.equal(env.root.querySelector('a[href="#resources/nodes"]').textContent, '기기 등록·관리');
 });
+
+for (const loaded of [false, true]) {
+  test(`a manually exported machine refreshes all targets ${loaded ? 'after' : 'before'} status loads`, async t => {
+    const env = setup(t), statusRequest = deferred(), requests = [];
+    const status = { enabled: true, targets: [{ name: 'codev2', machine_id: 'beta' }] };
+    env.context.fetch = async (url, options = {}) => {
+      if (url.endsWith('/refresh')) {
+        requests.push(JSON.parse(options.body));
+        return response(status, 202);
+      }
+      return statusRequest.promise;
+    };
+    env.render(env.h(env.context.SnapshotRefreshControls, {
+      load: { entries: [], snapshots: [] }, selectedMachine: 'alpha',
+    }), env.root);
+    await flushEffects();
+    if (loaded) {
+      statusRequest.resolve(response(status));
+      await flushEffects();
+    }
+    const button = env.root.querySelector('[aria-label="새로 만들기"]');
+    assert.equal(button.disabled, false);
+    button.click();
+    await flushEffects();
+    assert.deepEqual(requests, [{}]);
+    statusRequest.resolve(response(status));
+  });
+}
+
+for (const [code, label] of [
+  ['invalid_node_prefix', 'Node 경로 접두사 설정 확인'],
+  ['machine_unlinked', "기존 스냅샷이 이 기기에 연결되지 않음 — 기기 화면에서 '기존 스냅샷 연결'"],
+]) {
+  test(`snapshot refresh shows specific guidance for ${code}`, async t => {
+    const env = setup(t);
+    env.context.fetch = async () => response({ enabled: true,
+      targets: [{ name: 'codev2', last_result: { code } }] });
+    env.render(env.h(env.context.SnapshotRefreshControls, {
+      load: { entries: [], snapshots: [] },
+    }), env.root);
+    await flushEffects();
+    await flushEffects();
+    assert.equal(env.root.querySelector('[role="status"]').textContent, 'codev2 · ' + label);
+  });
+}

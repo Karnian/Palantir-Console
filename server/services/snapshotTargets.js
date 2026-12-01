@@ -15,6 +15,10 @@ function validSnapshotHost(value) {
   return /^[\w.][\w.-]*$/.test(host) || isIP(host) === 6;
 }
 
+function validSnapshotPathPrefix(value) {
+  return typeof value === 'string' && /^\/[A-Za-z0-9._/-]*(?::\/[A-Za-z0-9._/-]*)*$/.test(value);
+}
+
 function parseSnapshotTargets(raw) {
   const values = JSON.parse(raw || '[]');
   if (!Array.isArray(values)) throw fail('snapshot_targets_invalid');
@@ -47,4 +51,4 @@ function parseSnapshotTargets(raw) {
   });
 }
 
-module.exports = { parseSnapshotTargets, validSnapshotHost };
+module.exports = { parseSnapshotTargets, validSnapshotHost, validSnapshotPathPrefix };

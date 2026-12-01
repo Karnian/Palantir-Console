@@ -34,6 +34,7 @@ function createSnapshotRefreshService(options = {}) {
     (options.warn || console.warn)(code);
   }
   const registry = options.registry;
+  registry?.setConfiguredTargets(targets);
   const configured = observe.on && !code;
   let enabled = configured && (targets.length > 0 || !!registry);
   let releaseLock;
@@ -59,7 +60,8 @@ function createSnapshotRefreshService(options = {}) {
     const old = new Map(entries.map(entry => [entry.target.name, entry]));
     entries = registry.list(targets).map(target => {
       const entry = old.get(target.name);
-      if (entry && entry.target.generation === target.generation && entry.target.remoteNode === target.remoteNode) {
+      if (entry && entry.target.generation === target.generation && entry.target.remoteNode === target.remoteNode &&
+        entry.target.remotePathPrefix === target.remotePathPrefix && entry.target.invalid === target.invalid) {
         old.delete(target.name);
         entry.target = target;
         return entry;
@@ -120,7 +122,8 @@ function createSnapshotRefreshService(options = {}) {
   function argumentsFor(target, dir) {
     const argv = target.kind === 'ssh' ? ['remote', '--host', target.host] : [];
     if (target.port) argv.push('--port', String(target.port));
-    if (target.remoteNode) argv.push('--remote-node', target.remoteNode);
+    if (target.remotePathPrefix) argv.push('--remote-path-prefix', target.remotePathPrefix);
+    else if (target.remoteNode) argv.push('--remote-node', target.remoteNode);
     argv.push('snapshot', '--out-dir', dir);
     if (target.label) argv.push('--label', target.label);
     if (target.orcaBin) argv.push('--orca-bin', target.orcaBin);
@@ -131,8 +134,9 @@ function createSnapshotRefreshService(options = {}) {
     let dir;
     let validating = false;
     const target = run.target;
+    const expectedId = target.machineId ?? target.expectedId;
     try {
-      if (target.invalid) return { code: 'invalid_connection' };
+      if (target.invalid) return { code: target.invalid };
       if (run.cancelled || closed || (target.generation && !registry.current(target, targets))) return { code: 'cancelled' };
       const cli = prepareSnapshotCli({ ...options, env, source: 'snapshot-refresh:cli' });
       dir = staging(entry); run.dir = dir;
@@ -146,7 +150,7 @@ function createSnapshotRefreshService(options = {}) {
       const output = batch.snapshots[0];
       if (!output.ok) {
         // Store rejects filename/id disagreements too; inspect only its bounded, policy-valid candidate.
-        if (output.reason === 'policy_violation' && output.bytes <= store.STORE_LIMITS.fileBytes) {
+        if (expectedId != null && output.reason === 'policy_violation' && output.bytes <= store.STORE_LIMITS.fileBytes) {
           const filename = path.join(dir, `${output.machineId}.json`);
           const fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
           try {
@@ -156,7 +160,7 @@ function createSnapshotRefreshService(options = {}) {
               const raw = Buffer.alloc(size);
               fs.readSync(fd, raw, 0, size, 0);
               const candidate = JSON.parse(raw.toString('utf8'));
-              if (validateSnapshot(candidate).ok && candidate.machine.id !== entry.target.machineId) {
+              if (validateSnapshot(candidate).ok && candidate.machine.id !== expectedId) {
                 return { code: 'machine_mismatch' };
               }
             }
@@ -165,7 +169,7 @@ function createSnapshotRefreshService(options = {}) {
         return { code: 'invalid_output' };
       }
       const machineId = output.snapshot.machine.id;
-      if (target.machineId && machineId !== target.machineId) return { code: 'machine_mismatch' };
+      if (expectedId != null && machineId !== expectedId) return { code: 'machine_mismatch' };
       if (run.cancelled || closed) return { code: run.cancelled || 'cancelled' };
       if (fs.realpathSync(observe.root) !== observe.root) return { code: 'invalid_output' };
       const source = path.join(dir, `${machineId}.json`);

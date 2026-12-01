@@ -498,3 +498,39 @@ test('Fleet SSH ports are passed as SSH options, with invalid ports rejected bef
     assert.equal(invalid.spawns(),0);
   }
 });
+
+test('remote Node PATH prefixes search each directory in order and then the remote PATH', async t => {
+  const f = fixture(t);
+  const dirs = ['claude', 'node', 'default'].map(name => path.join(f.root, name));
+  const [first, second, fallback] = dirs;
+  for (const dir of dirs) {
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'node'), '#!/bin/sh\nprintf "%s\\n" "$0" "$@"\n', { mode: 0o700 });
+  }
+  const result = await invoke(f, args(f, ['--remote-path-prefix', first + ':' + second]));
+  assert.equal(result.code, 0, result.errors());
+  const ssh = JSON.parse(fs.readFileSync(f.env.FAKE_SSH_ARGV_LOG));
+  assert.deepEqual(ssh.slice(0, 4), ['-o', 'BatchMode=yes', '--', 'synthetic@host']);
+  for (const dir of dirs) {
+    const binary = path.join(dir, 'node');
+    const probe = spawnSync('/bin/sh', ['-c', ssh.slice(4).join(' ')],
+      { env: { PATH: fallback + ':/usr/bin:/bin' }, encoding: 'utf8' });
+    assert.ifError(probe.error);
+    assert.equal(probe.status, 0, probe.stderr);
+    assert.equal(probe.stdout, binary + '\n--no-warnings\n-\n');
+    fs.unlinkSync(binary);
+  }
+  const denied = recordingSpawn(t);
+  for (const argv of [
+    ...['', 'relative', '/opt/bin:relative', '/opt/bin:', '/opt/bin::/node/bin', '/opt/bin\n',
+      '/opt/bin:/node/$(pwd)', "/opt/bin:/node/'quoted", '/opt/bin;pwd'].map(prefix =>
+      args(f, ['--remote-path-prefix', prefix])),
+    args(f, ['--remote-path-prefix', '/opt/bin', '--remote-node', '/opt/bin/node']),
+    ['snapshot', '--out-dir', f.out, '--remote-path-prefix', '/opt/bin'],
+  ]) {
+    const result = await invoke(f, argv, '', f.env, denied.spawnImpl);
+    assert.equal(result.code, 2);
+    assert.equal(result.spawns(), 0);
+  }
+  assert.deepEqual(denied.calls, []);
+});

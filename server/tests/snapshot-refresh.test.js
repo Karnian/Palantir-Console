@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { EventEmitter } = require('node:events');
 const { createSnapshotRefreshService } = require('../services/snapshotRefreshService');
 const { fixture, request, COOKIE, TOKEN } = require('./helpers/session-hub-fixture.cjs');
 const { spawn } = require('node:child_process');
@@ -459,7 +460,7 @@ test('Fleet registration, rename, SSH port, duplicate IDs and removal reach the 
   assert.equal(await collect(target().name), 'ok');
   assert.equal(target().machine_id, 'alpha');
   const args = JSON.parse(fs.readFileSync(fx.log,'utf8').trim()).args;
-  assert.deepEqual(args.slice(0,7), ['remote','--host','worker@workstation-7','--port','2229','--remote-node','/opt/team/bin/node']);
+  assert.deepEqual(args.slice(0,7), ['remote','--host','worker@workstation-7','--port','2229','--remote-path-prefix','/opt/team/bin']);
   const list = async () => (await http('get','/api/observe/snapshots')).body;
   const before = await list();
   assert.equal(before.snapshots.find(s => s.machine_id === 'alpha').machine_label, '작업실 기기');
@@ -472,7 +473,8 @@ test('Fleet registration, rename, SSH port, duplicate IDs and removal reach the 
   const answer = await http('get','/api/observe/answers?'+new URLSearchParams({
     machine:'alpha', key:instruction.session_key, instruction:instruction.id, rev:record.sha256 }));
   assert.equal(answer.body.status,'final');
-  assert.deepEqual(JSON.parse(fs.readFileSync(env.FAKE_ANSWER_LOG,'utf8').trim()).args.slice(0,7),args.slice(0,7));
+  assert.deepEqual(JSON.parse(fs.readFileSync(env.FAKE_ANSWER_LOG,'utf8').trim()).args.slice(0,7),
+    [...args.slice(0,5), '--remote-node', '/opt/team/bin/node']);
   const twin = nodes.createNode({ ...fields, ssh_host: 'different-server' });
   const twinTarget = app.snapshotRefreshService.state().targets.find(t => t.node_id === twin.id);
   assert.equal(await collect(twinTarget.name),'machine_conflict');
@@ -523,7 +525,7 @@ test('manually exported snapshots can be adopted by their registered native ID a
     await service.settled();
     return item().last_result.code;
   }
-  assert.equal(await collect(), 'machine_conflict'); fx.unchanged();
+  assert.equal(await collect(), 'machine_unlinked'); fx.unchanged();
   nodes.updateNode(n.id,{snapshot_machine_id:'wrong'});
   assert.equal(await collect(), 'machine_mismatch'); fx.unchanged();
   nodes.updateNode(n.id,{snapshot_machine_id:'alpha'});
@@ -533,6 +535,116 @@ test('manually exported snapshots can be adopted by their registered native ID a
   assert.equal(restarted.snapshotRefreshService.state().targets.find(t => t.node_id === n.id).machine_id, 'alpha');
   restarted.services.nodeService.deleteNode(n.id);
   assert.equal((await request(restarted).get('/api/observe/snapshots/alpha').set('Cookie',COOKIE)).status,404);
+});
+
+async function configuredFleetNode(t) {
+  const fx = setup(t);
+  await fx.service.shutdown();
+  const dbPath = path.join(fx.root, 'fleet.sqlite');
+  const startApp = host => fx.app({ dbPath, snapshotRefreshServiceOptions: { ...fx.options,
+    env: { ...fx.env, PALANTIR_SNAPSHOT_TARGETS: JSON.stringify([
+      { name: 'codev2', kind: 'ssh', host, machineId: 'alpha' },
+    ]) },
+  } });
+  const app = startApp('codev@h2');
+  app.services.nodeService.updateNode('local', { can_execute: 0, files_only: 1 });
+  const node = app.services.nodeService.createNode({ name: 'codev2', kind: 'ssh', ssh_user: 'codev',
+    ssh_host: 'h2', exposed_roots: ['/work'] });
+  const service = app.snapshotRefreshService;
+  assert.deepEqual(service.state().targets.map(t => [t.name, t.node_id]), [['codev2', node.id]]);
+  service.refresh();
+  await service.settled();
+  assert.equal(service.state().targets[0].last_result.code, 'ok');
+  return { app, node, startApp, service, log: fx.log };
+}
+
+test('configured snapshot collection and history survive deletion of the matching Fleet node', async t => {
+  const { app, node, service, log } = await configuredFleetNode(t);
+  app.services.nodeService.deleteNode(node.id);
+  const detail = await request(app).get('/api/observe/snapshots/alpha').set('Cookie', COOKIE);
+  assert.equal(detail.status, 200);
+  assert.deepEqual(service.state().targets.map(t => [t.name, t.node_id]), [['codev2', undefined]]);
+  service.refresh();
+  await service.settled();
+  assert.equal(service.state().targets[0].last_result.code, 'ok');
+  assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, 2);
+});
+
+test('a live Fleet owner keeps collecting exactly once after the configured SSH host changes', async t => {
+  const { app, node, startApp, log } = await configuredFleetNode(t);
+  await app.shutdown();
+  const restarted = startApp('codev2');
+  const service = restarted.snapshotRefreshService;
+  assert.deepEqual(service.state().targets.map(t => [t.machine_id, t.node_id]), [['alpha', node.id]]);
+  service.refresh();
+  await service.settled();
+  assert.equal(service.state().targets[0].last_result.code, 'ok');
+  const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(calls.map(call => call.args.slice(0, 3)),
+    [['remote', '--host', 'codev@h2'], ['remote', '--host', 'codev@h2']]);
+});
+
+test('Fleet collection forwards all Node PATH prefixes and reports invalid prefixes separately', async t => {
+  const fx = setup(t);
+  await fx.service.shutdown();
+  fs.unlinkSync(path.join(fx.dir, 'alpha.json'));
+  const app = fx.app({ snapshotRefreshServiceOptions: { ...fx.options,
+    env: { ...fx.env, PALANTIR_SNAPSHOT_TARGETS: '[]' } } });
+  const nodes = app.services.nodeService;
+  const service = app.snapshotRefreshService;
+  const node = nodes.createNode({ name: 'workstation', kind: 'ssh', ssh_user: 'codev',
+    ssh_host: 'h2', exposed_roots: ['/work'], node_prefix: '/opt/claude/bin:/opt/node/bin' });
+  const target = () => service.state().targets.find(t => t.node_id === node.id);
+  async function collect() {
+    service.refresh([target().name]);
+    await service.settled();
+    return target().last_result.code;
+  }
+  assert.equal(await collect(), 'ok');
+  const calls = fs.readFileSync(fx.log, 'utf8');
+  assert.deepEqual(JSON.parse(calls.trim()).args.slice(0, 5),
+    ['remote', '--host', 'codev@h2', '--remote-path-prefix', '/opt/claude/bin:/opt/node/bin']);
+  for (const node_prefix of ['relative/bin', '/opt/bin:relative/bin', '/opt/bin:/opt/$(node)']) {
+    nodes.updateNode(node.id, { node_prefix });
+    assert.equal(await collect(), 'invalid_node_prefix', node_prefix);
+    assert.equal(fs.readFileSync(fx.log, 'utf8'), calls);
+  }
+});
+
+test('a filename and ID disagreement on first Fleet collection is invalid output without an expected ID', async t => {
+  const fx = setup(t);
+  await fx.service.shutdown();
+  const app = fx.app({ snapshotRefreshServiceOptions: { ...fx.options,
+    env: { ...fx.env, PALANTIR_SNAPSHOT_TARGETS: '[]' },
+    spawn(command, args) {
+      assert.equal(command, process.execPath);
+      assert.equal(args[0], SCRIPT);
+      const dir = args[args.indexOf('--out-dir') + 1];
+      fs.writeFileSync(path.join(dir, 'beta.json'), fx.original);
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      setImmediate(() => { child.emit('exit', 0); child.emit('close', 0); });
+      return child;
+    },
+  } });
+  const nodes = app.services.nodeService;
+  const service = app.snapshotRefreshService;
+  const node = nodes.createNode({ name: 'workstation', kind: 'ssh', ssh_user: 'codev',
+    ssh_host: 'h2', exposed_roots: ['/work'] });
+  const target = () => service.state().targets.find(t => t.node_id === node.id);
+  async function collect() {
+    assert.equal(target().machine_id, null);
+    service.refresh([target().name]);
+    await service.settled();
+    fx.unchanged();
+    return target().last_result.code;
+  }
+  assert.equal(await collect(), 'invalid_output');
+  nodes.updateNode(node.id, { snapshot_machine_id: 'alpha' });
+  assert.equal(await collect(), 'invalid_output');
+  nodes.updateNode(node.id, { snapshot_machine_id: 'beta' });
+  assert.equal(await collect(), 'machine_mismatch');
 });
 
 test('three arbitrary SSH registrations collect independent Claude and Codex histories together', async t => {
