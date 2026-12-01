@@ -24,6 +24,8 @@ const SYSTEMCTL_TIMEOUT_MS = 70_000;
 const STOP_RESERVE_MS = SYSTEMCTL_TIMEOUT_MS + 2000;
 const idPattern = /^[a-zA-Z0-9-]{1,80}$/;
 const idle = status => WORK_KINDS.every(kind => status.inflight?.[kind] === 0);
+const unavailableUnit = unit => (['inactive', 'failed'].includes(unit.active) && unit.job === 0)
+  || (unit.active === 'activating' && unit.sub === 'auto-restart');
 
 function readIntent(settings) {
   let intent;
@@ -306,7 +308,7 @@ class Deployment {
   async rollbackGate(intent, { beforeRestart = false } = {}) {
     // Only stopped/failed units or the observed held boot are safe. An active
     // unit without a valid control response is an unknown state.
-    const unit = await this.unitState(SERVICE);
+    const unit = await this.unitDetails(SERVICE);
     const status = await this.availableStatus();
     if (status?.gitShaFull === intent.to && status.state === 'accepting') {
       if (beforeRestart) {
@@ -326,7 +328,7 @@ class Deployment {
         && this.now() - intent.startIssuedAt + 5000 >= this.settings.admitTimeoutMs) this.manual(intent, status, unit);
       return { status };
     }
-    if (!status && !intent.admitBootId && ['inactive', 'failed'].includes(unit)) return { status };
+    if (!status && !intent.admitBootId && unavailableUnit(unit)) return { status };
     this.manual(intent, status, unit);
   }
 
@@ -499,7 +501,7 @@ class Deployment {
   async recover(intent) {
     if (intent.phase === 'admitted') return this.finish(intent, intent.result ?? 'deployed');
     const current = currentRelease(this.settings);
-    const unit = await this.unitState(SERVICE);
+    const unit = await this.unitDetails(SERVICE);
     const status = await this.availableStatus();
     if (intent.mode === 'maintenance' && ((intent.dbPath && intent.dbPath !== this.settings.db)
       || (status && !this.dbAgrees(status)))) this.manual(intent, status, unit);
@@ -538,7 +540,7 @@ class Deployment {
         if (status?.gitShaFull === intent.to && status.state === 'held' && status.bootId !== intent.oldBootId) {
           return this.verify(intent);
         }
-        if (!status && ['inactive', 'failed'].includes(unit)) {
+        if (!status && unavailableUnit(unit)) {
           const gate = await this.rollbackGate(intent);
           if (gate.accepting) return this.acceptingCandidate(intent);
           return this.rollbackRegular(intent);
@@ -550,7 +552,7 @@ class Deployment {
         if (status && this.isOld(intent, status) && status.state === 'committed' && status.deployId === intent.deployId) {
           return this.rollbackRegular(intent);
         }
-        if (!status && ['inactive', 'failed'].includes(unit) && !intent.admitBootId) {
+        if (!status && unavailableUnit(unit) && !intent.admitBootId) {
           return this.rollbackRegular(intent);
         }
         if (status?.gitShaFull === intent.to && status.bootId !== intent.oldBootId && status.state === 'held') {

@@ -201,7 +201,9 @@ async function fixture(t, options = {}) {
       if (argv[2] === '--all') {
         assert.equal(argv[3], '--property=ActiveState,SubState,Job');
         const active = name === serviceUnit ? unitState : socketState;
-        const state = { active, sub: active === 'active' ? (name === serviceUnit ? 'running' : 'listening') : 'dead',
+        const sub = active === 'active' ? (name === serviceUnit ? 'running' : 'listening')
+          : active === 'activating' ? (options.activatingSub ?? 'auto-restart') : 'dead';
+        const state = { active, sub,
           job: '', ...options.unitDetails?.[name] };
         return { stdout: `ActiveState=${state.active}\nSubState=${state.sub}\nJob=${state.job}\n` };
       }
@@ -228,7 +230,7 @@ async function fixture(t, options = {}) {
       const sha = current();
       if (sha === newSha && options.startFailed) {
         status = null;
-        unitState = 'failed';
+        unitState = options.startFailed === 'activating' ? 'activating' : 'failed';
         return {};
       }
       unitState = socketState = 'active';
@@ -496,7 +498,7 @@ for (const phase of ['restarting', 'rolling_back']) {
     f.setStatus({ ...f.old, gitShaFull: newSha, state: 'accepting', bootId: 'new-boot' });
     assert.equal((await f.cli(['recover'])).result, 'accepting_unverified');
     assert.equal(f.current(), newSha);
-    assert.deepEqual(f.events, [showEnv, show(serviceUnit), ctl('status')]);
+    assert.deepEqual(f.events, [showEnv, details(serviceUnit), ctl('status')]);
     assert.equal(fs.existsSync(f.settings.intent), false);
   });
 }
@@ -853,3 +855,26 @@ for (const [label, options] of [
     assert.equal(f.events.filter(event => event[2] === 'restart').length, 1);
   });
 }
+
+test('verification timeout treats activating/auto-restart as a failed candidate', async t => {
+  const f = await fixture(t, { startFailed: 'activating' });
+  assert.equal((await f.cli()).result, 'rolled_back');
+  assert.equal(f.current(), oldSha);
+  assert.equal(f.state().state, 'accepting');
+});
+
+test('recovery rolls back a restart loop but leaves an ordinary activation alone', async t => {
+  for (const sub of ['auto-restart', 'start']) {
+    const f = await fixture(t, { activatingSub: sub });
+    f.intent('restarting');
+    f.switchTo(newSha);
+    f.setStatus(null);
+    f.setUnit('activating');
+    if (sub === 'auto-restart') assert.equal((await f.cli(['recover'])).result, 'rolled_back');
+    else {
+      await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+      assert.equal(f.current(), newSha);
+      assert.ok(!f.events.some(event => event[2] === 'restart'));
+    }
+  }
+});
