@@ -673,6 +673,33 @@ test('B2 reads bounded, redacted Claude event text locally and through the peer 
   assert.ok(chunks.some((offset) => offset > 0));
 });
 
+test('review 1 redacts structured credentials in long tool inputs locally and through the peer', async (t) => {
+  const { work, local, remote, start } = setup(t);
+  const api = workApi(work);
+  const note = '작업 기록'.repeat(1000);
+  for (const [project, host] of [['p1', local], ['p2', remote]]) {
+    const row = await start(project);
+    host.f.core.onEvent({
+      type: 'sdk_message', incarnation_id: row.incarnation_id, message: {
+        type: 'assistant', message: { content: [{
+          type: 'tool_use', name: 'tool', input: {
+            password: 'hunter2-plain', API_key: 123, credentials: { account: 'plain' }, cookie: null,
+            note, nested: [{ authorization: ['plain'], comment: 'password="secret words"' }],
+          },
+        }] },
+      },
+    });
+    const [event] = host.f.core.transcript(row.session_id).events;
+    assert.equal(event.truncated, true);
+    const answer = await human(api.get(workBase + '/threads/thread/' + row.id + '/conversation/events/' + event.seq));
+    assert.equal(answer.status, 200);
+    assert.deepEqual(JSON.parse(answer.body.text).message.message.content[0].input, {
+      password: '[REDACTED]', API_key: '[REDACTED]', credentials: '[REDACTED]', cookie: '[REDACTED]',
+      note, nested: [{ authorization: '[REDACTED]', comment: '[REDACTED]' }],
+    }, project);
+  }
+});
+
 test('B2 rejects a truncated event from another incarnation in the same Claude session', async () => {
   const { managerHostCall } = require('../services/managerWorkHost');
   const service = {

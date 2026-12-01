@@ -5,6 +5,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const { managerHostCall, error, EVENT_LIMIT } = require('./managerWorkHost');
 const { validateCwd } = require('./ownedSessionService');
 const { redactSecrets } = require('./memorySanitize');
+const credentialKey = /pass(word)?|passwd|secret|token|api[-_]?key|authorization|cookie|credential|private[-_]?key/i;
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const { initializationDeadlineMs } = require('../sessionHost/pin');
 const { createManagerCodexHost } = require('./managerCodexHost');
@@ -532,8 +533,10 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     } while (offset < total);
     // Redact after assembly so a secret split across parts is still matched. Preserve the event JSON.
     try {
-      text = JSON.stringify(JSON.parse(text, (_, value) =>
-        typeof value === 'string' ? redactSecrets(value).text : value));
+      text = JSON.stringify(JSON.parse(text, (key, value) => {
+        if (credentialKey.test(key)) return '[REDACTED]';
+        return typeof value === 'string' ? redactSecrets(value).text : value;
+      }));
     } catch {
       throw error('invalid_chunk');
     }
