@@ -3219,3 +3219,29 @@ test('session detail Orca badge follows its own machine coverage', async t => {
       `${state}, confirmed=${confirmed}: badge must follow the selected machine`);
   }
 });
+
+test('historic Claude and Codex details show native commands and prepare a draft from the current record', t => {
+  const env = setup(t), { alpha } = fixture(t);
+  const base = env.context.snapshotCards(alpha)[0];
+  const uuid = '0196a45c-bba9-7d8f-a82c-e13f88af96d4';
+  const drafts = [];
+  function show(provider, session_id = uuid, revisionMismatch = false) {
+    const card = { ...base, provider, session_id };
+    env.render(env.h(env.context.SessionHubDetail, {
+      data: { cards: [card], load: { rev: REV }, now: Date.parse(base.last_record_at) },
+      selection: { key: card.key, rev: REV }, revisionMismatch,
+      onContinue: (record, rev) => drafts.push([record.provider, record.key, rev])
+    }), env.root);
+  }
+  const button = () => [...env.root.querySelectorAll('button')].find(b => b.textContent === '이 기록으로 새 작업');
+  for (const [provider, resume, fork] of [['claude','claude --resume','claude --fork-session --resume'],['codex','codex resume','codex fork']]) {
+    show(provider);
+    assert.deepEqual([...env.root.querySelectorAll('details code')].map(el => el.textContent), [resume+' '+uuid, fork+' '+uuid]);
+    button().click();
+    assert.deepEqual(drafts.at(-1), [provider, base.key, REV]);
+  }
+  show('codex', 'unknown');
+  assert.equal(env.root.querySelector('details code'), null);
+  show('claude', uuid, true);
+  assert.equal(button(), undefined);
+});

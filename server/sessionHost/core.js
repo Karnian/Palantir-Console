@@ -1637,7 +1637,7 @@ function createHostCore({
   function listSessions(cwd) {
     return store.read(() => {
       const select = "SELECT id,title,cwd,state,created_at FROM owned_sessions WHERE state!='deleted'";
-      const rows = cwd === undefined ? getRows(select) : getRows(select + " AND cwd=? AND state='active'", cwd);
+      const rows = cwd === undefined ? getRows(select) : getRows(select + " AND cwd=? AND state!='deleting'", cwd);
       const sessions = rows.map(session => {
         const incarnation = getLatestIncarnation(session.id);
         return {

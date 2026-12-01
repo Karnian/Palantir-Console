@@ -43,14 +43,15 @@ async function managerHostCall(service, request) {
     if (result.reason === 'never_started') return [];
     if (result.host !== 'running') throw error('host_unreachable', 503);
     return result.sessions
-      .filter((s) => s.cwd === cwd && s.state === 'active' && !s.attribution_uncertain)
+      .filter((s) => s.cwd === cwd && s.incarnation && !['deleting','deleted'].includes(s.state))
       .sort((a, b) => b.last_activity_seq - a.last_activity_seq)
       .slice(0, 50)
       .map((s) => ({
         session: s.id,
         incarnation: s.incarnation?.id,
         title: s.title || path.basename(cwd),
-        state: s.incarnation?.state,
+        state: s.state !== 'active' ? s.state : s.attribution_uncertain ? 'unknown' : s.incarnation?.state,
+        provider: 'claude',
         pending: s.pending_approvals,
         recent: s.last_instruction || null,
         activity: s.last_activity_seq,

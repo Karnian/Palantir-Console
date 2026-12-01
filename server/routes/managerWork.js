@@ -13,6 +13,7 @@ function createManagerWorkRouter({ work, hub }) {
     node: row.node_id,
     machine: row.node_name,
     project: row.project_name,
+    provider: row.provider,
     directory: row.directory,
     session: row.session_id,
     instruction: row.instruction,
@@ -83,6 +84,7 @@ function createManagerWorkRouter({ work, hub }) {
             .slice(0, 12)
             .map((r) => ({
               project: r.project_name,
+              provider: r.provider,
               machine: r.node_name,
               instruction: clean(r.instruction, 400),
               stage: r.stage,
@@ -97,10 +99,11 @@ function createManagerWorkRouter({ work, hub }) {
         };
       }
       if (typeof project !== 'string') throw error('invalid_project', 400);
-      const targets = await work.sessions(project);
+      const targets = await work.sessions(project, req.query.provider);
       req.checkTurn();
       req.workBudget.targets.set(project, targets);
       return {
+        unavailable: targets.unavailable,
         sessions: targets.sessions.map((s) => ({
           ...s,
           title: clean(s.title, 128),
@@ -114,9 +117,13 @@ function createManagerWorkRouter({ work, hub }) {
     handle(async (req) => {
       const turn = req.workTurn;
       if (!turn) throw error('forbidden', 403);
+      if (req.body?.session != null && typeof req.body.session !== 'string') throw error('invalid_request', 400);
       const targets = req.workBudget.targets.get(req.body?.project);
       if (
         !targets ||
+        targets.unavailable?.includes(
+          req.body.provider || (req.body.session?.startsWith('cx_') ? 'codex' : 'claude')
+        ) ||
         (req.body.session &&
           !targets.sessions.some(
             (s) => s.session === req.body.session && s.incarnation === req.body.incarnation
@@ -128,7 +135,13 @@ function createManagerWorkRouter({ work, hub }) {
         req.checkTurn();
         row = (await work.execute(turn.thread_id, row.id, null, req.checkTurn)).work;
       }
-      return { id: row.id, stage: row.stage, node: row.node_name, project: row.project_name };
+      return {
+        id: row.id,
+        stage: row.stage,
+        node: row.node_name,
+        project: row.project_name,
+        provider: row.provider,
+      };
     })
   );
   router.get(
@@ -137,7 +150,7 @@ function createManagerWorkRouter({ work, hub }) {
   );
   router.get(
     '/projects/:project/sessions',
-    handle((req) => work.sessions(req.params.project))
+    handle((req) => work.sessions(req.params.project, req.query.provider))
   );
   const selection = (req) => ({
     session: req.params.session,

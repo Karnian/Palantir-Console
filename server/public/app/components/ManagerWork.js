@@ -7,6 +7,7 @@ import { OwnedQuestion } from './owned/OwnedQuestion.js';
 import { ownedLabel, parseOwnedJson } from './owned/format.js';
 
 const html = htm.bind(h);
+const providerName = (value) => (value === 'codex' ? 'Codex' : 'Claude');
 const base = (thread) => '/api/session-hub/work/threads/' + encodeURIComponent(thread);
 const url = (thread, id) => base(thread) + '/' + encodeURIComponent(id);
 const post = (address, body) => apiFetch(address, { method: 'POST', body: JSON.stringify(body) });
@@ -20,6 +21,8 @@ const stageLabel = {
   failed: '실패',
 };
 const errorLabel = {
+  codex_unavailable: '이 기기에서 Codex CLI를 확인할 수 없습니다.',
+  session_busy: '이 세션의 앞선 작업이 진행 중입니다.',
   project_binding_changed: '프로젝트의 기기 또는 경로가 바뀌었습니다.',
   target_changed: '세션 실행이 바뀌었습니다.',
   settings_confirmation_required: '프로젝트 설정을 다시 확인해 주세요.',
@@ -99,8 +102,9 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
     }
   }
   const canSend = ['proposed', 'ready', 'starting', 'sending'].includes(row.stage);
+  const status = row.outcome === 'outcome_unknown' ? '실행 결과 미확인' : stageLabel[row.stage] || row.stage;
   return html`<article class="session-hub-proposal manager-work-card">
-    <strong>${row.machine} / ${row.project}</strong><span> · ${stageLabel[row.stage] || row.stage}</span>
+    <strong>${row.machine} / ${row.project}</strong><span> · ${providerName(row.provider)} · ${status}</span>
     <div class="manager-work-target">
       <code>${row.directory}</code>${row.session && html`<span> · 세션 ${row.session.slice(0, 8)}</span>`}
     </div>
@@ -197,10 +201,11 @@ export function ManagerWorkCards({ thread, readOnly, onOpen, version }) {
   </div>`;
 }
 
-export function ManagerInventory({ context, onOpen }) {
+export function ManagerInventory({ context, onOpen, onPrepare }) {
   const [open, setOpen] = useState(false),
     [projects, setProjects] = useState([]),
     [chosen, setChosen] = useState(null);
+  const [filter, setFilter] = useState('');
   const [data, setData] = useState(null),
     [error, setError] = useState(''),
     [reload, setReload] = useState(0);
@@ -210,7 +215,10 @@ export function ManagerInventory({ context, onOpen }) {
     setError('');
     setData(null);
     const endpoint = chosen
-      ? '/api/session-hub/work/projects/' + encodeURIComponent(chosen.project) + '/sessions'
+      ? '/api/session-hub/work/projects/' +
+        encodeURIComponent(chosen.project) +
+        '/sessions' +
+        (filter ? '?provider=' + filter : '')
       : '/api/session-hub/work/projects';
     apiFetch(endpoint)
       .then((result) => {
@@ -225,10 +233,12 @@ export function ManagerInventory({ context, onOpen }) {
     return () => {
       live = false;
     };
-  }, [open, chosen, reload]);
+  }, [open, chosen, reload, filter]);
+  const providers = chosen?.providers || ['claude', 'codex'];
   function select(s) {
     const work = {
       id: s.session,
+      provider: s.provider,
       node: chosen.node,
       machine: chosen.machine,
       project: chosen.name,
@@ -264,23 +274,43 @@ export function ManagerInventory({ context, onOpen }) {
               aria-pressed=${chosen?.project === p.project}
               onClick=${() => {
                 setData(null);
+                setFilter('');
                 setChosen(chosen?.project === p.project ? null : p);
               }}
             >
               ${p.machine} / ${p.name}<small>${p.directory}</small>
             </button>`
         )}
-        ${data && !data.sessions.length && html`<p>이 폴더에 열린 관리 세션이 없습니다.</p>`}
+        ${
+          chosen &&
+          html`<label>도구
+            <select
+              value=${filter}
+              onChange=${(e) => {
+                setData(null);
+                setFilter(e.target.value);
+              }}
+            >
+              <option value="">전체</option>
+              ${providers.map((p) => html`<option key=${p} value=${p}>${providerName(p)}</option>`)}
+            </select></label>`
+        }
+        ${chosen && !context.readOnly && onPrepare && providers.filter((p) => !filter || filter === p).map((p) =>
+          html`<button key=${p} type="button" class="ghost" onClick=${() => onPrepare(chosen, p)}>
+            ${providerName(p)}로 새 작업</button>`)}
+        ${data?.unavailable?.includes('claude') && html`<p role="status">Claude 세션 호스트 연결을 확인할 수 없습니다.</p>`}
+        ${data && !data.sessions.length && html`<p>이 폴더의 관리 세션 기록이 없습니다.</p>`}
         ${data?.sessions.map(
           (s) =>
             html`<button
               class="ghost session-hub-nav"
               type="button"
               key=${s.session}
-              disabled=${s.state !== 'alive'}
               onClick=${() => select(s)}
             >
-              ${s.title} · ${s.session.slice(0, 8)}${s.recent && html`<small>${s.recent}</small>`}
+              ${providerName(s.provider)} · ${s.title === 'Codex' ? '세션' : s.title} ·
+              ${s.session.slice(0, 8)} ·
+              ${s.state === 'alive' ? '이어가기' : s.state === 'busy' ? '작업 중' : '기록 보기'}${s.recent && html`<small>${s.recent}</small>`}
             </button>`
         )}
         ${error && html`<p role="status">${error}</p>`}
@@ -290,6 +320,7 @@ export function ManagerInventory({ context, onOpen }) {
   </section>`;
 }
 function recordText(event) {
+  if (event.provider === 'codex') return event.text;
   if (event.truncated) return '긴 세션 기록 · 일부 생략';
   const msg = parseOwnedJson(event.preview)?.message;
   if (msg?.type === 'result') return msg.result;
@@ -359,7 +390,10 @@ export function ManagerWorkDetail({ selection }) {
     lock.current = true;
     setBusy(true);
     if (retry.current?.instruction !== text)
-      retry.current = { instruction: text, request_id: createClientMessageKey() };
+      retry.current = {
+        instruction: text,
+        request_id: createClientMessageKey(),
+      };
     try {
       await post(endpoint('followup'), { ...retry.current, thread });
       if (!mounted.current) return;
@@ -377,16 +411,24 @@ export function ManagerWorkDetail({ selection }) {
     }
   }
   const records = [
-    ...(data?.prompts || []).map((d) => ({ at: d.at, text: parseOwnedJson(d.text) || d.text })),
-    ...[...older, ...(data?.events || [])].map((e) => ({ at: e.created_at, text: recordText(e) })),
+    ...(data?.prompts || []).map((d) => ({
+      at: d.at,
+      role: 'user',
+      text: parseOwnedJson(d.text) || d.text,
+    })),
+    ...[...older, ...(data?.events || [])].map((e) => ({
+      at: e.created_at,
+      role: e.role || 'assistant',
+      text: recordText(e),
+    })),
   ]
     .filter((x) => typeof x.text === 'string' && x.text)
     .sort((a, b) => a.at - b.at);
   return html`<section class="owned-view manager-work-detail">
-    <h2>${work.machine} / ${work.project}</h2>
+    <h2>${work.machine} / ${work.project} · ${providerName(work.provider)}</h2>
     <code>${work.directory}</code>
     <p>${work.session}</p>
-    ${work.node === 'local' && html`<a href=${'#owned/' + encodeURIComponent(work.session)}>내 세션에서 열기</a>`}
+    ${work.provider !== 'codex' && work.node === 'local' && html`<a href=${'#owned/' + encodeURIComponent(work.session)}>내 세션에서 열기</a>`}
     ${
       data?.before &&
       html`<button
@@ -400,7 +442,7 @@ export function ManagerWorkDetail({ selection }) {
         이전 기록
       </button>`
     }
-    ${records.map((r) => html`<p class="owned-message">${r.text}</p>`)}
+    ${records.map((r) => html`<div class="owned-message"><small>${r.role === 'user' ? '사용자' : providerName(work.provider)}</small><p>${r.text}</p></div>`)}
     ${error && html`<p role="status">${error}</p>`}
     ${
       !readOnly &&

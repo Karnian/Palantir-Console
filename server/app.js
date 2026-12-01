@@ -1965,13 +1965,14 @@ function createApp(options = {}) {
   app.ownedSessionService = ownedSessionService;
   app.use('/api/owned-sessions', createOwnedSessionsRouter({ service: ownedSessionService }));
   app.use('/api/session-hub/snapshots', createSnapshotRefreshRouter({ service: snapshotRefreshService }));
+  let managerWork;
   if (sessionHubService) {
     if (managerWorkEnabled) {
       const { createManagerWork } = require('./services/managerWork');
       const { createManagerWorkRouter } = require('./routes/managerWork');
       const peers = options.managerWorkPeers ?? JSON.parse(process.env.PALANTIR_MANAGER_PEERS || '{}');
-      const work = createManagerWork({ db, nodeService, owned: ownedSessionService, peers });
-      app.use('/api/session-hub/work', createManagerWorkRouter({ work, hub: sessionHubService }));
+      managerWork = createManagerWork({ db, nodeService, owned: ownedSessionService, peers });
+      app.use('/api/session-hub/work', createManagerWorkRouter({ work: managerWork, hub: sessionHubService }));
     }
     app.use('/api/session-hub/chat', createSessionHubChatRouter({ service: sessionHubService }));
     app.use('/api/session-hub/memory', createSessionHubMemoryRouter({
@@ -2400,6 +2401,7 @@ function createApp(options = {}) {
     // disposeSession() itself calling app.shutdown) so every phase runs once.
     if (_shuttingDown) return Promise.resolve();
     _shuttingDown = true;
+    managerWork?.shutdown();
     const ownedShutdown = ownedSessionService.shutdown();
     const hubShutdown = sessionHubService?.shutdown();
     const snapshotShutdown = snapshotRefreshService.shutdown();

@@ -166,7 +166,8 @@ function AssistantLayout({ projects, initialTarget, initialPanel, chat, grid,
           disabled=${pane === 'right' && !right}
           onClick=${() => setMobilePane(pane)}>${label}</button>`)}
     </div>
-    <${SessionHubSidebar} inventory=${workContext && html`<${ManagerInventory} context=${workContext} onOpen=${openWork} />`} data=${data} projects=${projects} onAssistant=${close}
+    <${SessionHubSidebar} inventory=${workContext && html`<${ManagerInventory} context=${workContext} onOpen=${openWork}
+      onPrepare=${(project,provider)=>focusAssistant(`${project.machine}의 ${project.directory} (프로젝트 ${project.project})에서 ${provider==='codex'?'Codex':'Claude'} 새 세션으로 다음 작업을 맡아줘. `)} />`} data=${data} projects=${projects} onAssistant=${close}
       onConversation=${openConversation} onWork=${() => {
         setActiveItem('work'); setRight('work'); setMobilePane('right');
       }}
@@ -186,7 +187,8 @@ function AssistantLayout({ projects, initialTarget, initialPanel, chat, grid,
       ${right === 'owned' && workSelection && html`<${ManagerWorkDetail} key=${[workSelection.thread,workSelection.work.node,workSelection.work.id,workSelection.incarnation].join('/')}
         selection=${workSelection} />`}
       ${right === 'session' && html`<${SessionHubDetail} data=${data} selection=${selection}
-        revisionMismatch=${revisionMismatch} onAsk=${(key, rev) =>
+        revisionMismatch=${revisionMismatch} onContinue=${workContext && !workContext.readOnly ? (card,rev)=>
+          focusAssistant(`[[session:${card.key}@${rev}]]의 기존 기록을 확인하고 같은 기기·프로젝트의 새 ${card.provider==='codex'?'Codex':'Claude'} 세션에 맥락을 전달해줘. 이어서 할 일은 `) : null} onAsk=${(key, rev) =>
           focusAssistant(`이 세션 [[session:${key}@${rev}]] 지금 상태와 원래 목적 알려줘`)} />`}
       <div class="session-hub-manager-chat" hidden=${right !== 'manager'}
         aria-hidden=${right !== 'manager'} inert=${right !== 'manager' ? '' : null}>

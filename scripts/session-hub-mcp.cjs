@@ -40,9 +40,9 @@ function toolsFor(answers = false, managerWork = false) {
   if (managerWork) {
     tools.push(
       { name: 'list_work_targets', description: 'List registered projects and work receipts, or managed sessions in a project',
-        inputSchema: schema({ project: string(ID, 128) }) },
+        inputSchema: schema({ project: string(ID, 128), provider: filters.provider }) },
       { name: 'propose_work', description: 'Prepare a managed session instruction requested by the current user; delegated turns may send it',
-        inputSchema: schema({ project: string(ID, 128), session: string(ID, 128), incarnation: string(ID, 128),
+        inputSchema: schema({ project: string(ID, 128), provider: filters.provider, session: string(ID, 128), incarnation: string(ID, 128),
           instruction: string(null, 2000) }, ['project', 'instruction']) }
     );
   }

@@ -99,20 +99,22 @@ export function SessionHubSidebar({ data, projects = [], inventory, onAssistant,
       </div>
       <button class="ghost session-hub-nav" type="button" aria-current=${activeItem === 'work' ? 'page' : null}
           onClick=${onWork}>실행 현황</button>
+      <h2 class="session-hub-group-title">기존 세션 기록</h2>
       ${loading && html`<p role="status">${W.loading(load.done, load.total)}</p>`}
       ${error && html`<p role="alert">${W.error}</p>`}
       ${!loading && !error && !results.length && html`<p>${cards.length ? W.noResults : W.empty}</p>`}
+
       ${groups.map(group => html`<section key=${group.key} class="session-hub-group">
         <h2 class="session-hub-group-title">${group.label} <span>${group.cards.length}</span></h2>
         ${group.cards.map(card => html`<${SessionRow} key=${card.key} compact=${true}
           selected=${activeItem === card.key} card=${card}
           query=${query} now=${now} onOpen=${key => onOpenSession(key, load.rev, query)} />`)}
       </section>`)}
-      <details class="session-hub-coverage"><summary>수집 범위</summary><${Coverage} load=${load} /></details>
+      <details class="session-hub-coverage"><summary>수집 범위</summary><p>각 기기의 수집 시점을 기준으로 최근 14일 내 기록을 표시합니다.</p><${Coverage} load=${load} /></details>
     </div>
   </aside>`;
 }
-export function SessionHubDetail({ data, selection, revisionMismatch, onAsk }) {
+export function SessionHubDetail({ data, selection, revisionMismatch, onAsk, onContinue }) {
   const { cards, load, now, loading } = data;
   const selectedCard = cards.find(item => item.key === selection?.key);
   const query = selection?.query || '';
@@ -123,11 +125,14 @@ export function SessionHubDetail({ data, selection, revisionMismatch, onAsk }) {
     header.current?.focus({ preventScroll: true });
   }, [selection?.key]);
   useInitialTimelineScroll(detail, selection?.key, selectedCard, loading, load.rev);
+  const nativeId = card?.session_id;
+  const native = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(nativeId) &&
+    ['claude','codex'].includes(card.provider);
   const changed = revisionMismatch || (selection?.rev && load.rev && selection.rev !== load.rev);
   return html`<section ref=${detail} class="all-sessions-panel session-hub-detail" aria-label="세션 상세">
     <header class="session-hub-detail-header" ref=${header} tabindex="-1">
       ${changed && html`<p class="work-label" role="status">답변 뒤 갱신됨 · 현재 스냅샷을 표시합니다.</p>`}
-      ${card && html`<div class="work-meta"><span>${sessionDisplayStatusLabel(card, now)}</span>
+      ${card && html`<div class="work-meta"><span>${card.machine.label} · ${card.provider === 'codex' ? 'Codex' : 'Claude'} · ${card.repo_label||'폴더 미확인'}</span><span>${sessionDisplayStatusLabel(card, now)}</span>
         <span>${card.status.source === 'orca' ? 'Orca'
           : card.status.source === 'transcript' ? '기록' : '근거 없음'}</span>
         <${SnapshotTime} value=${card.status.evidence_at} label="근거" now=${now} />
@@ -135,6 +140,12 @@ export function SessionHubDetail({ data, selection, revisionMismatch, onAsk }) {
         ${card.snapshotLoad?.coverage.orca.state !== 'off' && html`<span>${card.orca_link.confirmed
           ? 'Orca 연결됨' : 'Orca 연결 미확정'}</span>`}
         <button class="ghost" type="button" onClick=${() => onAsk(card.key, load.rev)}>매니저에게 묻기</button>
+        ${onContinue && !changed && html`<button class="ghost" type="button" onClick=${()=>onContinue(card,load.rev)}>이 기록으로 새 작업</button>`}
+        ${native && html`<details><summary>원래 기기에서 열기</summary>
+          <p>${card.machine.label}의 원래 프로젝트 폴더에서 실행하세요. 열려 있는 세션과 별도로 작업하려면 대화를 분기할 수 있습니다.</p>
+          <p>원래 대화 <code>${card.provider==='codex'?'codex resume':'claude --resume'} ${nativeId}</code></p>
+          <p>대화 분기 <code>${card.provider==='codex'?'codex fork':'claude --fork-session --resume'} ${nativeId}</code></p>
+        </details>`}
       </div>`}
     </header>
     <div class="work-body">${card ? html`<${SessionCard} key=${card.key} card=${card}

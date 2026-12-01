@@ -7,14 +7,14 @@
 > **Direction (revised 2026-10-20, [direction brief](docs/specs/instruction-centric-direction-brief.md) §0.2)**
 > - Sessions started elsewhere (a terminal, Orca, ...) are **observed only**. Palantir does not send them instructions. Observation moves to the vendors' official hooks in SH2–SH3.
 > - **Orca is an optional integration and is off by default.** The core paths (observing sessions, status, instructions) work without Orca installed.
-> - The Manager can inspect Claude Code and Codex transcripts. With work delegation enabled it can also send instructions to owned Claude sessions in registered projects on connected nodes.
+> - The Manager can inspect Claude Code and Codex transcripts. With work delegation enabled it can also send instructions to managed Claude or Codex sessions in registered projects on connected nodes.
 > - The 3-tier delegation below (Top → Operator → Worker) is **dormant**. The code stays and is not deleted, but no new features go into it.
 
 ## Delegate across devices
 
 In an active authenticated session hub, set `PALANTIR_MANAGER_WORK=1` and restart the console. Send a message to review a proposal or use **작업 맡기기** to deliver an instruction to a matching owned session. For a new session, review its project settings and start it from the card. If startup takes longer, continue from the ready card. Use **관리 세션** to browse registered projects, open a session, or send a follow-up. The Manager thread retains each instruction, receipt, pending decision and correlated result.
 
-Install the same release and lockfile dependencies on each SSH execution node. Register its project directory within its Fleet exposed roots. Set the node's `node_prefix` to its Node binary directory when needed for noninteractive SSH. Configure `PALANTIR_MANAGER_PEERS` on the console with Fleet node IDs and remote absolute bridge paths, for example `{"ocr1":"/opt/palantir_console/scripts/manager-peer.cjs"}`. Each host uses its own `runtime/session-host` and verified Claude Max login. The owned host supports the pinned macOS arm64 and Linux x64 glibc binaries. External Claude and Codex transcripts remain available in the observed sessions list.
+Register each SSH project directory within its Fleet exposed roots. Codex requires an authenticated CLI available to that SSH account. For Claude, also install the matching console release and lockfile dependencies on the execution node. Set the node's `node_prefix` to its Node binary directory when needed for noninteractive SSH. For remote Claude sessions, configure `PALANTIR_MANAGER_PEERS` on the console with Fleet node IDs and remote absolute bridge paths, for example `{"ocr1":"/opt/palantir_console/scripts/manager-peer.cjs"}`. Each Claude host uses its own `runtime/session-host` and verified Claude Max login. The owned host supports the pinned macOS arm64 and Linux x64 glibc binaries. Codex uses the execution node’s CLI under the workspace-write sandbox with noninteractive approvals disabled. Follow-ups resume the exact native thread recorded on that node. The observed sessions list shows previous Claude and Codex transcripts with activity in the 14 days before each device’s snapshot. The detail view offers a Manager draft that references the record and, for native UUIDs, resume and fork commands for the original machine.
 
 
 ```

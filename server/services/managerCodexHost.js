@@ -1,0 +1,355 @@
+'use strict';
+const { randomUUID } = require('node:crypto');
+const { StringDecoder } = require('node:string_decoder');
+const { assertSpawnAllowed } = require('../utils/spawnGuard');
+const { redactSecrets } = require('./memorySanitize');
+const { error } = require('./managerWorkHost');
+const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+const LIMIT = 4 * 1024 * 1024;
+
+// Only start/resume thread IDs obtained from the CLI for this binding. User input travels over stdin.
+function createManagerCodexHost({ db, nodeService, clock = Date.now, launch = launchCodex }) {
+  const children = new Set();
+  const pendingKeys = new Set();
+  let closed = false;
+  const sessionById = db.prepare('SELECT * FROM manager_codex_sessions WHERE id=? AND binding=?');
+  const byKey = db.prepare(
+    'SELECT t.*, s.incarnation FROM manager_codex_turns t JOIN manager_codex_sessions s ON s.id=t.session_id WHERE t.request_key=? AND s.binding=?'
+  );
+  const finish = db.prepare(
+    "UPDATE manager_codex_turns SET state=?,result=?,ended_at=? WHERE request_key=? AND state='running'"
+  );
+  function receipt(row) {
+    if (!row) return null;
+    let state = row.state;
+    if (state === 'running' && row.owner_pid !== process.pid) {
+      try {
+        process.kill(row.owner_pid, 0);
+      } catch (err) {
+        if (err.code === 'ESRCH') {
+          state = 'uncertain';
+          finish.run(state, null, clock(), row.request_key);
+        }
+      }
+    }
+    return {
+      session: row.session_id,
+      incarnation: row.incarnation,
+      state: state === 'running' ? 'written' : state,
+      outcome:
+        {
+          completed: 'completed',
+          failed: 'errored',
+          uncertain: 'outcome_unknown',
+        }[state] || null,
+      summary: row.result?.slice(0, 800) || null,
+    };
+  }
+  // Recover interrupted turns even if the Manager thread that submitted them is archived.
+  for (const row of db.prepare("SELECT * FROM manager_codex_turns WHERE state='running' AND owner_pid<>?").all(process.pid))
+    receipt(row);
+  const started = (s) => ({
+    state: 'done',
+    session: s.id,
+    incarnation: s.incarnation,
+  });
+  const accepted = (result) => ({ acceptance: 'accepted', result });
+  async function call(endpoint, request) {
+    const { binding, directory, p } = endpoint;
+    const { op, session, incarnation, key } = request;
+    if (closed) throw error('host_unreachable');
+    if (op === 'sessions') {
+      return db
+        .prepare(
+          `SELECT s.id AS session,s.incarnation,s.vendor_thread,substr(t.instruction,1,180) AS recent,
+        t.state AS last_state,coalesce(t.created_at,s.created_at) AS activity FROM manager_codex_sessions s
+        LEFT JOIN manager_codex_turns t ON t.seq=(SELECT max(seq) FROM manager_codex_turns WHERE session_id=s.id)
+        WHERE s.binding=? ORDER BY activity DESC,s.id LIMIT 50`
+        )
+        .all(binding)
+        .map((s) => ({
+          session: s.session,
+          incarnation: s.incarnation,
+          title: 'Codex',
+          provider: 'codex',
+          recent: s.recent,
+          activity: s.activity,
+          state:
+            s.last_state === 'uncertain'
+              ? 'unknown'
+              : s.last_state === 'running'
+                ? 'busy'
+                : s.last_state === 'failed' && !s.vendor_thread
+                  ? 'failed'
+                  : 'alive',
+        }));
+    }
+    if (op === 'preview') {
+      const version = await cliVersion(await spawn(['--version']));
+      return {
+        ok: true,
+        provider: 'codex',
+        version,
+        cwd: directory,
+        sandbox: 'workspace-write',
+        approval_policy: 'never',
+      };
+    }
+    if (op === 'lookup') {
+      const s = db
+        .prepare('SELECT * FROM manager_codex_sessions WHERE binding=? AND start_key=?')
+        .get(binding, key);
+      return s ? started(s) : receipt(byKey.get(key, binding));
+    }
+    if (op === 'start') {
+      db.prepare(
+        'INSERT INTO manager_codex_sessions(id,incarnation,binding,directory,start_key,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(start_key) DO NOTHING'
+      ).run('cx_' + randomUUID(), randomUUID(), binding, directory, key, clock());
+      const s = db
+        .prepare('SELECT * FROM manager_codex_sessions WHERE binding=? AND start_key=?')
+        .get(binding, key);
+      if (!s) throw error('request_conflict');
+      return accepted(started(s));
+    }
+    const s = sessionById.get(session, binding);
+    if (!s || s.incarnation !== incarnation || s.directory !== directory) throw error('target_changed');
+    if (op === 'conversation') {
+      const rows = db
+        .prepare('SELECT * FROM manager_codex_turns WHERE session_id=? AND seq<? ORDER BY seq DESC LIMIT 17')
+        .all(session, request.before ?? Number.MAX_SAFE_INTEGER);
+      const busy = db
+        .prepare("SELECT 1 FROM manager_codex_turns WHERE session_id=? AND state IN ('running','uncertain')")
+        .get(session);
+      const page = rows.slice(0, 16);
+      const resumable =
+        s.vendor_thread || !db.prepare('SELECT 1 FROM manager_codex_turns WHERE session_id=?').get(session);
+      return {
+        can_send: !busy && !!resumable,
+        prompts: [],
+        before: rows.length > 16 ? page.at(-1).seq : null,
+        events: page.slice().reverse().flatMap((t) => [
+          {
+            provider: 'codex',
+            role: 'user',
+            created_at: t.created_at,
+            text: t.instruction,
+          },
+          ...(t.result
+            ? [
+                {
+                  provider: 'codex',
+                  role: 'assistant',
+                  created_at: t.ended_at,
+                  text: t.result,
+                },
+              ]
+            : []),
+        ]),
+      };
+    }
+    const prior = byKey.get(key, binding);
+    if (op === 'detail')
+      return {
+        receipt: prior?.session_id === session ? receipt(prior) : null,
+        questions: [],
+      };
+    if (op !== 'prompt') throw error('invalid_operation');
+    if (prior) {
+      if (prior.session_id !== session || prior.instruction !== request.instruction)
+        throw error('request_conflict');
+      return accepted(receipt(prior));
+    }
+    if (closed) throw error('host_unreachable');
+    if (
+      !s.vendor_thread &&
+      db.prepare("SELECT 1 FROM manager_codex_turns WHERE session_id=? AND state='failed'").get(session)
+    )
+      return { acceptance: 'rejected', code: 'codex_thread_unavailable' };
+    const reserved = db
+      .prepare(
+        `INSERT INTO manager_codex_turns(request_key,session_id,instruction,state,owner_pid,created_at)
+      VALUES(?,?,?,'running',?,?) ON CONFLICT DO NOTHING`
+      )
+      .run(key, session, request.instruction, process.pid, clock());
+    if (!reserved.changes) return { acceptance: 'rejected', code: 'session_busy' };
+    // The durable reservation precedes spawn. A lost SSH reply must never replay a turn.
+    pendingKeys.add(key);
+    let child;
+    try {
+      child = await spawn([
+        '--sandbox',
+        'workspace-write',
+        '--ask-for-approval',
+        'never',
+        'exec',
+        ...(s.vendor_thread ? ['resume', s.vendor_thread] : []),
+        '--json',
+        '--skip-git-repo-check',
+        '-',
+      ]);
+      if (closed) {
+        child.kill();
+        throw error('host_unreachable');
+      }
+      track(child, s, key, request.instruction);
+    } catch {
+      pendingKeys.delete(key);
+      if (closed) throw error('host_unreachable');
+      finish.run('failed', null, clock(), key);
+    }
+    return accepted(receipt(byKey.get(key, binding)));
+    function spawn(args) {
+      return launch({
+        node: p,
+        executor: nodeService.pickExecutor(p.node),
+        directory,
+        args,
+      });
+    }
+  }
+  function track(child, s, key, instruction) {
+    children.add(child);
+    let terminal,
+      thread = s.vendor_thread,
+      seenThread = false,
+      result = null,
+      broken = false,
+      buffer = '';
+    const decoder = new StringDecoder('utf8');
+    function line(raw) {
+      if (!raw.trim() || broken) return;
+      let event;
+      try {
+        event = JSON.parse(raw);
+      } catch {
+        broken = true;
+        return;
+      }
+      if (!event || typeof event.type !== 'string') {
+        broken = true;
+        return;
+      }
+      if (event.type === 'thread.started') {
+        if (
+          typeof event.thread_id !== 'string' ||
+          !UUID.test(event.thread_id) ||
+          (thread && thread !== event.thread_id)
+        ) {
+          broken = true;
+          return;
+        }
+        if (!thread) {
+          try {
+            db.prepare('UPDATE manager_codex_sessions SET vendor_thread=? WHERE id=?').run(event.thread_id, s.id);
+          } catch {
+            broken = true;
+            return;
+          }
+          thread = event.thread_id;
+        }
+        seenThread = true;
+      } else if (
+        event.type === 'item.completed' &&
+        event.item?.type === 'agent_message' &&
+        typeof event.item.text === 'string'
+      ) {
+        result = redactSecrets(event.item.text.slice(0, 16384)).text;
+      } else if (event.type === 'turn.completed' || event.type === 'turn.failed') terminal = event.type;
+    }
+    function done(state) {
+      pendingKeys.delete(key);
+      if (!children.delete(child) || closed) return;
+      try {
+        finish.run(state, state === 'completed' ? result : null, clock(), key);
+      } catch {
+        // Keep the reservation in doubt if the journal cannot persist the terminal event.
+        pendingKeys.add(key);
+      }
+    }
+    child.stdout.on('data', (chunk) => {
+      if (closed || broken) return;
+      buffer += decoder.write(chunk);
+      let end;
+      while ((end = buffer.indexOf('\n')) >= 0) {
+        if (end > LIMIT) {
+          broken = true;
+          break;
+        }
+        line(buffer.slice(0, end));
+        buffer = buffer.slice(end + 1);
+      }
+      if (buffer.length > LIMIT) broken = true;
+      if (broken) {
+        buffer = '';
+        child.kill();
+      }
+    });
+    child.stderr.resume();
+    child.once('error', () => done('failed'));
+    child.stdin.on('error', () => {
+      /* Process closure determines delivery. */
+    });
+    child.once('close', (code) => {
+      if (closed || !children.has(child)) return;
+      line(buffer + decoder.end());
+      done(
+        !broken && terminal === 'turn.completed' && seenThread && code === 0
+          ? 'completed'
+          : !broken && terminal === 'turn.failed'
+            ? 'failed'
+            : 'uncertain'
+      );
+    });
+    child.stdin.end(instruction);
+  }
+  function shutdown() {
+    if (closed) return;
+    closed = true;
+    for (const key of pendingKeys) finish.run('uncertain', null, clock(), key);
+    pendingKeys.clear();
+    for (const child of children) child.kill();
+    children.clear();
+  }
+  return { call, shutdown };
+}
+function launchCodex({ node, executor, directory, args }) {
+  const local = node.node === 'local';
+  const command = local ? process.env.CODEX_BIN || 'codex' : 'codex';
+  assertSpawnAllowed({ command, source: 'manager-codex' });
+  const env = {};
+  if (local)
+    for (const key of ['HOME', 'PATH', 'TMPDIR', 'LANG', 'USER', 'CODEX_HOME']) {
+      if (process.env[key]) env[key] = process.env[key];
+    }
+  return executor.spawnInteractive(command, args, {
+    cwd: directory,
+    env,
+    pathPrefix: node.node_prefix || undefined,
+  });
+}
+function cliVersion(child) {
+  return new Promise((resolve, reject) => {
+    let output = '';
+    const timeout = setTimeout(() => {
+      child.kill();
+      reject(error('codex_unavailable'));
+    }, 5000);
+    child.stdout.on('data', (part) => {
+      if (output.length < 256) output += part.toString();
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end();
+    child.stderr.resume();
+    child.once('error', () => {
+      clearTimeout(timeout);
+      reject(error('codex_unavailable'));
+    });
+    child.once('close', (code) => {
+      clearTimeout(timeout);
+      const version = /^codex(?:-cli)? (\d+\.\d+\.\d+(?:[-+.][\w.-]+)?)$/m.exec(output)?.[1];
+      if (code === 0 && version) resolve(version);
+      else reject(error('codex_unavailable'));
+    });
+  });
+}
+module.exports = { createManagerCodexHost };

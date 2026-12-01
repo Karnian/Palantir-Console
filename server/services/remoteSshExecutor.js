@@ -2338,7 +2338,7 @@ function createRemoteSshNodeExecutor(node, {
       const result = await runRemoteScript(`${cleanBootEnv} exec ${shq(runtime)} ${shq(bridge)}`, {
         input: JSON.stringify(request), timeoutMs: 15000, maxBuffer: 256 * 1024,
       });
-      if (result.code !== 0) throw new Error('peer_unavailable');
+      if (result.code !== 0) throw Object.assign(new Error('peer_unavailable'), { code: 'peer_unavailable' });
       const envelope = JSON.parse(result.stdout);
       if (envelope.error || !Object.hasOwn(envelope, 'value')) {
         throw Object.assign(new Error('peer_request_failed'), { code: envelope.error || 'peer_unavailable' });

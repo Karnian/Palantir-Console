@@ -30,7 +30,7 @@ function host(t) {
   };
   return { f, service };
 }
-function setup(t) {
+function setup(t, options = {}) {
   const database = createDatabase(':memory:');
   database.migrate();
   t.after(database.close);
@@ -54,6 +54,7 @@ function setup(t) {
     owned: local.service,
     nodeService: { pickExecutor: () => peer },
     peers: { remote: '/app/peer.cjs' },
+    ...options,
     clock: () => local.f.time,
   });
   const turn = { thread_id: 'thread', turn_id: 'turn-1' };
@@ -328,4 +329,190 @@ test('past execution conversation stays readable without exposing new execution 
   await assert.rejects(managerHostCall(service, { ...target, op: 'prompt', instruction: 'new' }), {
     code: 'target_changed',
   });
+});
+
+function syntheticCodex(t) {
+  const { EventEmitter } = require('node:events');
+  const { PassThrough } = require('node:stream');
+  const { randomUUID } = require('node:crypto');
+  const calls = [];
+  function launch({ args, node, directory }) {
+    const child = new EventEmitter();
+    for (const name of ['stdin', 'stdout', 'stderr']) child[name] = new PassThrough();
+    child.kill = () => child.emit('close', null, 'SIGTERM');
+    if (args[0] === '--version') {
+      child.stdin.resume();
+      setImmediate(() => {
+        child.stdout.write('codex-cli 1.2.3\n');
+        child.emit('close', 0);
+      });
+    } else {
+      const input = [];
+      child.stdin.on('data', (chunk) => input.push(chunk));
+      const thread = args.includes('resume') ? args[args.indexOf('resume') + 1] : randomUUID();
+      const emit = (event) => child.stdout.write(JSON.stringify(event) + '\n');
+      calls.push({
+        args,
+        node: node.node,
+        directory,
+        thread,
+        child,
+        input,
+        complete(text) {
+          emit({ type: 'thread.started', thread_id: thread });
+          emit({ type: 'turn.started' });
+          emit({
+            type: 'item.completed',
+            item: { type: 'agent_message', text },
+          });
+          emit({ type: 'turn.completed' });
+          child.emit('close', 0);
+        },
+      });
+    }
+    return child;
+  }
+  t.after(() => calls.forEach((c) => c.child.removeAllListeners()));
+  return { launch, calls };
+}
+
+test('Claude and Codex proposals in the same folder stay distinct and Codex follow-ups resume only the recorded thread', async (t) => {
+  const cli = syntheticCodex(t);
+  const { work, local, propose } = setup(t, { codexLaunch: cli.launch });
+  const a = await propose('p2'),
+    b = await propose('p2', { provider: 'codex' });
+  assert.notEqual(a.id, b.id);
+  assert.equal(b.provider, 'codex');
+  assert.equal(a.provider, 'claude');
+  const preview = await work.preview('thread', b.id);
+  assert.equal(preview.settings.provider, 'codex');
+  assert.equal(preview.settings.sandbox, 'workspace-write');
+  const first = (await work.execute('thread', b.id, preview.confirmation)).work;
+  assert.equal(first.stage, 'delivered');
+  assert.match(first.session_id, /^cx_/);
+  assert.equal(cli.calls.length, 1);
+  assert.equal(cli.calls[0].node, 'remote');
+  assert.equal(cli.calls[0].directory, cwd);
+  assert.equal(cli.calls[0].input.join(''), '독립 작업');
+  assert.ok(!cli.calls[0].args.includes('--dangerously-bypass-approvals-and-sandbox'));
+  await work.execute('thread', b.id);
+  const busy = await work.sessions('p2', 'codex');
+  assert.equal(busy.sessions[0].state, 'busy');
+  assert.equal(
+    (
+      await work.directConversation('p2', {
+        binding: busy.binding,
+        session: first.session_id,
+        incarnation: first.incarnation_id,
+      })
+    ).can_send,
+    false
+  );
+  cli.calls[0].complete('OCR 완료');
+  assert.equal((await work.inspect('thread', b.id)).work.summary, 'OCR 완료');
+  const next = {
+    instruction: '두 번째 작업',
+    request_id: 'different-run-1234',
+  };
+  const scope = { binding: busy.binding, session: first.session_id, incarnation: first.incarnation_id };
+  await work.directFollowup('thread', 'p2', scope, next);
+  await work.directFollowup('thread', 'p2', scope, next);
+  assert.equal(cli.calls.length, 2);
+  assert.equal(cli.calls[1].thread, cli.calls[0].thread);
+  assert.ok(cli.calls[1].args.includes('resume'));
+  cli.calls[1].complete('다음 결과');
+  const chat = await work.conversation('thread', b.id);
+  assert.equal(chat.events.length, 4);
+  assert.ok(chat.events.some((e) => e.text === 'OCR 완료'));
+  assert.ok(chat.can_send);
+  assert.equal((await work.sessions('p1', 'codex')).sessions.length, 0);
+  assert.equal(local.f.adapter.log.received.length, 0);
+});
+
+test('Codex stream loss preserves unknown receipt, blocks overlapping follow-up and never repeats execution', async (t) => {
+  const cli = syntheticCodex(t),
+    { work, propose } = setup(t, { codexLaunch: cli.launch });
+  const row = await propose('p1', { provider: 'codex' }),
+    preview = await work.preview('thread', row.id);
+  await work.execute('thread', row.id, preview.confirmation);
+  cli.calls[0].child.emit('close', 255);
+  const info = await work.inspect('thread', row.id);
+  assert.equal(info.work.outcome, 'outcome_unknown');
+  assert.equal(info.work.summary, null);
+  assert.equal((await work.conversation('thread', row.id)).can_send, false);
+  const follow = await work.followup('thread', row.id, {
+    instruction: 'next',
+    request_id: 'same-target-followup',
+  });
+  assert.equal(follow.work.outcome, 'session_busy');
+  assert.equal(cli.calls.length, 1);
+});
+
+test('closed owned sessions appear in the project inventory and open read-only', async (t) => {
+  const { work, local, start } = setup(t);
+  const row = await start('p1');
+  const snapshot = await local.service.snapshot(row.session_id);
+  snapshot.state.session.state = 'closed';
+  local.service.snapshot = async () => snapshot;
+  local.service.list = async () => ({
+    host: 'running',
+    sessions: [
+      {
+        id: row.session_id,
+        state: 'closed',
+        cwd,
+        incarnation: { id: row.incarnation_id, state: 'exited' },
+      },
+    ],
+  });
+  const list = await work.sessions('p1');
+  assert.equal(list.sessions[0].state, 'closed');
+  const scope = {
+    binding: list.binding,
+    session: row.session_id,
+    incarnation: row.incarnation_id,
+  };
+  assert.equal((await work.directConversation('p1', scope)).can_send, false);
+  await assert.rejects(
+    work.directFollowup('thread', 'p1', scope, {
+      instruction: 'x',
+      request_id: 'test-follow-1234',
+    }),
+    { code: 'target_changed' }
+  );
+});
+
+test('Codex-only SSH projects work without a Claude bridge', async (t) => {
+  const cli = syntheticCodex(t);
+  const { work, propose } = setup(t, { peers: {}, codexLaunch: cli.launch });
+  assert.deepEqual(work.targets().find((p) => p.project === 'p2').providers, ['codex']);
+  assert.deepEqual((await work.sessions('p2')).sessions, []);
+  await assert.rejects(propose('p2', { provider: 'claude' }), {
+    code: 'project_unavailable',
+  });
+  const row = await propose('p2', { provider: 'codex' });
+  const preview = await work.preview('thread', row.id);
+  await work.execute('thread', row.id, preview.confirmation);
+  cli.calls[0].complete('OCR 완료');
+  assert.equal((await work.inspect('thread', row.id)).work.summary, 'OCR 완료');
+});
+
+test('an unexpected Codex resume thread never supplies a result for the original session', async (t) => {
+  const cli = syntheticCodex(t);
+  const { work, propose } = setup(t, { codexLaunch: cli.launch });
+  const row = await propose('p1', { provider: 'codex' });
+  const preview = await work.preview('thread', row.id);
+  await work.execute('thread', row.id, preview.confirmation);
+  cli.calls[0].complete('원래 대화');
+  const next = await work.followup('thread', row.id, { request_id: 'follow-wrong-uuid', instruction: '후속 지시' });
+  const child = cli.calls[1].child;
+  child.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: require('node:crypto').randomUUID() }) + '\n');
+  cli.calls[1].complete('다른 대화의 응답');
+  const detail = await work.inspect('thread', next.work.id);
+  assert.equal(detail.work.outcome, 'outcome_unknown');
+  assert.equal(detail.work.summary, null);
+  const history = await work.conversation('thread', row.id);
+  assert.equal(history.can_send, false);
+  assert.ok(history.events.some((event) => event.text === '원래 대화'));
+  assert.ok(!history.events.some((event) => event.text === '다른 대화의 응답'));
 });

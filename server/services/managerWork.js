@@ -7,8 +7,16 @@ const { validateCwd } = require('./ownedSessionService');
 const { redactSecrets } = require('./memorySanitize');
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const { initializationDeadlineMs } = require('../sessionHost/pin');
+const { createManagerCodexHost } = require('./managerCodexHost');
+function providerFor(session, choice) {
+  if (session != null && typeof session !== 'string') throw error('invalid_request', 400);
+  const inferred = session?.startsWith('cx_') ? 'codex' : 'claude';
+  if (choice !== undefined && (!['claude', 'codex'].includes(choice) || (session && choice !== inferred)))
+    throw error('invalid_provider', 400);
+  return choice ?? inferred;
+}
 const terminal = new Set(['finished', 'failed']);
-function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.now }) {
+function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.now, codexLaunch }) {
   if (
     !peers ||
     typeof peers !== 'object' ||
@@ -38,6 +46,12 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     if (!request) throw error('receipt_unavailable');
     return request.request_key;
   }
+  const codex = createManagerCodexHost({
+    db,
+    nodeService,
+    clock,
+    launch: codexLaunch,
+  });
   const catalog = db.prepare(`SELECT p.id, p.name, p.directory, n.id AS node, n.name AS machine, n.kind,
     n.ssh_host, n.ssh_user, n.ssh_port, n.exposed_roots, n.node_prefix, n.cordoned, n.reachable, n.last_heartbeat_at, n.can_execute, n.files_only
     FROM projects p JOIN nodes n ON n.id=coalesce(p.node_id,'local') WHERE p.directory IS NOT NULL ORDER BY p.name,p.id`);
@@ -57,16 +71,17 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     )
       throw error('thread_not_active');
   };
-  const allowed = (p) =>
+  const allowed = (p, provider) =>
     p.can_execute &&
     !p.files_only &&
-    (p.node === 'local' || (p.kind === 'ssh' && Object.hasOwn(peers, p.node)));
+    (p.node === 'local' || (p.kind === 'ssh' && (provider !== 'claude' || Object.hasOwn(peers, p.node))));
   const targets = () =>
     catalog
       .all()
-      .filter(allowed)
+      .filter((p) => allowed(p))
       .map((p) => ({
         project: p.id,
+        providers: allowed(p, 'claude') ? ['claude', 'codex'] : ['codex'],
         name: p.name,
         directory: p.directory,
         node: p.node,
@@ -86,34 +101,67 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       directory,
     ]);
   }
-  async function resolve(project) {
+  async function resolve(project, provider = 'claude') {
     const p = catalog.all().find((p) => p.id === project);
-    if (!p || !allowed(p)) throw error('project_unavailable', 404);
+    if (!p || !allowed(p, provider)) throw error('project_unavailable', 404);
     const executor = p.node === 'local' ? null : nodeService.pickExecutor(p.node);
     const directory = executor ? await executor.assertWithinRoots(p.directory) : validateCwd(p.directory);
     const binding = projectBinding(p, directory);
     return {
       p,
+      provider,
       directory,
       binding,
       call: (data) =>
-        executor
-          ? executor.managerWork(peers[p.node], { ...data, directory })
-          : managerHostCall(owned, { ...data, directory }),
+        provider === 'codex'
+          ? codex.call({ binding, directory, p }, data)
+          : executor
+            ? executor.managerWork(peers[p.node], { ...data, directory })
+            : managerHostCall(owned, { ...data, directory }),
     };
   }
   async function bound(row) {
-    const endpoint = await resolve(row.project_id);
+    const endpoint = await resolve(row.project_id, row.provider ?? providerFor(row.session_id));
     if (endpoint.binding !== row.binding) throw error('project_binding_changed');
     return endpoint;
   }
-  async function sessions(project) {
-    const endpoint = await resolve(project);
-    return { binding: endpoint.binding, sessions: await endpoint.call({ op: 'sessions' }) };
+  async function sessions(project, provider) {
+    const endpoint = await resolve(project, providerFor(null, provider ?? 'codex'));
+    if (provider)
+      return {
+        binding: endpoint.binding,
+        sessions: await endpoint.call({ op: 'sessions' }),
+      };
+    const codexSessions = await codex.call(endpoint, { op: 'sessions' });
+    if (!allowed(endpoint.p, 'claude'))
+      return {
+        binding: endpoint.binding,
+        sessions: codexSessions,
+        providers: ['codex'],
+      };
+    try {
+      const claude = await resolve(project, 'claude');
+      if (claude.binding !== endpoint.binding) throw error('project_binding_changed');
+      const claudeSessions = await claude.call({ op: 'sessions' });
+      return {
+        binding: endpoint.binding,
+        sessions: [...claudeSessions.map((s) => ({ ...s, provider: 'claude' })), ...codexSessions],
+      };
+    } catch (err) {
+      if (!['host_unreachable', 'peer_unavailable', 'MCP_WRAPPER_RUNTIME_UNAVAILABLE'].includes(err.code))
+        throw err;
+      return {
+        binding: endpoint.binding,
+        sessions: codexSessions,
+        unavailable: ['claude'],
+      };
+    }
   }
   function proposal(handle, endpoint, spec) {
     active(handle.thread_id);
-    const target = hash([endpoint.binding, spec.project, spec.session || null, spec.incarnation || null]);
+    const identity = [endpoint.binding, spec.project, spec.session || null, spec.incarnation || null];
+    if (endpoint.provider === 'codex') identity.push('codex');
+    const target = hash(identity);
     if (handle.turn_id.startsWith('direct-')) {
       const previous = db
         .prepare('SELECT * FROM manager_work WHERE thread_id=? AND turn_id=?')
@@ -134,7 +182,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     const id = randomUUID();
     db.prepare(
       `INSERT INTO manager_work (id,thread_id,turn_id,project_id,node_id,binding,directory,project_name,node_name,
-      target,session_id,incarnation_id,instruction,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      target,session_id,incarnation_id,instruction,created_at,provider) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
     ).run(
       id,
       handle.thread_id,
@@ -149,7 +197,8 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       spec.session || null,
       spec.incarnation || null,
       spec.instruction,
-      clock()
+      clock(),
+      endpoint.provider
     );
     return get(id);
   }
@@ -161,7 +210,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       !!spec.session !== !!spec.incarnation
     )
       throw error('invalid_request', 400);
-    const endpoint = await resolve(spec.project);
+    const endpoint = await resolve(spec.project, providerFor(spec.session, spec.provider));
     if (listedBinding !== endpoint.binding) throw error('project_binding_changed');
     if (spec.session) {
       const rows = await endpoint.call({ op: 'sessions' });
@@ -264,7 +313,10 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
         incarnation: row.incarnation_id,
         key,
       });
-      return { work: absorb(row, 'prompt', info.receipt), questions: info.questions };
+      return {
+        work: absorb(row, 'prompt', info.receipt),
+        questions: info.questions,
+      };
     });
   }
   async function preview(thread, id) {
@@ -273,7 +325,10 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     if (row.session_id || !['proposed', 'starting'].includes(row.stage)) throw error('invalid_stage');
     const endpoint = await bound(row);
     const settings = await endpoint.call({ op: 'preview' });
-    return { settings, confirmation: settings.ok ? hash([id, endpoint.binding, settings]) : null };
+    return {
+      settings,
+      confirmation: settings.ok ? hash([id, endpoint.binding, settings]) : null,
+    };
   }
   async function execute(thread, id, confirmation, checkTurn = () => {}) {
     return locked(id, async () => {
@@ -286,7 +341,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
         active(thread);
         checkTurn();
         const p = catalog.all().find((item) => item.id === row.project_id);
-        if (!p || !allowed(p) || projectBinding(p, endpoint.directory) !== row.binding)
+        if (!p || !allowed(p, row.provider) || projectBinding(p, endpoint.directory) !== row.binding)
           throw error('project_binding_changed');
         if (p.cordoned) throw error('node_cordoned');
         if (p.node !== 'local' && p.last_heartbeat_at && !p.reachable) throw error('node_offline');
@@ -391,20 +446,28 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       before,
     });
   }
-  async function directTarget(project, { binding, session, incarnation }) {
-    const endpoint = await resolve(project);
+  async function directTarget(project, { binding, session, incarnation }, writable = true) {
+    const endpoint = await resolve(project, providerFor(session));
     if (endpoint.binding !== binding) throw error('project_binding_changed');
     const listed = await endpoint.call({ op: 'sessions' });
     if (
       !listed.some(
-        (item) => item.session === session && item.incarnation === incarnation && item.state === 'alive'
+        (item) =>
+          item.session === session &&
+          item.incarnation === incarnation &&
+          (!writable || item.state === 'alive')
       )
     )
       throw error('target_changed');
-    return { project_id: project, session_id: session, incarnation_id: incarnation, binding };
+    return {
+      project_id: project,
+      session_id: session,
+      incarnation_id: incarnation,
+      binding,
+    };
   }
   async function directConversation(project, scope, before) {
-    const target = await directTarget(project, scope);
+    const target = await directTarget(project, scope, false);
     return (await bound(target)).call({
       op: 'conversation',
       session: target.session_id,
@@ -417,7 +480,12 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
   }
   async function directFollowup(thread, project, scope, body) {
     active(thread);
-    return sendFollowup(thread, await directTarget(project, scope), body);
+    const previous = typeof body?.request_id === 'string' && db.prepare(
+      'SELECT project_id,session_id,incarnation_id FROM manager_work WHERE thread_id=? AND turn_id=?'
+    ).get(thread, 'direct-' + body.request_id);
+    const replay = previous && previous.project_id === project &&
+      previous.session_id === scope.session && previous.incarnation_id === scope.incarnation;
+    return sendFollowup(thread, await directTarget(project, scope, !replay), body);
   }
   async function sendFollowup(thread, parent, { instruction, request_id }) {
     if (
@@ -439,6 +507,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     return execute(thread, row.id);
   }
   return {
+    shutdown: codex.shutdown,
     targets,
     sessions,
     directConversation,
