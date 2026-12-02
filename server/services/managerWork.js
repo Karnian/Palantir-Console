@@ -363,11 +363,17 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
         if (p.node !== 'local' && p.last_heartbeat_at && !p.reachable) throw error('node_offline');
       }
       checkAdmission();
-      async function submit(command) {
+      async function submit(command, stage) {
+        const previous = row;
+        row = update(row, stage);
         try {
           return await endpoint.call(command);
         } catch (err) {
-          if (err.code === 'invalid_operation') throw err;
+          if (err.code === 'invalid_operation') {
+            // The peer explicitly refused the operation, so preserve the previous stage and request key.
+            row = update(row, previous.stage, previous.outcome, previous.summary);
+            throw err;
+          }
           if (
             ['target_changed', 'invalid_cwd', 'project_binding_changed', 'invalid_request_key'].includes(
               err.code
@@ -381,14 +387,13 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       async function sendPrompt() {
         checkAdmission();
         const key = requestKey(row, 'prompt', true);
-        row = update(row, 'sending');
         const result = await submit({
           op: 'prompt',
           key,
           session: row.session_id,
           incarnation: row.incarnation_id,
           instruction: row.instruction,
-        });
+        }, 'sending');
         return result.acceptance === 'rejected'
           ? update(row, 'failed', result.code)
           : absorb(row, 'prompt', result.result);
@@ -410,8 +415,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       if (phase === 'prompt') return { work: await sendPrompt() };
       checkAdmission();
       const key = requestKey(row, 'start', true);
-      row = update(row, 'starting');
-      const result = await submit({ op: 'start', key });
+      const result = await submit({ op: 'start', key }, 'starting');
       if (result.acceptance === 'rejected') return { work: update(row, 'failed', result.code) };
       row = absorb(row, 'start', result.result);
       const deadline = Date.now() + initializationDeadlineMs;
@@ -445,7 +449,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
         key,
         promptKey: requestKey(row, 'prompt'),
         question,
-        answer: trackWork(answer),
+        answer,
         behavior,
       });
       if (result.acceptance === 'rejected' || result.result?.state === 'rejected')
