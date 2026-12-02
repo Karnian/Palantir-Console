@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { once } = require('node:events');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
@@ -1278,11 +1279,20 @@ test('snapshot refresh button uses its cookie endpoint and reloads board data af
   assert.ok(loads >= 2);
 });
 
-function snapshotHookHarness(t) {
+function snapshotHookHarness(t, { effectDelay } = {}) {
   const requests = [];
+  const started = [];
+  const requestStarted = index => (started[index] ??= deferred()).promise;
   const env = boardEnv(t, (url, options) => {
-    const response = deferred(); requests.push({ url, options, ...response }); return response.promise;
+    const response = deferred();
+    const call = { url, options, ...response };
+    const index = requests.push(call) - 1;
+    (started[index] ??= deferred()).resolve(call);
+    return response.promise;
   });
+  if (effectDelay) {
+    env.window.preact.options.requestAnimationFrame = callback => env.window.setTimeout(callback, effectDelay());
+  }
   const polls = [];
   const schedule = env.window.setTimeout.bind(env.window);
   env.window.setTimeout = (fn, delay, ...args) => {
@@ -1298,7 +1308,7 @@ function snapshotHookHarness(t) {
   const status = (running, success = null) => ({ enabled: true, targets: [{ name: 'mac', running,
     last_success_at: success, last_result: success ? { code: 'ok' } : null }] });
   const unmount = () => env.render(null, env.document.getElementById('root'));
-  return { requests, polls, render, unmount, status, value: () => value, completions: () => completions };
+  return { requests, requestStarted, polls, render, unmount, status, value: () => value, completions: () => completions };
 }
 
 test('snapshot hook discards an older GET arriving after POST and an older POST arriving last', async t => {
@@ -1317,16 +1327,24 @@ test('snapshot hook discards an older GET arriving after POST and an older POST 
   assert.equal(fx.value().status.targets[0].running, true); assert.equal(fx.completions(), 0);
 });
 
-test('snapshot hook aborts GET and POST on effect change and discards both previous-generation responses', async t => {
-  const fx = snapshotHookHarness(t);
-  fx.render(true); await flushEffects();
-  const oldPost = fx.value().refresh(); await flushEffects();
-  fx.render(false); await flushEffects();
+test('snapshot hook aborts GET and POST on effect change and discards both previous-generation responses', { timeout: 5000 }, async t => {
+  let effectDelay = 0;
+  const fx = snapshotHookHarness(t, { effectDelay: () => effectDelay });
+  fx.render(true);
+  await fx.requestStarted(0);
+  const oldPost = fx.value().refresh();
+  const oldRequest = await fx.requestStarted(1);
+  const cleanedUp = once(oldRequest.options.signal, 'abort');
+  fx.render(false);
+  await cleanedUp;
   assert.equal(fx.requests[0].options.signal.aborted, true);
   assert.equal(fx.requests[1].options.signal.aborted, true);
-  fx.render(true); await flushEffects();
-  fx.requests[2].resolve(fx.status(true)); await flushEffects();
-  const newPost = fx.value().refresh(); await flushEffects();
+  // Simulate an effect that runs after the former 100 ms test delay.
+  effectDelay = 150;
+  fx.render(true);
+  (await fx.requestStarted(2)).resolve(fx.status(true)); await flushEffects();
+  const newPost = fx.value().refresh();
+  await fx.requestStarted(3);
   fx.requests[1].resolve(fx.status(false, 'old-post')); await oldPost; await flushEffects();
   fx.requests[0].resolve(fx.status(false, 'old-get')); await flushEffects();
   assert.equal(fx.value().status.targets[0].running, true); assert.equal(fx.value().busy, true);

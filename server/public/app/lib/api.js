@@ -101,10 +101,12 @@ export async function apiFetch(url, opts = {}) {
     window.addEventListener('pagehide', abortOnNavigation);
   }
   try {
+    // Start the first request in this call stack. Only retries wait.
+    retrySignal?.throwIfAborted();
+    let attempt = fetchJson(url, fetchOptions);
     for (;;) {
-      retrySignal?.throwIfAborted();
       try {
-        return await fetchJson(url, fetchOptions);
+        return await attempt;
       } catch (error) {
         // Once a keyed chain encounters drain, keep its budget through a
         // transport interruption during the handoff as well.
@@ -121,6 +123,8 @@ export async function apiFetch(url, opts = {}) {
         nextDelay = Math.min(nextDelay * 2, 8000);
         await waitForRetry(delay, retrySignal);
       }
+      retrySignal?.throwIfAborted();
+      attempt = fetchJson(url, fetchOptions);
     }
   } finally {
     hideNotice?.();

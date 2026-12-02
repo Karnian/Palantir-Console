@@ -128,6 +128,22 @@ test('keyed C1 send announces restarting and retries the identical body with bac
   assert.equal(env.context.hasPendingSubmissions(), false);
 });
 
+test('apiFetch starts GET and retryable POST synchronously', async t => {
+  const env = setup(t);
+  const started = [];
+  env.context.fetch = async (url, options) => {
+    started.push([url, options.method ?? 'GET']);
+    return response({ ok: true });
+  };
+  const get = env.context.apiFetch('/api/read');
+  assert.deepEqual(started, [['/api/read', 'GET']]);
+  const post = env.context.apiFetch('/api/keyed', {
+    method: 'POST', restartRetry: true, body: '{"request_id":"stable"}',
+  });
+  assert.deepEqual(started, [['/api/read', 'GET'], ['/api/keyed', 'POST']]);
+  assert.deepEqual(await Promise.all([get, post]), [{ ok: true }, { ok: true }]);
+});
+
 test('a non-keyed restart response announces the notice and only sends once', async t => {
   const env = setup(t);
   let calls = 0;
