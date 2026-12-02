@@ -49,6 +49,19 @@ function openOwnedDatabase(inputPath) {
   }
 }
 
+function migrationVersion(file, seenVersions) {
+  const match = /^(\d+)_.+\.sql$/.exec(file);
+  if (!match) throw new Error(`malformed migration filename "${file}"; expected NNN_name.sql`);
+  const version = Number(match[1]);
+  if (!Number.isSafeInteger(version) || version <= 0) {
+    throw new Error(`migration version must be a positive integer: "${file}"`);
+  }
+  const duplicate = seenVersions.get(version);
+  if (duplicate) throw new Error(`duplicate migration version ${version}: "${duplicate}" and "${file}"`);
+  seenVersions.set(version, file);
+  return version;
+}
+
 /**
  * Creates and initializes a SQLite database with WAL mode and migration support.
  * @param {string} dbPath - Path to the SQLite database file
@@ -67,24 +80,7 @@ function createDatabase(dbPath) {
     const seenVersions = new Map();
     const migrations = readdirSync(migrationsDir)
       .filter(file => file.endsWith('.sql'))
-      .map(file => {
-        const match = /^(\d+)_.+\.sql$/.exec(file);
-        if (!match) {
-          throw new Error(`malformed migration filename "${file}"; expected NNN_name.sql`);
-        }
-
-        const version = Number(match[1]);
-        if (!Number.isSafeInteger(version) || version <= 0) {
-          throw new Error(`migration version must be a positive integer: "${file}"`);
-        }
-
-        const duplicate = seenVersions.get(version);
-        if (duplicate) {
-          throw new Error(`duplicate migration version ${version}: "${duplicate}" and "${file}"`);
-        }
-        seenVersions.set(version, file);
-        return { file, version };
-      })
+      .map(file => ({ file, version: migrationVersion(file, seenVersions) }))
       .sort((a, b) => a.version - b.version);
 
     // Ensure schema_version table exists (bootstrap)
@@ -222,16 +218,16 @@ function planMigrations(db, files) {
   const applied = new Map((columns.length
     ? db.prepare(`SELECT version, ${checksumColumn} FROM schema_version ORDER BY version`).all()
     : []).map(row => [Number(row.version), row.content_sha256]));
-  const versions = new Set();
-  const plan = { pending: [], missing: [], checksumMismatch: [], checksumNull: [] };
+  const versions = new Map();
+  const plan = { pending: [], missing: [], checksumMismatch: [], checksumNull: [], invalidName: [] };
   for (const file of files) {
-    if (!Number.isSafeInteger(file.version) || file.version <= 0 || versions.has(file.version)) {
-      throw new Error(`invalid or duplicate migration version: ${file.file}`);
-    }
-    versions.add(file.version);
-    if (!applied.has(file.version)) plan.pending.push(file);
-    else if (applied.get(file.version) === null) plan.checksumNull.push(file);
-    else if (applied.get(file.version) !== file.checksum) plan.checksumMismatch.push(file);
+    if (typeof file.file === 'string' && !file.file.endsWith('.sql')) continue;
+    let version;
+    try { version = migrationVersion(file.file, versions); }
+    catch { plan.invalidName.push(file); continue; }
+    if (!applied.has(version)) plan.pending.push(file);
+    else if (applied.get(version) === null) plan.checksumNull.push(file);
+    else if (applied.get(version) !== file.checksum) plan.checksumMismatch.push(file);
   }
   plan.missing = [...applied.keys()].filter(version => !versions.has(version));
   return plan;

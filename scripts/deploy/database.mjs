@@ -52,8 +52,10 @@ export function planReleaseMigrations(release, file) {
     });
     db = new Database(canonicalDb(file), { readonly: true, fileMustExist: true });
     const plan = planMigrations(db, files);
-    const fields = ['pending', 'missing', 'checksumMismatch', 'checksumNull'];
-    if (!fields.every(key => Array.isArray(plan?.[key]))) fail('migration_check_unavailable');
+    const required = ['pending', 'missing', 'checksumMismatch', 'checksumNull', 'invalidName'];
+    if (!required.every(key => Array.isArray(plan?.[key]))) fail('migration_check_unavailable');
+    const fields = Object.keys(plan);
+    if (!fields.every(key => Array.isArray(plan[key]))) fail('migration_check_unavailable');
     if (fields.some(key => plan[key].length)) {
       fail(`migration_plan_not_empty (${fields.map(key => `${key}=${plan[key].length}`).join(', ')})`);
     }

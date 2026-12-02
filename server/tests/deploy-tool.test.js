@@ -371,6 +371,14 @@ test('refuses a candidate without planMigrations and mismatched SH1 generation',
   assert.deepEqual(ops(isolated), ['status']);
 });
 
+test('refuses a malformed candidate migration filename before drain', async t => {
+  const f = await fixture(t);
+  const migrations = path.join(f.release(newSha), 'server/db/migrations');
+  fs.writeFileSync(path.join(migrations, '001invalid.sql'), 'SELECT 1;');
+  await assert.rejects(f.cli(), /invalidName=1/);
+  assert.ok(!ops(f).includes('drain'));
+});
+
 test('drain deadline cancels and never restarts', async t => {
   const f = await fixture(t);
   f.old.inflight.c1 = 1;
