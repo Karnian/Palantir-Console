@@ -47,6 +47,7 @@ function createDeployControl({ socketPath, inflight }) {
   let httpServer;
   let commitResult;
   let metadata;
+  const admissionCallbacks = [];
 
   function accepting(id = null) {
     clearTimeout(drainTimer);
@@ -62,6 +63,11 @@ function createDeployControl({ socketPath, inflight }) {
 
   function markReady() {
     ready = true;
+  }
+
+  function onAdmission(callback) {
+    if (state === 'held') admissionCallbacks.push(callback);
+    else callback();
   }
 
   function acceptsWork(checkTurn) {
@@ -103,6 +109,10 @@ function createDeployControl({ socketPath, inflight }) {
       if (current !== 'held') return failure('invalid_state');
       if (!ready) return failure('not_ready');
       accepting(id);
+      for (const callback of admissionCallbacks.splice(0)) {
+        try { callback(); }
+        catch (err) { console.warn('[deploy-control] work startup failed:', err.message); }
+      }
       return { ok: true };
     }
     if (request.cmd === 'drain') {
@@ -125,7 +135,8 @@ function createDeployControl({ socketPath, inflight }) {
       accepting();
       return { ok: true };
     }
-    if (WORK_KINDS.some(kind => inflight.counts()[kind] > 0)) return failure('not_idle');
+    const counts = inflight.counts();
+    if (WORK_KINDS.some(kind => counts[kind] > 0)) return failure('not_idle');
     clearTimeout(drainTimer);
     state = 'committed';
     commitResult = commit();
@@ -171,7 +182,7 @@ function createDeployControl({ socketPath, inflight }) {
     controlServer?.close();
   }
 
-  return { listen, close, markReady, currentState, isReady: () => ready, acceptsWork, assertAccepting };
+  return { listen, close, markReady, onAdmission, currentState, isReady: () => ready, acceptsWork, assertAccepting };
 }
 
 module.exports = { createDeployControl, restarting };

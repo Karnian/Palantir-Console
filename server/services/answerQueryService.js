@@ -122,6 +122,6 @@ function createAnswerQueryService(options = {}) {
     });
     return shutdownPromise;
   }
-  return { query, shutdown };
+  return { query, shutdown, configValid: validConfig };
 }
 module.exports = { createAnswerQueryService };

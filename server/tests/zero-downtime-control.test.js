@@ -208,9 +208,24 @@ async function controlledApp(t, extra = {}) {
 
 test('held and draining gate work while an authenticated active C1 turn can continue', async t => {
   const c1 = serviceFixture(t);
+  const cwd = fs.realpathSync(process.cwd());
+  const target = { id: 'managed', cwd, state: 'active', incarnation: { id: 'incarnation', state: 'alive' } };
+  const delivered = [];
   const { app, port, control } = await controlledApp(t, {
     managerWorkEnabled: true, sessionHubServiceOptions: { ...c1.options, store: undefined },
+    ownedSessionService: {
+      list: async () => ({ host: 'running', sessions: [target] }),
+      snapshot: async () => ({ host: 'running', state: {
+        session: target, current_incarnation_id: target.incarnation.id, incarnations: [target.incarnation],
+      } }),
+      submit: async data => {
+        delivered.push(data);
+        return { acceptance: 'accepted', result: { state: 'written', session_id: target.id, incarnation_id: target.incarnation.id } };
+      },
+      shutdown: async () => {},
+    },
   });
+  const project = app.services.projectService.createProject({ name: 'managed', directory: cwd });
   const status = await control('status');
   assert.equal(status.state, 'held');
   assert.deepEqual(await control('admit', { deployId: 'test', bootId: 'wrong' }),
@@ -236,14 +251,19 @@ test('held and draining gate work while an authenticated active C1 turn can cont
   const c1Start = await request(app).post('/api/session-hub/chat/start').set('Cookie', COOKIE).set('Origin', 'http://localhost');
   assert.equal(c1Start.status, 200);
   const user = request(app).post('/api/session-hub/chat/message').set('Cookie', COOKIE).set('Origin', 'http://localhost');
-  assert.equal((await user.send({ thread_id: c1Start.body.thread_id, request_id: 'c1', text: 'task' })).status, 200);
-  const realHub = app.services.sessionHubService || app.sessionHubService;
-  const token = realHub.current();
+  assert.equal((await user.send({ thread_id: c1Start.body.thread_id, request_id: 'c1', text: 'task', delegate: true })).status, 200);
+  const token = app.sessionHubService.current();
+  const mcp = call => call.set('Authorization', 'Bearer ' + token);
   const id = { deployId: 'next' };
   assert.deepEqual(await control('drain', { ...id, deadlineMs: Date.now() + 450 }), { ok: true });
   await expectGated();
-  assert.equal((await request(app).get('/api/session-hub/work/targets?project=missing')
-    .set('Authorization', 'Bearer ' + token)).body.error, 'project_unavailable');
+  const targets = await mcp(request(app).get('/api/session-hub/work/targets?project=' + project.id));
+  assert.equal(targets.status, 200);
+  const proposal = await mcp(request(app).post('/api/session-hub/work/proposals'))
+    .send({ project: project.id, session: target.id, incarnation: target.incarnation.id, instruction: 'delegated task' });
+  assert.equal(proposal.status, 200);
+  assert.equal(proposal.body.stage, 'delivered');
+  assert.equal(delivered.length, 1);
   assert.deepEqual(await control('commit', id), { ok: false, error: 'not_idle' });
   assert.equal((await control('status')).state, 'draining');
   await until(() => app.deployControl.currentState() === 'accepting');
@@ -251,6 +271,21 @@ test('held and draining gate work while an authenticated active C1 turn can cont
   assert.deepEqual(await control('drain', { ...id, deadlineMs: Date.now() + 1000 }), { ok: true });
   assert.deepEqual(await control('cancel', { deployId: 'other' }), { ok: false, error: 'deploy_mismatch' });
   assert.deepEqual(await control('cancel', id), { ok: true });
+});
+
+test('status reflects which services have actually started and schedulers wait for admission', async t => {
+  const { control } = await controlledApp(t, {
+    operatorSchedulerEnabled: true, memoryDistillEnabled: true, distiller: async () => [],
+  });
+  const held = await control('status');
+  assert.equal(held.state, 'held');
+  assert.equal(held.services.operatorScheduler, false);
+  assert.equal(held.services.memoryDistill, false);
+  assert.equal(held.services.sessionHub, true);
+  await control('admit', { deployId: 'start', bootId: held.bootId });
+  const active = await control('status');
+  assert.equal(active.services.operatorScheduler, true);
+  assert.equal(active.services.memoryDistill, true);
 });
 
 test('index reports control metadata, enforces socket permissions and waits for explicit admission', async t => {
@@ -294,6 +329,27 @@ test('invalid configuration leaves health unready and refuses admission', async 
   assert.equal((await controlRequest(socketPath, 'status')).ready, false);
   assert.deepEqual(await controlRequest(socketPath, 'admit', { deployId: 'test' }), { ok: false, error: 'not_ready' });
   assert.equal((await controlRequest(socketPath, 'status')).state, 'held');
+});
+
+test('failed orphan recovery leaves the process held and unready', async t => {
+  const root = testDirectory(t);
+  const socketPath = path.join(root, 'control.sock');
+  const setup = `
+    const lifecycle = require(${JSON.stringify(require.resolve('../services/lifecycleService'))});
+    const create = lifecycle.createLifecycleService;
+    lifecycle.createLifecycleService = options => {
+      const service = create(options);
+      service.recoverOrphanSessions = async () => { throw new Error('test_recovery_failed'); };
+      return service;
+    };
+  `;
+  const app = startApp(t, { root, setup, env: { PALANTIR_CONTROL_SOCKET: socketPath } });
+  await app.waitFor(/Orphan session recovery failed: test_recovery_failed/);
+  await app.waitFor(/Palantir Console running/);
+  const status = await controlRequest(socketPath, 'status');
+  assert.equal(status.state, 'held');
+  assert.equal(status.ready, false);
+  assert.deepEqual(await controlRequest(socketPath, 'admit', { deployId: 'test' }), { ok: false, error: 'not_ready' });
 });
 
 function getResponse(port, url) {

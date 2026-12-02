@@ -130,27 +130,26 @@ const { createOperatorScheduler } = require('./services/operatorScheduler');
 const { createOperatorSchedulesRouter } = require('./routes/operatorSchedules');
 const { sanitizeMessage, ForbiddenError } = require('./utils/errors');
 
-function readGitSha() {
+function readGitRevision() {
+  const unknown = { gitSha: null, gitShaFull: null };
   try {
-    const result = spawnSync('git', ['rev-parse', 'HEAD'], {
+    const result = spawnSync('git', ['rev-parse', 'HEAD', '--short', 'HEAD'], {
       cwd: path.join(__dirname, '..'),
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 1000,
     });
-    if (result.error || result.status !== 0) return null;
-    const sha = String(result.stdout || '').trim();
-    return sha || null;
+    if (result.error || result.status !== 0) return unknown;
+    const [gitShaFull, gitSha] = result.stdout.trim().split('\n');
+    return gitShaFull && gitSha ? { gitShaFull, gitSha } : unknown;
   } catch (err) {
-    return null;
+    return unknown;
   }
 }
 
-const gitShaFull = readGitSha();
 const BOOT_INFO = Object.freeze({
   packageVersion: packageJson.version || null,
-  gitSha: gitShaFull?.slice(0, 7) ?? null,
-  gitShaFull,
+  ...readGitRevision(),
   startedAt: new Date().toISOString(),
   bootId: randomUUID(),
 });
@@ -1223,6 +1222,7 @@ function createApp(options = {}) {
     registry, ...options.answerQueryServiceOptions, observeState, store: options.observeSnapshotStore, inflight, deployControl: control,
   })) : null;
   app.answerQueryService = answerQueryService;
+  bootConfigValid &&= answerQueryService?.configValid !== false;
   const managerWorkEnabled = options.managerWorkEnabled ?? process.env.PALANTIR_MANAGER_WORK === '1';
   const sessionHubService = sessionHubActive ? createSessionHubService({
     baseUrl: () => {
@@ -1472,7 +1472,7 @@ function createApp(options = {}) {
     // recovery nor opts into boot drain must keep the gate OPEN, or every one of
     // its spawns strands as queued. This mirrors the pre-existing shouldBootDrain
     // seam so the two can never diverge.
-    admissionStartsClosed: Boolean(options.forceBootDrain) || !process.env.NODE_TEST_CONTEXT,
+    admissionStartsClosed: Boolean(options.controlSocket || options.forceBootDrain) || !process.env.NODE_TEST_CONTEXT,
   });
 
   // G4b §5j: goal 산출물 전달. Fires when a goal task is marked 'done' (the
@@ -1597,7 +1597,7 @@ function createApp(options = {}) {
     eventBus,
     managerMessageQueueService,
   });
-  managerMessageQueueService.start();
+  control.onAdmission(() => managerMessageQueueService.start());
   // OS: Operator-owned durable schedules. The service owns persisted schedule
   // and invocation state; the driver only materializes due rows and delivers
   // them through conversationService so identity/memory routing stays unified.
@@ -1626,7 +1626,10 @@ function createApp(options = {}) {
   });
   const operatorSchedulerEnabled = options.operatorSchedulerEnabled
     ?? (!process.env.NODE_TEST_CONTEXT && process.env.PALANTIR_OPERATOR_SCHEDULER !== '0');
-  const operatorSchedulerStarted = operatorSchedulerEnabled && !!operatorScheduler.start();
+  let operatorSchedulerStarted = false;
+  if (operatorSchedulerEnabled) control.onAdmission(() => {
+    operatorSchedulerStarted = Boolean(operatorScheduler.start());
+  });
   // v3 Phase 2+: whenever a manager slot (top or Operator) is cleared
   // — by explicit stop, liveness probe, or rotation — drop any lingering
   // parent-notice queue entries keyed by the dying run id so they cannot
@@ -1687,6 +1690,7 @@ function createApp(options = {}) {
       let missingReason = null;
 
       if (!distiller && !['auto', 'api', 'cli'].includes(requestedBackend)) {
+        bootConfigValid = false;
         missingReason = `Invalid PALANTIR_MEMORY_DISTILL_BACKEND: ${requestedBackend}`;
       } else if (!distiller && requestedBackend !== 'cli' && apiKey) {
         selectedBackend = 'anthropic_api';
@@ -1741,7 +1745,7 @@ function createApp(options = {}) {
           last_error: missingReason,
         };
         console.warn(`[memory-distill] scheduler NOT started: ${missingReason} (set PALANTIR_MEMORY_DISTILL=0 to silence)`);
-      } else {
+      } else control.onAdmission(() => {
         try {
           const distillService = createMemoryDistillService({ memoryService, distiller });
           const intervalMs = options.memoryDistillIntervalMs
@@ -1769,7 +1773,7 @@ function createApp(options = {}) {
           };
           console.warn(`[memory-distill] failed to start scheduler: ${err && err.message}`);
         }
-      }
+      });
     }
   }
   const getMemoryDistillStatus = () => ({ ...memoryDistillStatus });
@@ -2121,15 +2125,13 @@ function createApp(options = {}) {
   const shouldBootDrain = options.forceBootDrain || !process.env.NODE_TEST_CONTEXT;
   Promise.resolve(lifecycleService.recoverOrphanSessions())
     .then((sessions) => {
-      if (bootConfigValid) control.markReady();
-      // Recovery completion is the boot readiness boundary. Open first so the
-      // async drain below and direct API dispatch share the same admission rule.
-      lifecycleService.openAdmission();
       if (sessions.length > 0) {
         console.log(`[app] Recovered ${sessions.length} orphan session(s)`);
       }
-      if (shouldBootDrain) {
-        Promise.resolve(lifecycleService.drainAllQueues())
+      // Recovery and deployment admission must both complete before queued work starts.
+      control.onAdmission(() => {
+        lifecycleService.openAdmission();
+        if (shouldBootDrain) Promise.resolve(lifecycleService.drainAllQueues())
           .then((started) => {
             if (started > 0) {
               console.log(`[app] Started ${started} queued worker run(s)`);
@@ -2138,12 +2140,13 @@ function createApp(options = {}) {
           .catch((err) => {
             console.warn(`[app] Queue boot drain failed: ${err.message}`);
           });
-      }
+      });
+      if (bootConfigValid) control.markReady();
     })
     .catch((err) => {
       // Failure must not brick API dispatch, but automatically draining an
       // ownership state we failed to recover could overlap an orphan worker.
-      lifecycleService.openAdmission();
+      if (!options.controlSocket) lifecycleService.openAdmission();
       console.warn(`[app] Orphan session recovery failed: ${err.message}`);
       console.warn('[app] boot:drain_skipped_recovery_failed');
     });
@@ -2231,12 +2234,12 @@ function createApp(options = {}) {
     dbPath: options.database?.dbPath ?? null,
     services: {
       agentApi: actorTokenPolicy.capabilitiesEnabled,
-      operatorScheduler: operatorSchedulerStarted,
-      memoryDistill: !!memoryDistillScheduler,
+      get operatorScheduler() { return operatorSchedulerStarted; },
+      get memoryDistill() { return !!memoryDistillScheduler; },
       sessionHub: !!sessionHubService,
       managerWork: !!managerWork,
       snapshotRefresh: snapshotRefreshService.started,
-      answers: !!(observeState.on && answerQueryService && bootConfigValid),
+      answers: !!(observeState.on && answerQueryService && answerQueryService.configValid !== false),
     },
   };
   // R2-B.2: tests need direct service access to craft run rows with a
