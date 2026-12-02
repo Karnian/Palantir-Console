@@ -456,7 +456,9 @@ test('a held candidate that does not pass verification rolls back and admits old
 
 test('a still-held candidate remains safe to roll back after the former admit timeout', async t => {
   const f = await fixture(t, { healthFails: true });
-  assert.equal((await f.cli(deployArgs, { verifyMs: 310_000, pollMs: 100_000 })).result, 'rolled_back');
+  // The fixture advances the verification clock through fake sleeps. Its
+  // Unix socket still uses real timers, so allow the normal 1.5s status timeout.
+  assert.equal((await f.cli(deployArgs, { drainMs: 1500, verifyMs: 310_000, pollMs: 100_000 })).result, 'rolled_back');
   const restart = f.events.findLastIndex(event => event[2] === 'restart');
   assert.deepEqual(f.events[restart - 1], ctl('status'));
   assert.equal(f.current(), oldSha);
