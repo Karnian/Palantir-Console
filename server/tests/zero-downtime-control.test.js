@@ -487,6 +487,52 @@ test('index reports control metadata, enforces socket permissions and waits for 
   assert.equal((await controlRequest(socketPath, 'status')).state, 'accepting');
 });
 
+test('stale-socket cleanup serializes binding and preserves a replaced inode', async t => {
+  const Database = require('better-sqlite3');
+  const root = testDirectory(t);
+  const socketPath = path.join(root, 'control.sock');
+  const env = { PALANTIR_CONTROL_SOCKET: socketPath };
+  const old = startApp(t, { root, env });
+  await old.waitFor(/Palantir Console running/);
+  old.child.kill('SIGKILL');
+  assert.deepEqual(await old.exited, [null, 'SIGKILL']);
+  assert.ok(fs.lstatSync(socketPath).isSocket());
+
+  const bindLock = new Database(socketPath + '.bind-lock', { timeout: 0 });
+  bindLock.exec('BEGIN EXCLUSIVE');
+  try {
+    const blocked = startApp(t, { root, env });
+    assert.deepEqual(await blocked.exited, [1, null]);
+    assert.match(blocked.output, /control_socket_bind_locked/);
+    assert.ok(fs.lstatSync(socketPath).isSocket());
+  } finally { bindLock.close(); }
+
+  const backup = socketPath + '.stale';
+  const replacement = socketPath + '.replacement';
+  fs.writeFileSync(replacement, 'preserve me');
+  const setup = `
+    const fs = require('node:fs');
+    const net = require('node:net');
+    const connect = net.createConnection;
+    net.createConnection = (...args) => {
+      const socket = connect(...args);
+      if (args[0] === ${JSON.stringify(socketPath)}) socket.prependOnceListener('error', () => {
+        fs.renameSync(${JSON.stringify(socketPath)}, ${JSON.stringify(backup)});
+        fs.renameSync(${JSON.stringify(replacement)}, ${JSON.stringify(socketPath)});
+      });
+      return socket;
+    };
+  `;
+  const raced = startApp(t, { root, env, setup });
+  assert.deepEqual(await raced.exited, [1, null]);
+  assert.match(raced.output, /control_socket_changed/);
+  assert.equal(fs.readFileSync(socketPath, 'utf8'), 'preserve me');
+  fs.renameSync(backup, socketPath);
+  const recovered = startApp(t, { root, env });
+  await recovered.waitFor(/Palantir Console running/);
+  assert.equal((await controlRequest(socketPath, 'status')).state, 'held');
+});
+
 test('invalid configuration leaves health unready and refuses admission', async t => {
   const root = testDirectory(t);
   const socketPath = path.join(root, 'control.sock');

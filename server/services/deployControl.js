@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
+const Database = require('better-sqlite3');
 const { WORK_KINDS } = require('./inflight');
 
 const MAX_TIMER_MS = 2_147_483_647;
@@ -36,13 +37,34 @@ function createRequestGate(control, isBrokerRequest, captureTurn) {
   };
 }
 
-async function prepareSocket(socketPath) {
+function lockSocketBind(socketPath) {
   const directory = path.dirname(socketPath);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const parent = fs.lstatSync(directory);
   if (!parent.isDirectory() || parent.uid !== process.getuid() || (parent.mode & 0o777) !== 0o700) {
     throw new Error('invalid_control_socket_directory');
   }
+  // Keep the lock file in place so all contenders serialize on one inode.
+  const lockPath = `${socketPath}.bind-lock`;
+  if (!fs.existsSync(lockPath)) {
+    try { fs.closeSync(fs.openSync(lockPath, 'wx', 0o600)); }
+    catch (err) { if (err.code !== 'EEXIST') throw err; }
+  }
+  const info = fs.lstatSync(lockPath);
+  if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid() || (info.mode & 0o777) !== 0o600) {
+    throw new Error('invalid_control_socket_bind_lock');
+  }
+  const lock = new Database(lockPath, { timeout: 0, fileMustExist: true });
+  try { lock.exec('BEGIN EXCLUSIVE'); }
+  catch (err) {
+    lock.close();
+    if (err.code === 'SQLITE_BUSY' || err.code === 'SQLITE_LOCKED') throw new Error('control_socket_bind_locked');
+    throw err;
+  }
+  return lock;
+}
+
+async function prepareSocket(socketPath) {
   const stat = fs.lstatSync(socketPath, { throwIfNoEntry: false });
   if (!stat) return;
   if (!stat.isSocket() || stat.uid !== process.getuid()) throw new Error('invalid_control_socket');
@@ -57,6 +79,10 @@ async function prepareSocket(socketPath) {
       else reject(err);
     });
   });
+  const current = fs.lstatSync(socketPath, { throwIfNoEntry: false });
+  if (!current?.isSocket() || current.dev !== stat.dev || current.ino !== stat.ino) {
+    throw new Error('control_socket_changed');
+  }
   fs.unlinkSync(socketPath);
 }
 
@@ -188,16 +214,21 @@ function createDeployControl({ socketPath, inflight }) {
     if (!socketPath) return;
     metadata = info;
     httpServer = server;
-    await prepareSocket(socketPath);
-    controlServer = net.createServer(handlePeer);
-    await new Promise((resolve, reject) => {
-      controlServer.once('error', reject);
-      controlServer.listen(socketPath, () => {
-        try { fs.chmodSync(socketPath, 0o600); }
-        catch (err) { reject(err); return; }
-        resolve();
+    const lock = lockSocketBind(socketPath);
+    try {
+      await prepareSocket(socketPath);
+      controlServer = net.createServer(handlePeer);
+      await new Promise((resolve, reject) => {
+        controlServer.once('error', reject);
+        controlServer.listen(socketPath, () => {
+          try { fs.chmodSync(socketPath, 0o600); }
+          catch (err) { reject(err); return; }
+          resolve();
+        });
       });
-    });
+    } finally {
+      lock.close();
+    }
   }
 
   function close() {
