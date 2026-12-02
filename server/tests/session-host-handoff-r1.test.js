@@ -160,14 +160,24 @@ for (const execution of ['alive', 'orphaned', 'exited']) {
 }
 
 test('R1 actual SDK fake child spawn environment matches native handoff environment', async t => {
-  const previousHome = process.env.HOME;
+  const configKeys = ['CLAUDE_CONFIG_DIR', 'CLAUDE_SECURESTORAGE_CONFIG_DIR'];
+  const previous = Object.fromEntries(['HOME', ...configKeys].map(key => [key, process.env[key]]));
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-sdk-home-'));
+  // The adapter requires the default configuration root under the fixture HOME.
   process.env.HOME = home;
-  t.after(() => { process.env.HOME = previousHome; fs.rmSync(home, { recursive: true, force: true }); });
+  for (const key of configKeys) delete process.env[key];
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(home, { recursive: true, force: true });
+  });
   const sdk = await import('@anthropic-ai/claude-agent-sdk');
   const { fixture: sdkFixture } = require('./helpers/session-host-sdk');
   const f = await sdkFixture(t, sdk);
-  assert.equal((await f.start()).state, 'done');
+  const start = await f.start();
+  assert.equal(start.state, 'done', start.reason);
   const hostEnv = { ...f.spawns[0].opts.env };
   const parent = { ...hostEnv, ...Object.fromEntries(dirtyKeys.map(key => [key, 'dirty'])) };
   const command = buildHandoffCommand({ cwd: f.dir, home: hostEnv.HOME,
