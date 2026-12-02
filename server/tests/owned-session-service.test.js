@@ -80,7 +80,9 @@ test('mutation launches missing host, preserves key and distinguishes unknown an
   const accepted = await h.service.submit(req);
   assert.equal(accepted.acceptance, 'accepted'); assert.equal(accepted.request_key, req.request_key);
   assert.equal(h.f.adapter.log.starts.length, 1);
-  const conflict = await h.service.submit({ ...req, cwd: '/private/tmp' });
+  const otherCwd = fs.mkdtempSync(path.join(shortTempBase(), 'owned-conflict-'));
+  t.after(() => fs.rmdirSync(otherCwd));
+  const conflict = await h.service.submit({ ...req, cwd: otherCwd });
   assert.equal(conflict.acceptance, 'rejected'); assert.equal(conflict.code, 'fingerprint_conflict');
   h.boot = 'two'; await h.service.list(); assert.equal(h.reconciles, 1);
 });
