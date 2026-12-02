@@ -1,0 +1,1140 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const net = require('node:net');
+const path = require('node:path');
+const { once } = require('node:events');
+const test = require('node:test');
+const Database = require('better-sqlite3');
+const { isSpawnGuardActive } = require('../utils/spawnGuard');
+
+const oldSha = 'a'.repeat(40);
+const newSha = 'b'.repeat(40);
+const token = 'private-env-token-fixture';
+const socketUnit = 'palantir-console.socket';
+const serviceUnit = 'palantir-console.service';
+const counts = { c1: 0, work: 0, codex_turn: 0, owned: 0, snapshot: 0, answer: 0, http: 0 };
+const services = { agentApi: false, operatorScheduler: false, memoryDistillScheduler: false, owned: { protocol_generation: 1 } };
+const deployArgs = ['deploy', newSha, '--foreground'];
+const unit = (...argv) => ['systemctl', '--user', ...argv];
+
+function createDb(file) {
+  const db = new Database(file);
+  db.exec("CREATE TABLE schema_version (version INTEGER, checksum TEXT); INSERT INTO schema_version VALUES (1, 'ok')");
+  db.close();
+}
+
+async function fixture(t, options = {}) {
+  const { deployCli, acquireLock } = {
+    ...await import('../../scripts/deploy/deploy.mjs'), ...await import('../../scripts/deploy/database.mjs'),
+  };
+  const { readSettings } = await import('../../scripts/deploy/common.mjs');
+  const { healthProbe } = await import('../../scripts/deploy/probes.mjs');
+  assert.equal(isSpawnGuardActive(), true);
+  const home = fs.mkdtempSync('/tmp/pd-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const events = [];
+  const printed = [];
+  const old = { state: 'accepting', bootId: 'old-boot', gitShaFull: oldSha, deployId: null,
+    ready: true, inflight: { ...counts }, aborted: 0, services: structuredClone(services) };
+  let status = old;
+  let socketState = 'active';
+  let unitState = 'active';
+  let time = 100_000;
+  let restarting = 0;
+  let releaseCheck;
+  const httpServer = http.createServer((req, response) => {
+    events.push(['probe', req.url, status?.state]);
+    assert.equal(req.url, '/api/health');
+    assert.equal(req.headers.authorization, undefined);
+    if (options.healthFails && status?.gitShaFull === newSha) return response.writeHead(503).end();
+    const { gitShaFull, bootId, state: control, ready } = status ?? {};
+    const reportedBoot = options.wrongBootInAcceptingHealth && gitShaFull === newSha && control === 'accepting'
+      ? 'unverified-http-boot' : bootId;
+    response.end(JSON.stringify({ status: 'ok', gitShaFull, bootId: reportedBoot, control, ready, listenMode: 'socket' }));
+  });
+  httpServer.listen(0, '127.0.0.1');
+  await once(httpServer, 'listening');
+  t.after(() => new Promise(resolve => httpServer.close(resolve)));
+  const envFile = path.join(home, 'server.env');
+  const dbFile = path.join(home, 'production.sqlite');
+  const controlSocket = path.join(home, 'control.sock');
+  const shRuntime = path.join(home, 'sh1');
+  fs.writeFileSync(envFile, [
+    'HOST=127.0.0.1', `PORT=${httpServer.address().port}`, `PALANTIR_DB=${dbFile}`,
+    `PALANTIR_TOKEN=${token}`, `PALANTIR_CONTROL_SOCKET=${controlSocket}`,
+    `PALANTIR_SESSION_HOST_RUNTIME_DIR=${shRuntime}`, '',
+  ].join('\n'));
+  const settings = readSettings({ home, envFile });
+  old.dbPath = dbFile;
+  for (const dir of [settings.deployDir, settings.releases, settings.repo]) fs.mkdirSync(dir, { recursive: true });
+  createDb(dbFile);
+
+  function writeCandidate(directory, sha, installed) {
+    const dbDir = path.join(directory, 'server/db');
+    const serviceDir = path.join(directory, 'server/services');
+    fs.mkdirSync(path.join(dbDir, 'migrations'), { recursive: true });
+    fs.mkdirSync(serviceDir, { recursive: true });
+    fs.mkdirSync(path.join(directory, 'server/sessionHost'));
+    fs.writeFileSync(path.join(dbDir, 'migrations/001_base.sql'), 'select 1;');
+    fs.copyFileSync(path.join(__dirname, 'fixtures/deploy/database.cjs'), path.join(dbDir, 'database.js'));
+    fs.writeFileSync(path.join(serviceDir, 'snapshotTargets.js'), 'exports.parseSnapshotTargets = x => JSON.parse(x || "[]");');
+    fs.writeFileSync(path.join(serviceDir, 'actorTokenPolicy.js'), 'exports.resolveActorTokenPolicy = () => {};');
+    fs.writeFileSync(path.join(directory, 'server/sessionHost/protocol.js'), 'exports.PROTOCOL_GENERATION = 1;');
+    fs.symlinkSync(path.resolve(__dirname, '../../node_modules'), path.join(directory, 'node_modules'));
+    if (installed) fs.writeFileSync(path.join(directory, '.git-palantir-installed'), sha + '\n');
+  }
+  const release = sha => path.join(settings.releases, sha);
+  writeCandidate(release(oldSha), oldSha, true);
+  if (!options.uninstalled) writeCandidate(release(newSha), newSha, true);
+  const current = () => path.basename(fs.readlinkSync(settings.current));
+  const switchTo = sha => {
+    fs.rmSync(settings.current, { force: true });
+    fs.symlinkSync(path.join('releases', sha), settings.current);
+  };
+  switchTo(oldSha);
+
+  const server = net.createServer(connection => {
+    let buffer = '';
+    connection.setEncoding('utf8');
+    connection.on('error', () => {});
+    connection.on('data', data => {
+      buffer += data;
+      const end = buffer.indexOf('\n');
+      if (end < 0) return;
+      const message = JSON.parse(buffer.slice(0, end));
+      events.push(['control', message.cmd, ...Object.entries(message).filter(([key]) => key !== 'cmd')]);
+      let response;
+      if (!status) return connection.destroy();
+      switch (message.cmd) {
+        case 'status':
+          assert.deepEqual(Object.keys(message), ['cmd']);
+          if (options.changeBeforeStop && fs.existsSync(settings.intent)
+            && JSON.parse(fs.readFileSync(settings.intent)).phase === 'maintenance_stopping') {
+            status = options.changeBeforeStop(status);
+          }
+          response = status;
+          break;
+        case 'drain':
+          assert.deepEqual(Object.keys(message), ['cmd', 'deployId', 'deadlineMs']);
+          assert.equal(JSON.parse(fs.readFileSync(settings.intent)).phase, 'draining');
+          assert.ok(message.deadlineMs > time);
+          status = { ...status, state: 'draining', deployId: message.deployId };
+          response = { ok: true };
+          break;
+        case 'cancel':
+          assert.deepEqual(Object.keys(message), ['cmd', 'deployId']);
+          assert.equal(current(), oldSha);
+          status = { ...status, state: 'accepting', deployId: null };
+          response = { ok: true };
+          break;
+        case 'commit':
+          assert.deepEqual(Object.keys(message), ['cmd', 'deployId']);
+          assert.equal(current(), newSha);
+          assert.equal(JSON.parse(fs.readFileSync(settings.intent)).phase, 'committing');
+          if (options.notIdle) response = { error: 'not_idle' };
+          else {
+            status = { ...status, state: 'committed', aborted: 2 };
+            response = { committed: true, aborted: 2, closedAt: time - 10 };
+          }
+          break;
+        case 'admit':
+          assert.deepEqual(Object.keys(message), ['cmd', 'deployId', 'bootId']);
+          assert.equal(status.state, 'held');
+          assert.equal(message.bootId, status.bootId);
+          status = { ...status, state: 'accepting', deployId: message.deployId };
+          if (options.swapBootAfterAdmit) status.bootId = 'unverified-control-boot';
+          response = { ok: true };
+          break;
+        default: assert.fail('unexpected command ' + message.cmd);
+      }
+      // Deliberately split the line across writes.
+      const line = JSON.stringify(response) + '\n';
+      connection.write(line.slice(0, 2));
+      connection.end(line.slice(2));
+    });
+  });
+  server.listen(controlSocket);
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+
+  if (!options.noSh1) {
+    const capability = 'local-sh1-capability-fixture';
+    fs.mkdirSync(shRuntime);
+    fs.writeFileSync(path.join(shRuntime, 'capability'), capability);
+    let handshake = 0;
+    const sh1 = net.createServer(connection => {
+      connection.setEncoding('utf8');
+      let buffer = '';
+      connection.on('error', () => {});
+      connection.on('data', data => {
+        buffer += data;
+        if (!buffer.includes('\n')) return;
+        assert.deepEqual(JSON.parse(buffer), { type: 'hello', capability });
+        events.push(['sh1', 'hello']);
+        const generation = options.sh1Generations?.[handshake++] ?? 1;
+        connection.end(JSON.stringify({ type: 'hello', protocol_generation: generation }) + '\n');
+      });
+    });
+    sh1.listen(path.join(shRuntime, 'host.sock'));
+    await once(sh1, 'listening');
+    t.after(() => new Promise(resolve => sh1.close(resolve)));
+  }
+
+  const beforeRestart = { promise: new Promise(resolve => { releaseCheck = resolve; }), release: releaseCheck };
+  let unblock;
+  const blocked = new Promise(resolve => { unblock = resolve; });
+  const run = async (command, argv, runOptions) => {
+    assert.equal(typeof command, 'string');
+    assert.equal(argv.some(arg => arg.includes(token)), false);
+    assert.equal(JSON.stringify(runOptions).includes(token), false);
+    events.push([command, ...argv]);
+    if (command === 'systemd-run') return {};
+    if (command === 'git') {
+      const [verb, sub, , target, sha] = argv;
+      if (verb === 'rev-parse') {
+        if (argv.at(-1) === 'HEAD') return { stdout: path.basename(runOptions.cwd) + '\n' };
+        return { stdout: argv.at(-1).startsWith('a') ? oldSha + '\n' : newSha + '\n' };
+      }
+      if (verb === 'merge-base') return {};
+      if (verb === 'worktree' && sub === 'add') return writeCandidate(target, sha, false);
+      if (verb === 'worktree' && sub === 'remove') {
+        await options.beforeRemove?.();
+        return fs.rmSync(target, { recursive: true, force: true });
+      }
+    }
+    if (command === settings.node) {
+      if (argv[1] === 'ci') {
+        assert.ok(runOptions.env.NODE_EXTRA_CA_CERTS);
+        assert.ok(runOptions.env.PATH.startsWith(path.dirname(settings.node)));
+      } else {
+        assert.ok(argv.includes('--permission'));
+        assert.equal(runOptions.env.PALANTIR_LISTEN_MODE, 'direct');
+        assert.equal(runOptions.env.HOME, runOptions.cwd);
+        assert.equal(runOptions.env.NODE_EXTRA_CA_CERTS, undefined);
+      }
+      return {};
+    }
+    assert.equal(command, 'systemctl');
+    assert.equal(runOptions.env.NODE_EXTRA_CA_CERTS, undefined);
+    const action = argv[1];
+    if (action === 'show') {
+      const name = argv.at(-1);
+      if (argv[2] === '--property=EnvironmentFiles') {
+        return { stdout: options.unitEnvironment ?? `${envFile} (ignore_errors=no)\n` };
+      }
+      if (argv[2] === '--timestamp=us+utc') {
+        assert.deepEqual(argv.slice(3), ['--property=ActiveEnterTimestamp', '--value', serviceUnit]);
+        return { stdout: options.activeEnterTimestamp ?? '' };
+      }
+      if (argv[2] === '--all') {
+        assert.equal(argv[3], '--property=ActiveState,SubState,Job');
+        const active = name === serviceUnit ? unitState : socketState;
+        const sub = active === 'active' ? (name === serviceUnit ? 'running' : 'listening')
+          : active === 'activating' ? (options.activatingSub ?? 'auto-restart') : 'dead';
+        const state = { active, sub,
+          job: '', ...options.unitDetails?.[name] };
+        return { stdout: `ActiveState=${state.active}\nSubState=${state.sub}\nJob=${state.job}\n` };
+      }
+      if (argv[2] === '--property=ControlGroup') {
+        return { stdout: options.sharedCgroup ? '/shared' : `/user.slice/${name}` };
+      }
+      return { stdout: name === serviceUnit ? unitState : name === socketUnit ? socketState : options.sh1UnitState ?? 'inactive' };
+    }
+    if (action === 'reset-failed') {
+      if (options.acceptingOnReset) status = { ...status, state: 'accepting' };
+      return {};
+    }
+    if (action === 'stop') {
+      status = null;
+      socketState = unitState = 'inactive';
+      return {};
+    }
+    if (['restart', 'start'].includes(action)) {
+      if (options.pauseRestart && !restarting) {
+        beforeRestart.release();
+        await blocked;
+      }
+      restarting++;
+      const sha = current();
+      if (sha === newSha && options.startFailed) {
+        status = null;
+        unitState = options.startFailed === 'activating' ? 'activating' : 'failed';
+        return {};
+      }
+      unitState = socketState = 'active';
+      const candidate = sha === newSha;
+      status = { ...old, gitShaFull: sha, bootId: 'boot-' + restarting,
+        state: candidate && options.accepting ? 'accepting' : 'held',
+        ready: !candidate || !options.failed, deployId: null };
+      return {};
+    }
+    assert.fail('unexpected fake command: ' + argv.join(' '));
+  };
+  return {
+    settings, events, printed, old, release, current, switchTo, acquireLock, beforeRestart, unblock,
+    setStatus(value) { status = value; },
+    setUnit(value) { unitState = value; },
+    setSocket(value) { socketState = value; },
+    state: () => status,
+    get history() {
+      return fs.readFileSync(settings.history, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    },
+    intent(phase, extra) {
+      fs.writeFileSync(settings.intent, JSON.stringify({
+        phase, deployId: 'test-deploy', from: oldSha, to: newSha, oldBootId: old.bootId, ...extra,
+      }));
+    },
+    cli(argv = deployArgs, extra = {}) {
+      return deployCli(argv, { settings, run, deployId: 'test-deploy', print: msg => printed.push(msg),
+        drainMs: 4, verifyMs: 5, pollMs: 1, now: () => time, sleep: async ms => { time += ms; },
+        overflows: () => time > 100_000 ? 10 : 9, probe: healthProbe, ...extra });
+    },
+  };
+}
+
+const ops = fixture => fixture.events.filter(event => event[0] === 'control').map(event => event[1]);
+const ctl = (command, ...fields) => ['control', command, ...fields];
+const show = name => unit('show', '--property=ActiveState', '--value', name);
+const showEnv = unit('show', '--property=EnvironmentFiles', '--value', serviceUnit);
+const details = name => unit('show', '--all', '--property=ActiveState,SubState,Job', name);
+
+test('dry-run with an installed candidate leaves the tree and app untouched', async t => {
+  const f = await fixture(t);
+  const before = fs.readdirSync(f.settings.deployDir);
+  const result = await f.cli([...deployArgs, '--dry-run', '--no-install']);
+  assert.equal(result.result, 'dry_run');
+  assert.deepEqual(fs.readdirSync(f.settings.deployDir), before);
+  assert.equal(f.current(), oldSha);
+  assert.deepEqual(ops(f), ['status']);
+});
+
+test('dry-run installs only into a temporary worktree and reports unfinished intent', async t => {
+  const f = await fixture(t, { uninstalled: true });
+  assert.equal((await f.cli([...deployArgs, '--dry-run'])).result, 'dry_run');
+  assert.deepEqual(fs.readdirSync(f.settings.deployDir), []);
+  assert.deepEqual(fs.readdirSync(f.settings.releases), [oldSha]);
+  const add = f.events.find(event => event[1] === 'worktree' && event[2] === 'add');
+  assert.deepEqual(f.events.at(-1), ['git', 'worktree', 'remove', '--force', add[4]]);
+  assert.equal(fs.existsSync(add[4]), false);
+  f.intent('draining');
+  f.events.length = 0;
+  assert.equal((await f.cli([...deployArgs, '--dry-run'])).result, 'recovery_required');
+  assert.deepEqual(f.events, []);
+  assert.ok(fs.existsSync(f.settings.intent));
+});
+
+test('rejects an active unsupported profile', async t => {
+  const f = await fixture(t);
+  for (const name of ['agentApi', 'operatorScheduler', 'memoryDistillScheduler']) {
+    f.setStatus({ ...f.old, services: { ...services, [name]: true } });
+    await assert.rejects(f.cli(), /profile_unsupported/);
+  }
+  assert.ok(!ops(f).includes('drain'));
+  assert.equal(f.current(), oldSha);
+});
+
+for (const [kind, sql] of [
+  ['pending', 'DELETE FROM schema_version'],
+  ['missing', "INSERT INTO schema_version VALUES (2, 'ok')"],
+  ['checksumNull', 'UPDATE schema_version SET checksum = NULL'],
+  ['checksumMismatch', "UPDATE schema_version SET checksum = 'wrong'"],
+]) {
+  test('refuses migrations with ' + kind, async t => {
+    const f = await fixture(t);
+    const db = new Database(f.settings.db);
+    db.exec(sql);
+    db.close();
+    await assert.rejects(f.cli(), new RegExp(kind + '=1'));
+    assert.deepEqual(ops(f), ['status']);
+    assert.equal(f.current(), oldSha);
+  });
+}
+
+test('refuses a candidate without planMigrations and mismatched SH1 generation', async t => {
+  const f = await fixture(t);
+  const database = path.join(f.release(newSha), 'server/db/database.js');
+  fs.appendFileSync(database, '\nexports.planMigrations = undefined;\n');
+  await assert.rejects(f.cli(), /migration_check_unavailable/);
+  // A fresh candidate path avoids deliberately reloading an immutable release.
+  const isolated = await fixture(t, { sh1Generations: [2] });
+  await assert.rejects(isolated.cli(), /sh1_generation_mismatch/);
+  assert.deepEqual(ops(isolated), ['status']);
+});
+
+test('drain deadline cancels and never restarts', async t => {
+  const f = await fixture(t);
+  f.old.inflight.c1 = 1;
+  assert.equal((await f.cli()).result, 'drain_deadline');
+  assert.equal(f.events.at(-1)[1], 'cancel');
+  assert.equal(f.current(), oldSha);
+  assert.equal(f.state().state, 'accepting');
+  assert.ok(!f.events.some(event => ['restart', 'start'].includes(event[2])));
+});
+
+test('Codex alone may use the extended deadline', async t => {
+  const f = await fixture(t);
+  f.old.inflight.codex_turn = 1;
+  assert.equal((await f.cli([...deployArgs, '--codex-wait', '1'], { pollMs: 100 })).result, 'drain_deadline');
+  assert.deepEqual(f.events.find(event => event[1] === 'drain').at(-1), ['deadlineMs', 101_000]);
+});
+
+test('commit not_idle restores symlink before cancelling and never restarts', async t => {
+  const f = await fixture(t, { notIdle: true });
+  assert.equal((await f.cli()).result, 'not_idle');
+  assert.deepEqual(ops(f), ['status', 'status', 'drain', 'status', 'commit', 'status', 'cancel']);
+  assert.equal(f.current(), oldSha);
+  assert.equal(f.state().state, 'accepting');
+  assert.ok(!f.events.some(event => event[2] === 'restart'));
+});
+
+test('successful deploy follows the exact fake command and control sequence', async t => {
+  const f = await fixture(t, { uninstalled: true });
+  assert.equal((await f.cli()).result, 'deployed');
+  const id = ['deployId', 'test-deploy'];
+  assert.deepEqual(f.events, [
+    showEnv,
+    ['git', 'rev-parse', '--verify', newSha + '^{commit}'],
+    ['git', 'merge-base', '--is-ancestor', newSha, 'origin/main'],
+    show(socketUnit), ctl('status'), ['probe', '/api/health', 'accepting'],
+    ['git', 'worktree', 'add', '--detach', f.release(newSha), newSha],
+    [f.settings.node, path.join(path.dirname(f.settings.node), 'npm'), 'ci', '--omit=dev'],
+    ['sh1', 'hello'],
+    [f.settings.node, '--permission', '--allow-fs-read=*', f.events[9][3], '--allow-addons',
+      path.resolve(__dirname, '../../scripts/deploy/smoke.cjs'), path.join(f.release(newSha), 'server/index.js')],
+    ctl('status'), ctl('drain', id, ['deadlineMs', 100_004]), ctl('status'), ['sh1', 'hello'], ctl('commit', id),
+    unit('restart', serviceUnit), ctl('status'), ['probe', '/api/health', 'held'], ctl('status'),
+    ctl('admit', id, ['bootId', 'boot-1']), ctl('status'), ['probe', '/api/health', 'accepting'],
+  ]);
+  assert.equal(f.current(), newSha);
+  assert.equal(fs.existsSync(f.settings.intent), false);
+  assert.equal(f.history[0].gapMs, 10);
+  assert.equal(f.history[0].aborted, 2);
+  assert.equal(f.history[0].listenOverflowsDelta, 0);
+  assert.equal(f.printed.join('\n').includes(token), false);
+});
+
+test('a held candidate that does not pass verification rolls back and admits old', async t => {
+  const f = await fixture(t, { healthFails: true });
+  assert.equal((await f.cli()).result, 'rolled_back');
+  assert.equal(f.current(), oldSha);
+  assert.equal(f.state().gitShaFull, oldSha);
+  assert.equal(f.state().state, 'accepting');
+  assert.deepEqual(f.events.filter(event => ['restart', 'reset-failed'].includes(event[2])), [
+    unit('restart', serviceUnit), unit('reset-failed', serviceUnit), unit('restart', serviceUnit),
+  ]);
+  assert.deepEqual(ops(f).slice(-2), ['admit', 'status']);
+});
+
+test('an accepting candidate is never rolled back', async t => {
+  const f = await fixture(t, { accepting: true, healthFails: true });
+  assert.equal((await f.cli()).result, 'accepting_unverified');
+  assert.equal(f.current(), newSha);
+  assert.equal(f.state().state, 'accepting');
+  assert.equal(f.events.filter(event => event[2] === 'restart').length, 1);
+});
+
+test('a candidate that starts accepting after rollback intent is written is never restarted', async t => {
+  const f = await fixture(t, { healthFails: true, acceptingOnReset: true });
+  await assert.rejects(f.cli(), /manual_recovery_required/);
+  assert.equal(f.current(), newSha);
+  assert.equal(f.state().state, 'accepting');
+  assert.equal(JSON.parse(fs.readFileSync(f.settings.intent)).phase, 'rolling_back');
+  assert.equal(f.events.filter(event => event[2] === 'restart').length, 1);
+  assert.deepEqual(f.events.at(-1), ctl('status'));
+});
+
+test('deploy lock serializes concurrent runs across asynchronous steps', async t => {
+  const f = await fixture(t, { pauseRestart: true });
+  const first = f.cli();
+  try {
+    await f.beforeRestart.promise;
+    await assert.rejects(f.cli(), /deploy_locked/);
+  } finally { f.unblock(); }
+  assert.equal((await first).result, 'deployed');
+});
+
+test('default launch uses a transient unit and never passes credentials on argv', async t => {
+  const f = await fixture(t);
+  assert.deepEqual(await f.cli(['deploy', newSha]), { result: 'scheduled', deployId: 'test-deploy' });
+  assert.deepEqual(f.events, [[
+    'systemd-run', '--user', '--unit=palantir-deploy-test-deploy', '--collect', '--property=Type=exec',
+    '--setenv=PALANTIR_DEPLOY_ID=test-deploy', `--setenv=PALANTIR_DEPLOY_ENV_FILE=${f.settings.envFile}`,
+    '--', f.settings.node, path.resolve(__dirname, '../../scripts/deploy/deploy.mjs'), 'deploy', newSha, '--foreground',
+  ]]);
+  assert.equal(f.printed.join('\n').includes(token), false);
+});
+
+test('install-units refuses wildcard and resolves all placeholders without leaking env values', async t => {
+  const { installUnits } = await import('../../scripts/deploy/install-units.mjs');
+  const f = await fixture(t);
+  const { home, envFile } = f.settings;
+  const calls = [];
+  const opts = { home, run: async (file, argv) => calls.push([file, ...argv]), print: msg => f.printed.push(msg) };
+  for (const addr of ['0.0.0.0', '::', '0:0:0:0:0:0:0:0', '*', '']) {
+    await assert.rejects(installUnits(['--env-file', envFile, '--host', addr], opts), /wildcard_or_invalid_listen_address/);
+  }
+  const argv = [envFile, '--host', '::1', '--port', '4789', '--node', '/opt/pinned/bin/node',
+    '--session-host-unit', 'sh1-test.service', '--session-host-runtime-dir', f.settings.shRuntime];
+  const entries = await installUnits([...argv, '--dry-run'], opts);
+  assert.deepEqual(calls, []);
+  assert.equal(fs.existsSync(path.join(home, '.config/systemd/user')), false);
+  const units = Object.fromEntries(entries);
+  assert.match(units[socketUnit], /ListenStream=\[::1\]:4789/);
+  assert.match(units[serviceUnit], /ExecStart="\/opt\/pinned\/bin\/node" server\/index.js/);
+  assert.match(units[serviceUnit], /PALANTIR_SESSION_HOST_UNIT=sh1-test.service/);
+  assert.ok(units[serviceUnit].includes(`PALANTIR_SESSION_HOST_RUNTIME_DIR=${f.settings.shRuntime}`));
+  assert.ok(units[serviceUnit].includes(`EnvironmentFile=${envFile}\n`));
+  assert.ok(units[serviceUnit].includes(`PALANTIR_CONTROL_SOCKET=${f.settings.controlSocket}`));
+  assert.doesNotMatch(f.printed.join('\n'), /@[A-Z_]+@|private-env-token-fixture/);
+  await installUnits(argv, opts);
+  assert.deepEqual(calls, [unit('daemon-reload')]);
+  for (const [name, content] of entries) assert.equal(fs.readFileSync(path.join(home, '.config/systemd/user', name), 'utf8'), content);
+});
+
+for (const [phase, link] of [['draining', oldSha], ['switching', oldSha], ['switching', newSha], ['committing', newSha]]) {
+  test(`recover ${phase} with old boot and current ${link === oldSha ? 'old' : 'candidate'} cancels`, async t => {
+    const f = await fixture(t);
+    f.intent(phase);
+    f.switchTo(link);
+    f.setStatus({ ...f.old, state: 'draining', deployId: 'test-deploy' });
+    assert.equal((await f.cli(['recover'])).result, 'cancelled');
+    assert.equal(f.current(), oldSha);
+    assert.ok(!f.events.some(event => event[2] === 'restart'));
+    assert.deepEqual(ops(f), ['status', 'cancel']);
+  });
+}
+
+for (const phase of ['committing', 'restarting']) {
+  test('recover ' + phase + ' with a committed old boot restarts and admits', async t => {
+    const f = await fixture(t);
+    f.intent(phase, { commitStartedAt: 99_990 });
+    f.switchTo(newSha);
+    f.setStatus({ ...f.old, state: 'committed', deployId: 'test-deploy' });
+    assert.equal((await f.cli(['recover'])).result, 'deployed');
+    assert.equal(f.current(), newSha);
+    assert.equal(f.state().state, 'accepting');
+    assert.equal(f.history[0].gapEstimated, true);
+  });
+}
+
+for (const phase of ['restarting', 'rolling_back']) {
+  test(`recover ${phase} with candidate accepting retains its release`, async t => {
+    const f = await fixture(t);
+    f.intent(phase);
+    f.switchTo(newSha);
+    f.setStatus({ ...f.old, gitShaFull: newSha, state: 'accepting', bootId: 'new-boot' });
+    assert.equal((await f.cli(['recover'])).result, 'accepting_unverified');
+    assert.equal(f.current(), newSha);
+    assert.deepEqual(f.events, [showEnv, ctl('status')]);
+    assert.equal(fs.existsSync(f.settings.intent), false);
+  });
+}
+
+test('recover restarting with the ready held candidate finishes without restart', async t => {
+  const f = await fixture(t);
+  f.intent('restarting');
+  f.switchTo(newSha);
+  f.setStatus({ ...f.old, gitShaFull: newSha, state: 'held', bootId: 'new-boot' });
+  assert.equal((await f.cli(['recover'])).result, 'deployed');
+  assert.equal(f.current(), newSha);
+  assert.equal(f.state().state, 'accepting');
+  assert.ok(!f.events.some(event => event[2] === 'restart'));
+});
+
+test('recover restarting with failed service rolls back', async t => {
+  const f = await fixture(t);
+  f.intent('restarting');
+  f.switchTo(newSha);
+  f.setStatus(null);
+  f.setUnit('failed');
+  assert.equal((await f.cli(['recover'])).result, 'rolled_back');
+  assert.equal(f.current(), oldSha);
+  assert.equal(f.state().state, 'accepting');
+});
+
+test('recover rolling_back completes admission for a restarted old boot', async t => {
+  const f = await fixture(t);
+  f.intent('rolling_back');
+  f.setStatus({ ...f.old, state: 'held', bootId: 'old-restarted' });
+  assert.equal((await f.cli(['recover'])).result, 'rolled_back');
+  assert.equal(f.current(), oldSha);
+  assert.ok(!f.events.some(event => event[2] === 'restart'));
+});
+
+test('recover admitted only cleans intent and records history once', async t => {
+  const f = await fixture(t);
+  f.switchTo(newSha);
+  f.intent('admitted', { result: 'deployed' });
+  assert.equal((await f.cli(['recover'])).result, 'deployed');
+  f.intent('admitted', { result: 'deployed' });
+  assert.equal((await f.cli(['recover'])).result, 'deployed');
+  assert.deepEqual(f.events, []);
+  assert.equal(f.history.length, 1);
+  assert.equal(fs.existsSync(f.settings.intent), false);
+});
+
+test('recover cannot infer rollback from a missing socket while the app unit is active', async t => {
+  const f = await fixture(t);
+  f.intent('restarting');
+  f.switchTo(newSha);
+  f.setStatus(null);
+  await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+  assert.equal(f.current(), newSha);
+  assert.ok(fs.existsSync(f.settings.intent));
+  assert.ok(!f.events.some(event => event[2] === 'restart'));
+});
+
+test('a lost verification state after an attempted admit cannot trigger rollback', async t => {
+  const f = await fixture(t);
+  f.intent('restarting', { admitBootId: 'new-boot' });
+  f.switchTo(newSha);
+  f.setStatus(null);
+  f.setUnit('failed');
+  await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+  assert.equal(f.current(), newSha);
+  assert.ok(fs.existsSync(f.settings.intent));
+});
+
+test('maintenance backs up, migrates, and verifies candidate before admitting', async t => {
+  const f = await fixture(t);
+  const result = await f.cli(['maintenance', newSha, '--foreground']);
+  assert.equal(result.result, 'deployed');
+  assert.equal(f.current(), newSha);
+  assert.equal(f.state().state, 'accepting');
+  assert.deepEqual(f.events.filter(event => ['stop', 'start', 'restart'].includes(event[2])), [
+    unit('stop', socketUnit, serviceUnit), unit('start', socketUnit, serviceUnit),
+  ]);
+  assert.equal(hasCandidateMigration(f.settings.db), true);
+  assert.equal(hasCandidateMigration(result.backup), false);
+});
+
+for (const [label, changeBeforeStop] of [
+  ['inflight changes', status => ({ ...status, inflight: { ...status.inflight, work: 1 } })],
+  ['drain expires', status => ({ ...status, state: 'accepting', deployId: null })],
+]) {
+  test('maintenance refuses to stop if ' + label + ' after the drain poll', async t => {
+    const f = await fixture(t, { changeBeforeStop });
+    const result = await f.cli(['maintenance', newSha, '--foreground']);
+    assert.equal(result.result, 'drain_cancelled');
+    assert.ok(!f.events.some(event => event[2] === 'stop'));
+    assert.equal(f.current(), oldSha);
+    assert.equal(f.state().state, 'accepting');
+  });
+}
+
+test('maintenance drain deadline reserves enough time for the stop command', async t => {
+  const f = await fixture(t);
+  await f.cli(['maintenance', newSha, '--foreground']);
+  const drain = f.events.find(event => event[1] === 'drain');
+  assert.deepEqual(drain.at(-1), ['deadlineMs', 172_004]);
+  const stop = f.events.findIndex(event => event[2] === 'stop');
+  assert.deepEqual(f.events[stop - 1], ctl('status'));
+});
+
+function hasCandidateMigration(file) {
+  const db = new Database(file, { readonly: true, fileMustExist: true });
+  try {
+    return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'candidate_migration'").get());
+  } finally { db.close(); }
+}
+
+function makeMigrationFailAfterWriting(f) {
+  fs.appendFileSync(path.join(f.release(newSha), 'server/db/database.js'), `
+const create = exports.createDatabase;
+exports.createDatabase = file => {
+  const database = create(file);
+  return { ...database, migrate() { database.migrate(); throw new Error('failed migration'); } };
+};
+`);
+}
+
+test('live maintenance can restore a failed migration before starting the candidate', async t => {
+  const f = await fixture(t);
+  makeMigrationFailAfterWriting(f);
+  const renameSync = fs.renameSync;
+  const observed = [];
+  const db = fs.realpathSync(f.settings.db);
+  const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === db) {
+      observed.push([f.current(), ...f.events.slice(-2)]);
+      assert.equal(f.state(), null);
+    }
+    return renameSync(from, to);
+  });
+  let result;
+  try { result = await f.cli(['maintenance', newSha, '--foreground']); }
+  finally { mock.mock.restore(); }
+  assert.equal(result.result, 'rolled_back');
+  assert.deepEqual(observed, [[oldSha, details(socketUnit), details(serviceUnit)]]);
+  assert.deepEqual(f.events.filter(event => ['stop', 'start'].includes(event[2])), [
+    unit('stop', socketUnit, serviceUnit), unit('start', socketUnit, serviceUnit),
+  ]);
+  assert.equal(f.current(), oldSha);
+  assert.equal(f.state().state, 'accepting');
+  assert.equal(hasCandidateMigration(f.settings.db), false);
+  assert.equal(hasCandidateMigration(f.settings.db + '.before-restore-test-deploy'), true);
+});
+
+test('maintenance keeps migrations on a candidate already accepting', async t => {
+  const f = await fixture(t, { accepting: true });
+  const result = await f.cli(['maintenance', newSha, '--foreground']);
+  assert.equal(result.result, 'accepting_unverified');
+  assert.equal(f.current(), newSha);
+  assert.equal(hasCandidateMigration(f.settings.db), true);
+  assert.ok(!fs.existsSync(f.settings.db + '.before-restore-test-deploy'));
+});
+
+test('live maintenance leaves the DB intact when a candidate starts but fails verification', async t => {
+  const f = await fixture(t, { healthFails: true });
+  await assert.rejects(f.cli(['maintenance', newSha, '--foreground']), /manual_recovery_required/);
+  assert.equal(f.current(), oldSha);
+  assert.equal(f.state(), null);
+  assert.equal(hasCandidateMigration(f.settings.db), true);
+  assert.ok(!fs.existsSync(f.settings.db + '.before-restore-test-deploy'));
+  assert.match(f.printed.join('\n'), /restore-db.*--confirm-before-admit/);
+  assert.equal(f.events.filter(event => event[2] === 'start').length, 1);
+});
+
+test('database restore retains WAL and SHM files beside the pre-restore database', async t => {
+  const { restoreBeforeAdmit } = await import('../../scripts/deploy/database.mjs');
+  const f = await fixture(t);
+  const file = f.settings.db;
+  const backup = file + '.backup';
+  fs.copyFileSync(file, backup);
+  fs.writeFileSync(file + '-wal', 'saved WAL fixture');
+  fs.writeFileSync(file + '-shm', 'saved SHM fixture');
+  restoreBeforeAdmit(file, backup, 'test-deploy');
+  for (const [suffix, value] of [['-wal', 'saved WAL fixture'], ['-shm', 'saved SHM fixture']]) {
+    assert.equal(fs.readFileSync(file + '.before-restore-test-deploy' + suffix, 'utf8'), value);
+    assert.equal(fs.existsSync(file + suffix), false);
+  }
+});
+
+for (const sharedCgroup of [false, true]) {
+  test(`first cutover ${sharedCgroup ? 'rejects shared' : 'requires separate'} app and SH1 cgroups`, async t => {
+    const f = await fixture(t, { sharedCgroup });
+    fs.unlinkSync(f.settings.current);
+    f.setStatus(null);
+    f.setUnit('inactive');
+    f.setSocket('inactive');
+    if (sharedCgroup) {
+      await assert.rejects(f.cli(['maintenance', newSha, '--foreground']), /manual_recovery_required/);
+      assert.equal(fs.existsSync(f.settings.current), false);
+      assert.equal(hasCandidateMigration(f.settings.db), true);
+      assert.ok(!ops(f).includes('admit'));
+    } else {
+      assert.equal((await f.cli(['maintenance', newSha, '--foreground'])).result, 'deployed');
+      assert.equal(f.state().state, 'accepting');
+      assert.equal(f.current(), newSha);
+    }
+  });
+}
+
+test('nothing opens or closes a second descriptor for the locked SQLite file', async t => {
+  const f = await fixture(t);
+  fs.writeFileSync(f.settings.lock, '');
+  const opened = [];
+  const closed = [];
+  const lockFds = new Set();
+  const openSync = fs.openSync;
+  const closeSync = fs.closeSync;
+  const open = t.mock.method(fs, 'openSync', (file, ...args) => {
+    const fd = openSync(file, ...args);
+    if (file === f.settings.lock) {
+      opened.push(fd);
+      lockFds.add(fd);
+    }
+    return fd;
+  });
+  const close = t.mock.method(fs, 'closeSync', fd => {
+    if (lockFds.delete(fd)) closed.push(fd);
+    return closeSync(fd);
+  });
+  try { assert.equal((await f.cli()).result, 'deployed'); }
+  finally {
+    open.mock.restore();
+    close.mock.restore();
+  }
+  assert.deepEqual({ opened, closed }, { opened: [], closed: [] });
+});
+
+test('another process cannot acquire the lock while the first deploy is restarting', async t => {
+  const { execFile } = require('node:child_process');
+  const { promisify } = require('node:util');
+  const { assertSpawnAllowed } = require('../utils/spawnGuard');
+  const f = await fixture(t, { pauseRestart: true });
+  const first = f.cli();
+  try {
+    await f.beforeRestart.promise;
+    assertSpawnAllowed({ command: process.execPath, source: 'deploy-tool process lock test' });
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      path.join(__dirname, 'fixtures/deploy/competing-deploy.mjs'),
+      f.settings.home, f.settings.envFile, newSha,
+    ], { timeout: 5000 });
+    assert.equal(stdout.trim(), 'deploy_locked');
+  } finally { f.unblock(); }
+  assert.equal((await first).result, 'deployed');
+});
+
+test('declines to deploy if the selected env file differs from the unit EnvironmentFile', async t => {
+  const options = {};
+  const f = await fixture(t, options);
+  const another = path.join(f.settings.home, 'other server.env');
+  fs.copyFileSync(f.settings.envFile, another);
+  options.unitEnvironment = another + ' (ignore_errors=no)\n';
+  await assert.rejects(f.cli(), /unit_environment_mismatch/);
+  assert.deepEqual(f.events, [showEnv]);
+});
+
+for (const command of ['deploy', 'maintenance']) {
+  test(command + ' refuses a missing or different app DB path', async t => {
+    const f = await fixture(t);
+    const wrong = path.join(f.settings.home, 'other.sqlite');
+    fs.copyFileSync(f.settings.db, wrong);
+    for (const dbPath of [undefined, wrong]) {
+      f.setStatus({ ...f.old, dbPath });
+      await assert.rejects(f.cli([command, newSha, '--foreground']), /db_path_unverified/);
+    }
+    assert.ok(!ops(f).includes('drain'));
+    assert.ok(!f.events.some(event => event[2] === 'stop'));
+    assert.equal(f.current(), oldSha);
+  });
+}
+
+for (const [label, unitDetails] of [
+  ['queued stop', { [serviceUnit]: { job: 42 } }],
+  ['deactivating service', { [serviceUnit]: { active: 'deactivating', sub: 'stop-sigterm' } }],
+  ['inactive socket', { [socketUnit]: { active: 'inactive', sub: 'dead' } }],
+]) {
+  test('maintenance stopping recovery retains intent with a ' + label, async t => {
+    const f = await fixture(t, { unitDetails });
+    f.intent('maintenance_stopping', { mode: 'maintenance' });
+    f.setStatus({ ...f.old, state: 'draining', deployId: 'test-deploy' });
+    await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+    assert.ok(fs.existsSync(f.settings.intent));
+    assert.ok(f.events.some(event => JSON.stringify(event) === JSON.stringify(details(socketUnit))));
+    assert.ok(f.events.some(event => JSON.stringify(event) === JSON.stringify(details(serviceUnit))));
+    assert.ok(!ops(f).includes('cancel'));
+  });
+}
+
+test('maintenance stopping recovery proceeds once both units are inactive', async t => {
+  const f = await fixture(t);
+  f.intent('maintenance_stopping', { mode: 'maintenance' });
+  f.setStatus(null);
+  f.setSocket('inactive');
+  f.setUnit('inactive');
+  assert.equal((await f.cli(['recover'])).result, 'deployed');
+  assert.equal(f.current(), newSha);
+});
+
+for (const rollbackStep of ['current_reverted', 'db_restored']) {
+  test('maintenance recovery does not trust an interrupted ' + rollbackStep + ' marker', async t => {
+    const f = await fixture(t);
+    await seedMaintenanceRollback(f, 'maintenance_rolling_back', { rollbackStep, databaseRestored: true });
+    const before = fs.readFileSync(f.settings.db);
+    f.setStatus(null);
+    f.setSocket('inactive');
+    f.setUnit('inactive');
+    await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+    assert.equal(f.current(), oldSha);
+    assert.deepEqual(fs.readFileSync(f.settings.db), before);
+    assert.equal(hasCandidateMigration(f.settings.db), true);
+    assert.ok(fs.existsSync(f.settings.intent));
+    assert.ok(!f.events.some(event => event[2] === 'start'));
+  });
+}
+
+test('maintenance recovery checks the prior boot migration ledger before admitting', async t => {
+  const { databaseChecksum } = await import('../../scripts/deploy/database.mjs');
+  const f = await fixture(t);
+  const backup = path.join(f.settings.deployDir, 'maintenance-test-deploy.sqlite');
+  fs.copyFileSync(f.settings.db, backup);
+  const db = new Database(f.settings.db);
+  db.exec("INSERT INTO schema_version VALUES (2, 'unexpected')");
+  db.close();
+  f.intent('maintenance_rolling_back', { mode: 'maintenance', rollbackStep: 'starting_previous',
+    backupSha256: databaseChecksum(backup), databaseRestored: true });
+  f.setStatus({ ...f.old, bootId: 'held-old-restart', state: 'held' });
+  await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+  assert.ok(!ops(f).includes('admit'));
+  assert.ok(!f.events.some(event => event[2] === 'stop'));
+});
+
+test('gc holds the deploy lock until worktree removal completes', async t => {
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const f = await fixture(t, { beforeRemove: () => { started.resolve(); return resume.promise; } });
+  const sha = 'c'.repeat(40);
+  fs.mkdirSync(f.release(sha));
+  const marker = path.join(f.release(sha), '.git-palantir-installed');
+  fs.writeFileSync(marker, sha + '\n');
+  fs.utimesSync(marker, 1, 1);
+  const gc = f.cli(['gc']);
+  try {
+    await Promise.race([started.promise, gc]);
+    assert.ok(fs.existsSync(marker));
+    await assert.rejects(f.cli(), /deploy_locked/);
+  } finally { resume.resolve(); }
+  assert.deepEqual(await gc, { removed: [sha] });
+});
+
+for (const [label, options] of [
+  ['control', { swapBootAfterAdmit: true }],
+  ['public health', { wrongBootInAcceptingHealth: true }],
+]) {
+  test('admit keeps intent if ' + label + ' reports a different boot', async t => {
+    const f = await fixture(t, options);
+    await assert.rejects(f.cli(), /manual_recovery_required/);
+    const request = f.events.find(event => event[1] === 'admit');
+    assert.deepEqual(request.at(-1), ['bootId', 'boot-1']);
+    assert.equal(f.current(), newSha);
+    assert.equal(JSON.parse(fs.readFileSync(f.settings.intent)).admitBootId, 'boot-1');
+    assert.equal(fs.existsSync(f.settings.history), false);
+    assert.equal((await f.cli(['recover'])).result, 'accepting_unverified');
+    assert.equal(f.current(), newSha);
+    assert.equal(fs.existsSync(f.settings.intent), false);
+    assert.equal(f.history[0].result, 'accepting_unverified');
+    assert.equal(f.events.filter(event => event[2] === 'restart').length, 1);
+  });
+}
+
+test('verification timeout treats activating/auto-restart as a failed candidate', async t => {
+  const f = await fixture(t, { startFailed: 'activating' });
+  assert.equal((await f.cli()).result, 'rolled_back');
+  assert.equal(f.current(), oldSha);
+  assert.equal(f.state().state, 'accepting');
+});
+
+test('recovery leaves a restart loop or ordinary activation alone without proof', async t => {
+  for (const sub of ['auto-restart', 'start']) {
+    const f = await fixture(t, { activatingSub: sub });
+    f.intent('restarting');
+    f.switchTo(newSha);
+    f.setStatus(null);
+    f.setUnit('activating');
+    await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+    assert.equal(f.current(), newSha);
+    assert.ok(!f.events.some(event => event[2] === 'restart'));
+  }
+});
+
+test('a changed live SH1 generation cancels and reverts current immediately before commit', async t => {
+  const f = await fixture(t, { sh1Generations: [1, 2] });
+  await assert.rejects(f.cli(), /sh1_generation_mismatch/);
+  assert.deepEqual(f.events.filter(event => event[0] === 'sh1'), [['sh1', 'hello'], ['sh1', 'hello']]);
+  assert.deepEqual(ops(f).slice(-2), ['status', 'cancel']);
+  assert.ok(!ops(f).includes('commit'));
+  assert.ok(!f.events.some(event => event[2] === 'restart'));
+  assert.equal(f.current(), oldSha);
+  assert.equal(f.history[0].result, 'sh1_check_failed');
+});
+
+test('a reported SH1 generation cannot substitute for a missing live handshake', async t => {
+  const f = await fixture(t, { noSh1: true, sh1UnitState: 'active' });
+  await assert.rejects(f.cli(), /sh1_generation_unavailable/);
+  assert.ok(!ops(f).includes('drain'));
+  assert.equal(f.current(), oldSha);
+});
+
+function runbookBlocks(section) {
+  const docs = fs.readFileSync(path.resolve(__dirname, '../../docs/runbook-ocr2-ops.md'), 'utf8');
+  const start = docs.indexOf('### ' + section + '\n');
+  assert.ok(start >= 0);
+  const end = docs.indexOf('\n##', start + 1);
+  return [...docs.slice(start, end < 0 ? undefined : end).matchAll(/```(?:bash|sh)\n([\s\S]*?)```/g)]
+    .map(match => match[1]);
+}
+
+async function runRunbook(t, source, env = {}) {
+  const { execFile } = require('node:child_process');
+  const { promisify } = require('node:util');
+  const { assertSpawnAllowed } = require('../utils/spawnGuard');
+  const scratch = fs.mkdtempSync('/tmp/pd-book-');
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(scratch, 'palantir-console'));
+  fs.mkdirSync(path.join(scratch, '.local/share/palantir'), { recursive: true });
+  fs.writeFileSync(path.join(scratch, '.local/share/palantir/palantir.db'), 'fixture');
+  const script = path.join(scratch, 'runbook.bash');
+  fs.writeFileSync(script, source);
+  const fake = path.join(__dirname, 'fixtures/deploy/runbook-fakes.bash');
+  assertSpawnAllowed({ command: fake, source: 'deploy runbook test' });
+  try {
+    const { stdout, stderr } = await promisify(execFile)(fake, [script], {
+      env: { PATH: '/usr/bin:/bin', HOME: scratch, TEST_SHA: newSha, ...env },
+      timeout: 5000,
+    });
+    return { code: 0, output: stdout + stderr };
+  } catch (error) {
+    return { code: error.code, output: error.stdout + error.stderr };
+  }
+}
+
+test('runbook maintenance and cutover blocks fail fast and guard socket activation', async t => {
+  const maintenance = runbookBlocks('유지보수 배포');
+  const [checkSh1, stage, activate, revert] = runbookBlocks('첫 전환(1회)');
+  for (const block of [...maintenance, checkSh1, stage, activate, revert]) {
+    assert.ok(block.startsWith('set -euo pipefail\n'));
+  }
+  const [strict] = activate.split('\n');
+  const activationTail = activate.slice(activate.indexOf('"$node" "$tool" maintenance '));
+  const source = strict + '\n' + activationTail;
+  for (const [exitCode, expected] of [['1', 1], ['0', 1]]) {
+    const result = await runRunbook(t, source, { MAINTENANCE_RESULT: exitCode });
+    assert.equal(result.code, expected);
+    assert.match(result.output, /maintenance/);
+    assert.doesNotMatch(result.output, /systemctl.*enable.*palantir-console\.socket/);
+  }
+
+  const normal = await runRunbook(t, maintenance[0]);
+  assert.equal(normal.code, 1);
+  assert.doesNotMatch(normal.output, /git|maintenance/);
+  assert.match(revert, /test ! -L "\$root\/current"[\s\S]*test ! -e "\$root\/deploy\/intent\.json"[\s\S]*systemctl --user stop[\s\S]*cp -p "\$old_units\/palantir-console\.service"[\s\S]*enable --now palantir-console\.service/);
+});
+
+test('emergency runbook backs up only an inactive service and checks integrity before checkout', async t => {
+  const [source] = runbookBlocks('비상 수동 갱신');
+  const active = await runRunbook(t, source, { APP_STATE: 'active' });
+  assert.equal(active.code, 1);
+  assert.match(active.output, /systemctl --user stop palantir-console\.service/);
+  assert.doesNotMatch(active.output, /sqlite3|git checkout|npm ci|systemctl --user start/);
+
+  const badBackup = await runRunbook(t, source, { INTEGRITY_RESULT: 'corrupt' });
+  assert.equal(badBackup.code, 1);
+  assert.match(badBackup.output, /systemctl --user stop[\s\S]*ActiveState[\s\S]*sqlite3 .*\.backup[\s\S]*PRAGMA integrity_check/);
+  assert.doesNotMatch(badBackup.output, /git checkout|npm ci|systemctl --user start/);
+
+  const healthy = await runRunbook(t, source);
+  assert.equal(healthy.code, 0);
+  assert.match(healthy.output, /git checkout -q/);
+  assert.match(healthy.output, /npm ci[\s\S]*systemctl --user start/);
+});
+
+async function seedMaintenanceRollback(f, phase, extra = {}) {
+  const { databaseChecksum } = await import('../../scripts/deploy/database.mjs');
+  const backup = path.join(f.settings.deployDir, 'maintenance-test-deploy.sqlite');
+  fs.copyFileSync(f.settings.db, backup);
+  const db = new Database(f.settings.db);
+  db.exec("CREATE TABLE candidate_migration (id INTEGER); INSERT INTO schema_version VALUES (2, 'candidate')");
+  db.close();
+  f.intent(phase, { mode: 'maintenance', backupSha256: databaseChecksum(backup), ...extra });
+}
+
+test('recover never restores a database after an interrupted migration with the units stopped', async t => {
+  const f = await fixture(t);
+  await seedMaintenanceRollback(f, 'maintenance_migrating');
+  const before = fs.readFileSync(f.settings.db);
+  f.setStatus(null);
+  f.setSocket('inactive');
+  f.setUnit('inactive');
+  await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+  assert.deepEqual(fs.readFileSync(f.settings.db), before);
+  assert.equal(f.current(), oldSha);
+  assert.ok(!f.events.some(event => event[2] === 'start'));
+  assert.match(f.printed.join('\n'), /restore-db.*test-deploy/);
+});
+
+test('recover of a failed held maintenance candidate reverts code only and leaves units stopped', async t => {
+  const f = await fixture(t, { healthFails: true });
+  await seedMaintenanceRollback(f, 'maintenance_starting');
+  const before = fs.readFileSync(f.settings.db);
+  f.switchTo(newSha);
+  f.setStatus({ ...f.old, gitShaFull: newSha, bootId: 'candidate-held', state: 'held' });
+  await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+  assert.deepEqual(fs.readFileSync(f.settings.db), before);
+  assert.equal(f.current(), oldSha);
+  assert.equal(f.state(), null);
+  assert.ok(!f.events.some(event => event[2] === 'start'));
+  assert.match(f.printed.join('\n'), /restore-db.*test-deploy/);
+});
+
+test('a migration failure during resumed maintenance leaves the DB for the operator', async t => {
+  const f = await fixture(t);
+  makeMigrationFailAfterWriting(f);
+  f.intent('maintenance_stopping', { mode: 'maintenance' });
+  f.setStatus(null);
+  f.setSocket('inactive');
+  f.setUnit('inactive');
+  await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+  assert.equal(hasCandidateMigration(f.settings.db), true);
+  assert.match(f.printed.join('\n'), /restore-db.*test-deploy/);
+  assert.ok(!f.events.some(event => event[2] === 'start'));
+});
+
+test('recover resumes the old release if the backup already matches the database', async t => {
+  const f = await fixture(t);
+  const { databaseChecksum } = await import('../../scripts/deploy/database.mjs');
+  const backup = path.join(f.settings.deployDir, 'maintenance-test-deploy.sqlite');
+  fs.copyFileSync(f.settings.db, backup);
+  f.intent('maintenance_rolling_back', { mode: 'maintenance', rollbackStep: 'db_restored',
+    backupSha256: databaseChecksum(backup) });
+  f.setStatus(null);
+  f.setSocket('inactive');
+  f.setUnit('inactive');
+  const inode = fs.statSync(f.settings.db).ino;
+  assert.equal((await f.cli(['recover'])).result, 'rolled_back');
+  assert.equal(fs.statSync(f.settings.db).ino, inode);
+  assert.equal(f.state().state, 'accepting');
+});
+
+test('explicit restore refuses a running app and requires operator confirmation', async t => {
+  const f = await fixture(t);
+  await seedMaintenanceRollback(f, 'maintenance_rolling_back');
+  const argv = ['restore-db', 'test-deploy', '--confirm-before-admit'];
+  await assert.rejects(f.cli(argv.slice(0, 2)), /invalid_deploy_arguments/);
+  await assert.rejects(f.cli(argv), /manual_recovery_required/);
+  assert.equal(hasCandidateMigration(f.settings.db), true);
+  assert.ok(!f.events.some(event => event[2] === 'stop'));
+  f.setStatus(null);
+  f.setSocket('inactive');
+  f.setUnit('inactive');
+  assert.equal((await f.cli(argv)).result, 'rolled_back');
+  assert.equal(hasCandidateMigration(f.settings.db), false);
+  assert.equal(f.state().state, 'accepting');
+});
+
+for (const mode of ['maintenance', 'deploy']) {
+  test(mode + ' recovers a restart loop only with pre-restart activation inside the admit window', async t => {
+    for (const [label, activeEnterTimestamp, startIssuedAt, allowed] of [
+      ['older activation', 'Thu 1970-01-01 00:01:35.000000 UTC', 99_000, true],
+      ['new activation', 'Thu 1970-01-01 00:01:39.001000 UTC', 99_000, false],
+      ['expired admit window', 'Thu 1970-01-01 00:01:35.000000 UTC', 99_000, false],
+      ['missing activation history', '', 99_000, false],
+    ]) {
+      const f = await fixture(t, { activeEnterTimestamp });
+      const phase = mode === 'maintenance' ? 'maintenance_starting' : 'restarting';
+      if (mode === 'maintenance') await seedMaintenanceRollback(f, phase, { startIssuedAt });
+      else f.intent(phase, { startIssuedAt });
+      f.switchTo(newSha);
+      f.setStatus(null);
+      f.setUnit('activating');
+      const override = label === 'expired admit window' ? { now: () => 400_000, verifyMs: 0 } : {};
+      if (mode === 'deploy' && allowed) {
+        assert.equal((await f.cli(['recover'], override)).result, 'rolled_back');
+      } else {
+        await assert.rejects(f.cli(['recover'], override), /manual_recovery_required/);
+      }
+      assert.equal(f.current(), allowed ? oldSha : newSha, label);
+      if (mode === 'maintenance') {
+        assert.equal(hasCandidateMigration(f.settings.db), true, label);
+        assert.ok(!f.events.some(event => event[2] === 'start'), label);
+        assert.equal(f.events.some(event => event[2] === 'stop'), allowed, label);
+      }
+    }
+  });
+}
+
+test('recovery keeps an accepting maintenance candidate even when current had pointed back', async t => {
+  const f = await fixture(t);
+  await seedMaintenanceRollback(f, 'maintenance_rolling_back', {
+    admitBootId: 'admit-attempt', rollbackStep: 'current_reverted',
+  });
+  f.setStatus({ ...f.old, state: 'accepting', gitShaFull: newSha, bootId: 'different-boot' });
+  assert.equal((await f.cli(['recover'])).result, 'accepting_unverified');
+  assert.equal(f.current(), newSha);
+  assert.equal(hasCandidateMigration(f.settings.db), true);
+  assert.ok(!f.events.some(event => ['stop', 'start', 'restart'].includes(event[2])));
+  assert.equal(f.history[0].result, 'accepting_unverified');
+  assert.equal(fs.existsSync(f.settings.intent), false);
+});
