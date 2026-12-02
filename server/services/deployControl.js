@@ -28,7 +28,9 @@ function restarting(res) {
 function createRequestGate(control, isBrokerRequest, captureTurn) {
   return (req, res, next) => {
     if (control.currentState() === 'accepting') return next();
-    const route = req.path.replace(/\/$/, '');
+    let route = req.path.replace(/\/$/, '');
+    // Express decodes route parameters before dispatching them.
+    try { route = decodeURI(route); } catch { /* Malformed escapes cannot match a decoded parameter. */ }
     if (/^\/api\/health$/i.test(route)
       || req.method === 'POST' && /^\/api\/auth\/(?:login|logout)$/i.test(route)) return next();
     const work = WRITE_METHODS.has(req.method)

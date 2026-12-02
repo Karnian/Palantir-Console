@@ -322,7 +322,7 @@ test('held and draining gate work while an authenticated active C1 turn can cont
       ['patch', '/api/projects/project'], ['put', '/api/example'],
       ['get', '/API/USAGE/CODEX-STATUS/'], ['get', '/api/usage/providers'],
       ['get', '/api/owned-sessions/stream?since=0'], ['get', '/api/owned-sessions'],
-      ['get', '/api/conversations/operator%3Aexample/events'],
+      ['get', '/api/conversations/%6fperator%3Aexample/events'],
     ]) {
       const response = await request(app)[method](url);
       assert.equal(response.status, 503, `${method} ${url}`);
