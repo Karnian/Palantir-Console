@@ -47,7 +47,7 @@ function createInflight() {
     };
     responses.set(res, settle);
     res.once('finish', () => settle(false));
-    res.once('close', () => settle(!res.writableFinished));
+    res.once('close', () => settle(true));
     next();
   }
 
@@ -77,7 +77,7 @@ function createInflight() {
       httpIdle = undefined;
     }
     for (const [res, settle] of responses) {
-      settle(!res.writableFinished);
+      settle(true);
       res.destroy();
     }
   }

@@ -1,8 +1,10 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { EventEmitter } = require('node:events');
+const { EventEmitter, once } = require('node:events');
 const { PassThrough } = require('node:stream');
+const fs = require('node:fs');
+const http = require('node:http');
 const path = require('node:path');
 const { createInflight } = require('../services/inflight');
 const { createDatabase } = require('../db/database');
@@ -10,10 +12,11 @@ const { createManagerWork } = require('../services/managerWork');
 const { createManagerCodexHost } = require('../services/managerCodexHost');
 const { createOwnedSessionService } = require('../services/ownedSessionService');
 const { createSnapshotRefreshService } = require('../services/snapshotRefreshService');
-const { fixture } = require('./helpers/session-hub-fixture.cjs');
+const { fixture, COOKIE, request } = require('./helpers/session-hub-fixture.cjs');
 const { serviceFixture, until } = require('./helpers/session-hub-service-fixture.cjs');
 const { setup: answerFixture } = require('./helpers/answer-query-fixture.cjs');
-const { testDirectory } = require('./fixtures/zero-downtime');
+const { testDirectory, controlRequest, health, startApp } = require('./fixtures/zero-downtime');
+const restartingBody = { error: 'restarting', reason: 'restarting' };
 
 function fakeChild() {
   return Object.assign(new EventEmitter(), {
@@ -43,8 +46,7 @@ test('C1 registers before start, message and stop await and holds a receipt thro
   assert.equal(inflight.counts().c1, 0);
 });
 
-test('manager work registers before awaiting a peer and releases after storing the proposal', async t => {
-  const inflight = createInflight();
+function managerDatabase(t) {
   const database = createDatabase(':memory:');
   t.after(database.close);
   database.migrate();
@@ -56,6 +58,12 @@ test('manager work registers before awaiting a peer and releases after storing t
       VALUES ('remote','remote','ssh','user','remote','[]',1);
     INSERT INTO projects(id,name,directory,node_id) VALUES ('p','Project','/work','remote');
   `);
+  return db;
+}
+
+test('manager work registers before awaiting a peer and releases after storing the proposal', async t => {
+  const inflight = createInflight();
+  const db = managerDatabase(t);
   let withinRoots = async dir => dir;
   const work = createManagerWork({ db, inflight, peers: { remote: '/peer.cjs' },
     nodeService: { pickExecutor: () => ({
@@ -75,6 +83,41 @@ test('manager work registers before awaiting a peer and releases after storing t
   const row = await pending;
   assert.equal(db.prepare('SELECT stage FROM manager_work WHERE id=?').get(row.id).stage, 'proposed');
   assert.equal(inflight.counts().work, 0);
+});
+
+test('an unsupported remote operation returns peer_outdated and preserves the proposal', async t => {
+  const express = require('express');
+  const { createManagerWorkRouter } = require('../routes/managerWork');
+  const db = managerDatabase(t);
+  const keys = [];
+  const work = createManagerWork({ db, peers: { remote: '/peer.cjs' },
+    nodeService: { pickExecutor: () => ({
+      assertWithinRoots: async dir => dir,
+      managerWork: async (peer, command) => {
+        if (command.op === 'sessions') return [];
+        if (command.op === 'preview') return { ok: true };
+        assert.equal(command.op, 'start');
+        keys.push(command.key);
+        throw Object.assign(new Error('invalid_operation'), { code: 'invalid_operation' });
+      },
+    }) },
+  });
+  const { binding } = await work.sessions('p', 'claude');
+  const row = await work.propose({ thread_id: 'thread', turn_id: 'turn' },
+    { project: 'p', instruction: 'task' }, () => {}, binding);
+  const { confirmation } = await work.preview('thread', row.id);
+  const app = express();
+  app.use((req, res, next) => { req.auth = { method: 'cookie' }; next(); });
+  app.use(createManagerWorkRouter({ work }));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await request(app).post('/threads/thread/' + row.id + '/send')
+      .set('Origin', 'http://localhost').send({ confirmation });
+    assert.equal(response.status, 501);
+    assert.deepEqual(response.body, { error: 'peer_outdated' });
+    assert.equal(work.list('thread')[0].stage, 'proposed');
+  }
+  assert.equal(keys.length, 2);
+  assert.equal(keys[0], keys[1]);
 });
 
 test('Codex tracks the durable reservation before awaiting spawn until terminal persistence', async t => {
@@ -186,13 +229,6 @@ test('HTTP tracks until finish or abort and excludes all three SSE paths', () =>
   assert.equal(inflight.aborted(), 1);
 });
 
-const fs = require('node:fs');
-const http = require('node:http');
-const { once } = require('node:events');
-const { controlRequest, health, startApp } = require('./fixtures/zero-downtime');
-const { COOKIE, request } = require('./helpers/session-hub-fixture.cjs');
-const restartingBody = { error: 'restarting', reason: 'restarting' };
-
 async function controlledApp(t, extra = {}) {
   const fx = fixture(t);
   const socketPath = path.join(testDirectory(t), 'control.sock');
@@ -255,7 +291,8 @@ test('held and draining gate work while an authenticated active C1 turn can cont
   const token = app.sessionHubService.current();
   const mcp = call => call.set('Authorization', 'Bearer ' + token);
   const id = { deployId: 'next' };
-  assert.deepEqual(await control('drain', { ...id, deadlineMs: Date.now() + 450 }), { ok: true });
+  assert.deepEqual(await control('drain', { ...id, deadlineMs: Date.now() }), { ok: false, error: 'invalid_deadline' });
+  assert.deepEqual(await control('drain', { ...id, deadlineMs: Date.now() + 1000 }), { ok: true });
   await expectGated();
   const targets = await mcp(request(app).get('/api/session-hub/work/targets?project=' + project.id));
   assert.equal(targets.status, 200);
@@ -266,7 +303,7 @@ test('held and draining gate work while an authenticated active C1 turn can cont
   assert.equal(delivered.length, 1);
   assert.deepEqual(await control('commit', id), { ok: false, error: 'not_idle' });
   assert.equal((await control('status')).state, 'draining');
-  await until(() => app.deployControl.currentState() === 'accepting');
+  await until(() => app.deployControl.currentState() === 'accepting', 2000);
   assert.equal((await health(port)).control, 'accepting');
   assert.deepEqual(await control('drain', { ...id, deadlineMs: Date.now() + 1000 }), { ok: true });
   assert.deepEqual(await control('cancel', { deployId: 'other' }), { ok: false, error: 'deploy_mismatch' });
@@ -350,6 +387,33 @@ test('failed orphan recovery leaves the process held and unready', async t => {
   assert.equal(status.state, 'held');
   assert.equal(status.ready, false);
   assert.deepEqual(await controlRequest(socketPath, 'admit', { deployId: 'test' }), { ok: false, error: 'not_ready' });
+});
+
+test('SIGTERM after commit bounds shutdown even when cleanup never resolves', { timeout: 8000 }, async t => {
+  const root = testDirectory(t);
+  const socketPath = path.join(root, 'control.sock');
+  const setup = `
+    const appModule = require(${JSON.stringify(require.resolve('../app'))});
+    const create = appModule.createApp;
+    appModule.createApp = options => {
+      const app = create(options);
+      app.shutdown = () => new Promise(() => setInterval(() => {}, 1000));
+      return app;
+    };
+  `;
+  const app = startApp(t, { root, setup, env: {
+    PALANTIR_CONTROL_SOCKET: socketPath, PALANTIR_SHUTDOWN_WATCHDOG_MS: '20000',
+  } });
+  await app.waitFor(/Palantir Console running/);
+  const id = { deployId: 'fast' };
+  assert.deepEqual(await controlRequest(socketPath, 'admit', id), { ok: true });
+  assert.deepEqual(await controlRequest(socketPath, 'drain', { ...id, deadlineMs: Date.now() + 1000 }), { ok: true });
+  assert.equal((await controlRequest(socketPath, 'commit', id)).committed, true);
+  const stoppedAt = Date.now();
+  app.child.kill('SIGTERM');
+  assert.deepEqual(await app.exited, [0, null]);
+  assert.match(app.output, /Forcing exit after timeout/);
+  assert.ok(Date.now() - stoppedAt < 3000);
 });
 
 function getResponse(port, url) {

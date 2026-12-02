@@ -1,6 +1,8 @@
 const { once } = require('node:events');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
+const http = require('node:http');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { Worker } = require('node:worker_threads');
@@ -83,11 +85,9 @@ function startApp(t, { root, listener, env, setup = '', setListenPid = listenPid
   return { child, exited, waitFor, get output() { return output; } };
 }
 
-module.exports = { inheritedListener, startApp, testDirectory };
-
 function controlRequest(socketPath, cmd, fields = {}) {
   return new Promise((resolve, reject) => {
-    const socket = require('node:net').createConnection(socketPath);
+    const socket = net.createConnection(socketPath);
     let data = '';
     socket.setEncoding('utf8');
     socket.once('connect', () => socket.write(JSON.stringify({ cmd, ...fields }) + '\n'));
@@ -102,7 +102,7 @@ function controlRequest(socketPath, cmd, fields = {}) {
 
 function health(port) {
   return new Promise((resolve, reject) => {
-    const req = require('node:http').get({ host: '127.0.0.1', port, path: '/api/health', agent: false }, res => {
+    const req = http.get({ host: '127.0.0.1', port, path: '/api/health', agent: false }, res => {
       let body = '';
       res.setEncoding('utf8');
       res.on('data', chunk => { body += chunk; });
@@ -117,4 +117,4 @@ function health(port) {
   });
 }
 
-Object.assign(module.exports, { controlRequest, health });
+module.exports = { inheritedListener, startApp, testDirectory, controlRequest, health };

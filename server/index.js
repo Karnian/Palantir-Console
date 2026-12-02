@@ -32,7 +32,6 @@ if (listenMode === 'socket') {
   }
 }
 
-
 const {
   prepareActorTokenEnvironment,
   resolveDotEnvPath,

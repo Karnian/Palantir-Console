@@ -29,6 +29,19 @@ test('socket activation adopts fd 3 with a string PID and clears activation from
   assert.equal(response.status, 200);
 });
 
+test('socket activation refuses to boot if its child inherits the listener', async t => {
+  const listener = await inheritedListener(t);
+  const setup = `
+    const children = require('node:child_process');
+    const spawn = children.spawnSync;
+    children.spawnSync = (command, args, options) =>
+      spawn(command, args, { ...options, stdio: ['ignore', 'ignore', 'ignore', 3] });
+  `;
+  const app = startApp(t, { root: testDirectory(t), listener, setup });
+  assert.deepEqual(await app.exited, [1, null]);
+  assert.match(app.output, /socket_activation_fd_inherited/);
+});
+
 for (const [name, env, setListenPid, expected] of [
   ['wrong PID', {}, 'process.env.LISTEN_PID = "0";', /invalid_socket_activation/],
   ['wrong descriptor count', { LISTEN_FDS: '2' }, undefined, /invalid_socket_activation/],
