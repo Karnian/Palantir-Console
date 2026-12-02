@@ -87,18 +87,8 @@ export function verifyBackup(file, expectedChecksum) {
   integrityCheck(file);
 }
 
-export function databaseMatchesBackup(file, expectedChecksum) {
+function databaseMatchesBackup(file, expectedChecksum) {
   return !fs.existsSync(file + '-wal') && !fs.existsSync(file + '-shm') && databaseChecksum(file) === expectedChecksum;
-}
-
-export function sameMigrationState(file, backupPath) {
-  const read = filePath => {
-    const db = new DatabaseSync(filePath, { readOnly: true });
-    try { return db.prepare('SELECT * FROM schema_version ORDER BY version').all(); }
-    finally { db.close(); }
-  };
-  try { return JSON.stringify(read(file)) === JSON.stringify(read(backupPath)); }
-  catch { return false; }
 }
 
 export async function backupAndMigrate({ file, backupPath, release, onBackup }) {
