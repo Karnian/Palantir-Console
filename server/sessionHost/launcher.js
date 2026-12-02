@@ -247,7 +247,7 @@ async function ensureHost({ runtimeDir, entry = path.join(__dirname, 'main.js'),
     throw Object.assign(new Error('legacy_credential_mode'), { code: 'legacy_credential_mode' });
   }
   const unit = process.env.PALANTIR_SESSION_HOST_UNIT;
-  if (unit !== undefined && !/^[A-Za-z0-9@._-]+\.service$/.test(unit)) {
+  if (unit !== undefined && !/^(?!-)[A-Za-z0-9@._-]+\.service$/.test(unit)) {
     throw Object.assign(new Error('invalid_session_host_unit'), { code: 'invalid_session_host_unit' });
   }
   runtimeDir = inspectHostRuntime(runtimeDir).runtimeDir;
@@ -266,7 +266,7 @@ async function ensureHost({ runtimeDir, entry = path.join(__dirname, 'main.js'),
         if (timeout <= 0) break;
         try {
           guard({ command: 'systemctl', source: 'session-host:systemd' });
-          run('systemctl', ['--user', 'start', unit], { shell: false, timeout, killSignal: 'SIGKILL' }, () => {});
+          run('systemctl', ['--user', 'start', '--', unit], { shell: false, timeout, killSignal: 'SIGKILL' }, () => {});
         } catch { /* The handshake decides whether the host is available. */ }
       } else {
         const child = launch(process.execPath, [entry, '--runtime-dir', runtimeDir],

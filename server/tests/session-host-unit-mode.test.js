@@ -181,7 +181,8 @@ test('unit mode starts through guarded systemctl and retries until an authentica
 
   const client = await ensureHost(options);
   t.after(() => client.close());
-  assert.deepEqual(calls.map(call => call.slice(0, 3)), [['guard', 'systemctl'], ['exec', 'systemctl', ['--user', 'start', unit]]]);
+  assert.deepEqual(calls.map(call => call.slice(0, 3)),
+    [['guard', 'systemctl'], ['exec', 'systemctl', ['--user', 'start', '--', unit]]]);
   const execOptions = calls[1][3];
   assert.equal(execOptions.shell, false);
   assert.ok(execOptions.timeout > 0 && execOptions.timeout <= timeoutMs);
@@ -267,9 +268,9 @@ test('invalid unit names fail before either process runner is called', async t =
   const name = 'PALANTIR_SESSION_HOST_UNIT';
   setEnv(t, name, undefined);
   const forbidden = () => assert.fail('invalid unit reached a process runner');
-  for (const invalid of ['', 'host', '/host.service', 'host.service\n', 'host;id.service', 'two units.service']) {
+  for (const invalid of ['', 'host', '/host.service', 'host.service\n', 'host;id.service', 'two units.service', '-host.service']) {
     process.env[name] = invalid;
-    await assert.rejects(ensureHost({ runtimeDir, execFile: forbidden, spawn: forbidden, assertSpawnAllowed: forbidden }),
+    await assert.rejects(ensureHost({ runtimeDir, timeoutMs: 30, execFile: forbidden, spawn: forbidden, assertSpawnAllowed: forbidden }),
       { code: 'invalid_session_host_unit' });
   }
 });
