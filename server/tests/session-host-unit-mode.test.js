@@ -64,6 +64,61 @@ test('runtime directory keeps both defaults and validates the environment overri
   }
 });
 
+test('runtime directory falls back when reading the optional home config fails', t => {
+  const home = runtime(t);
+  setEnv(t, 'HOME', home);
+  setEnv(t, 'PALANTIR_SESSION_HOST_RUNTIME_DIR', undefined);
+  const settings = path.join(home, '.config', 'palantir', 'session-host.json');
+  fs.mkdirSync(path.dirname(settings), { recursive: true });
+  const readFileSync = fs.readFileSync;
+  let readError;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === settings) throw readError;
+    return readFileSync(file, ...args);
+  });
+  const warn = t.mock.method(console, 'warn', () => {});
+  const fallback = path.join(home, 'checkout', 'runtime', 'session-host');
+  for (const code of ['EACCES', 'ENOTDIR', 'EISDIR', 'EIO', 'ENOENT']) {
+    readError = Object.assign(new Error('fixture read failure'), { code });
+    warn.mock.resetCalls();
+    assert.equal(resolveSessionHostRuntimeDir(fallback), fallback);
+    assert.equal(warn.mock.callCount(), code === 'ENOENT' ? 0 : 1);
+    if (code !== 'ENOENT') {
+      const [line] = warn.mock.calls[0].arguments;
+      assert.match(line, /session-host\.json/);
+      assert.doesNotMatch(line, /[\r\n]/);
+    }
+  }
+});
+
+test('owned session service keeps the unchecked default runtime path at construction', async t => {
+  const root = runtime(t);
+  setEnv(t, 'HOME', root);
+  setEnv(t, 'PALANTIR_SESSION_HOST_RUNTIME_DIR', undefined);
+  const fallback = path.join(root, 'runtime', 'session-host');
+  fs.mkdirSync(path.dirname(fallback));
+  fs.writeFileSync(fallback, 'regular file');
+  const realpath = t.mock.method(fs, 'realpathSync');
+  const stat = t.mock.method(fs, 'statSync');
+  const previous = process.cwd();
+  let service;
+  let selected;
+  try {
+    process.chdir(root);
+    service = createOwnedSessionService({ createClient({ runtimeDir }) {
+      selected = runtimeDir;
+      return { close() {} };
+    } });
+  } finally {
+    process.chdir(previous);
+    await service?.shutdown();
+  }
+  assert.equal(selected, fallback);
+  for (const probe of [realpath, stat]) {
+    assert.equal(probe.mock.calls.some(call => call.arguments[0] === fallback), false);
+  }
+});
+
 test('app and SSH peer share the home configuration and give the environment precedence', async t => {
   const name = 'PALANTIR_SESSION_HOST_RUNTIME_DIR';
   const home = runtime(t);
@@ -94,6 +149,8 @@ test('app and SSH peer share the home configuration and give the environment pre
   assert.equal(selected, configured);
 
   fs.writeFileSync(settings, JSON.stringify({ runtimeDir: `${configured}/..` }));
+  assert.throws(() => resolveSessionHostRuntimeDir(), { code: 'invalid_session_host_runtime_dir' });
+  fs.writeFileSync(settings, '{');
   assert.throws(() => resolveSessionHostRuntimeDir(), { code: 'invalid_session_host_runtime_dir' });
   const override = runtime(t);
   process.env[name] = override;
