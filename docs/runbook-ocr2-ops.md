@@ -1,6 +1,6 @@
 # ocr2 운영 runbook (Palantir Console)
 
-2026-11-18 운영 위치를 codev2에서 **ocr2**로 옮겼다. codev2는 팀 공용 서버로 남아 있다. 현재 운영 범위는 세션 관측, 지시별 답변, 세션 비서와 등록된 프로젝트의 작업 위임이다. 프로젝트 위임은 `PALANTIR_MANAGER_WORK=1`로 활성화한다. 기존 Agent API capability(매니저·워커)는 별도의 격리 설정을 따르며 운영에서 꺼져 있다. [이전 배포 기록](runbook-codev2-ops.md)
+2026-11-18 운영 위치를 codev2에서 **ocr2**로 옮겼다. codev2는 팀 공용 서버로 남아 있다. 현재 운영 범위는 세션 관측, 지시별 답변, 세션 비서다. 매니저 작업 위임은 2026-12-02 사용자 결정으로 **꺼 둔다**(`PALANTIR_MANAGER_WORK=0`, SH1 S1-d 먼저 — 방향 brief §0.2.8·§0.2.10). 기존 Agent API capability(매니저·워커)는 별도의 격리 설정을 따르며 운영에서 꺼져 있다. [이전 배포 기록](runbook-codev2-ops.md)
 
 ## 접속
 - 주소: `http://ocr2:4177/#manager` (tailnet MagicDNS 호스트명). 서버는 ocr2 의 tailnet IP 에만 바인딩한다 — LAN 에는 열지 않는다.
@@ -509,3 +509,4 @@ systemctl --user start palantir-console.service
 - 2026-11-18 codev2 → ocr2 이전, 운영 rev `d099635`(codev2 와 같음). DB·관측 스냅샷·세션 허브 기록을 함께 옮겼고 관측 대상은 codev2 local 하나 → ocr1(ssh)·ocr2(local). 확인: `/api/health` 가 `gitSha d099635`·`sessionHubActive true`.
 - 2026-12-01 기능 버전 `8d350d6` 배포. 운영 DB·환경 설정의 전환 전 사본은 `~/.local/share/palantir/deploy-backups/20261201T051435Z-d099635/`에 보관했다. DB 무결성, 세션 허브, 작업 위임 API, ocr1·ocr2의 신규 수집과 스냅샷 상세 조회를 확인했다. 배포 당시 등록된 위임용 프로젝트는 0개였고 codev2의 11월 18일 기록은 보존돼 있었다.
 - 2026-12-02 무중단 배포 구조로 첫 전환, 운영 rev `7004dbc`(#625~#629). 런북 "첫 전환(1회)" 그대로 진행했다: 구 unit·`server.env` 사본 `~/.local/share/palantir/deploy/old-units.iXBCXV/`, SH1 고정 checkout `~/.local/share/palantir/sh1-7004dbc…`, `maintenance` 로 migration 101 적용(백업 `deploy/maintenance-c1c2a716-….sqlite`). 구 서비스 정지부터 새 버전 접수 개방까지 약 15.6초 중단. 앱과 SH1 이 서로 다른 cgroup(`app.slice/palantir-console.service`, `app.slice/palantir-session-host.service`)인 것과 공개 health `listenMode=socket`·같은 SHA·boot ID 를 확인했다. 이어서 `server.env` 에 `PALANTIR_OPERATOR_SCHEDULER=0` 을 추가(사본 `deploy/server.env.before-scheduler-off-*`)하고 앱만 재시작 → `deploy.mjs admit` 으로 접수 개방. 배포 도구 checkout(`deploy/tooling`)은 `npm ci` 없이 동작한다(내장 SQLite 사용, migration 검사는 후보 릴리스의 모듈을 쓴다).
+- 2026-12-02 #631 Linux 프로세스 신원 수정 반영: 앱 무중단 배포 `0d33521`(health 7,568 요청 오류 0, 공백 0.9s) + SH1 고정 checkout 을 `sh1-0d33521…` 로 바꿔 SH1 unit 재시작(활성 세션 0 확인 후, 이전 checkout·unit 사본 보존). 이어 `PALANTIR_MANAGER_WORK=0` 으로 바꿔 앱만 재시작 → `admit`(사본 `deploy/server.env.before-manager-work-off-*`). 위임 API 404·`내 세션` 200 확인.

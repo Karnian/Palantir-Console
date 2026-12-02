@@ -5,7 +5,7 @@ const { redactSecrets } = require('../services/memorySanitize');
 const clean = (value, limit) => redactSecrets(String(value ?? '').slice(0, limit)).text;
 const { error } = require('../services/managerWorkHost');
 // Cookie authentication identifies the installation's shared operator.
-const resolutionActor = 'cookie_operator';
+const cookieActor = 'cookie_operator';
 const eventStatus = new Map([['event_not_found', 404], ['event_too_large', 413]]);
 const sshTransportErrors = new Set([
   'SSH_TRANSPORT', 'ETIMEDOUT', 'EPIPE', 'ECONNRESET', 'ECONNABORTED', 'ECONNREFUSED',
@@ -35,6 +35,7 @@ function createManagerWorkRouter({ work, hub, postBodyGate }) {
     outcome: row.outcome,
     outcome_unknown_age_ms: row.outcome_unknown_age_ms,
     summary: row.summary,
+    ...work.review(row),
   });
   const handle = (fn) => async (req, res, next) => {
     try {
@@ -147,11 +148,7 @@ function createManagerWorkRouter({ work, hub, postBodyGate }) {
           ))
       )
         throw error('target_not_listed', 409);
-      let row = await work.propose(turn, req.body, req.checkTurn, targets.binding);
-      if (turn.delegate && row.session_id && row.stage === 'proposed') {
-        req.checkTurn();
-        row = (await work.execute(turn.thread_id, row.id, null, req.checkTurn)).work;
-      }
+      const row = await work.propose(turn, req.body, req.checkTurn, targets.binding);
       return {
         id: row.id,
         stage: row.stage,
@@ -197,14 +194,14 @@ function createManagerWorkRouter({ work, hub, postBodyGate }) {
   router.post(
     '/projects/:project/sessions/:session/resolve',
     handle((req) => work.resolveDirectTurn(
-      req.params.project, selection(req), req.body?.seq, resolutionActor, resolutionConsent(req)
+      req.params.project, selection(req), req.body?.seq, cookieActor, resolutionConsent(req)
     ))
   );
   router.post(
     '/projects/:project/sessions/:session/followup',
     handle(async (req) => ({
       work: human(
-        (await work.directFollowup(req.body?.thread, req.params.project, selection(req), req.body || {})).work
+        (await work.directFollowup(req.body?.thread, req.params.project, selection(req), req.body || {}, cookieActor)).work
       ),
     }))
   );
@@ -221,12 +218,18 @@ function createManagerWorkRouter({ work, hub, postBodyGate }) {
   );
   router.post(
     '/threads/:thread/:id/preview',
-    handle((req) => work.preview(req.params.thread, req.params.id))
+    handle(async (req) => {
+      const { work: row, ...preview } = await work.preview(req.params.thread, req.params.id);
+      return { ...preview, work: human(row) };
+    })
   );
   router.post(
     '/threads/:thread/:id/send',
     handle(async (req) => ({
-      work: human((await work.execute(req.params.thread, req.params.id, req.body?.confirmation)).work),
+      work: human((await work.execute(
+        req.params.thread, req.params.id, req.body?.approval ?? req.body?.confirmation,
+        cookieActor, req.body?.approve === true
+      )).work),
     }))
   );
   router.get(
@@ -241,19 +244,19 @@ function createManagerWorkRouter({ work, hub, postBodyGate }) {
     '/threads/:thread/:id/resolve',
     handle(async (req) => ({
       work: human(await work.resolveWorkTurn(
-        req.params.thread, req.params.id, resolutionActor, resolutionConsent(req)
+        req.params.thread, req.params.id, cookieActor, resolutionConsent(req)
       )),
     }))
   );
   router.post(
     '/threads/:thread/:id/followup',
     handle(async (req) => ({
-      work: human((await work.followup(req.params.thread, req.params.id, req.body || {})).work),
+      work: human((await work.followup(req.params.thread, req.params.id, req.body || {}, cookieActor)).work),
     }))
   );
   router.post(
     '/threads/:thread/:id/answer',
-    handle((req) => work.answer(req.params.thread, req.params.id, req.body || {}))
+    handle((req) => work.answer(req.params.thread, req.params.id, req.body || {}, cookieActor))
   );
   router.use((req, res) => res.status(404).json({ error: 'not_found' }));
   router.use((err, req, res, next) => {

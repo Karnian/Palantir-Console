@@ -1092,6 +1092,16 @@ function normalizeAuthProbes(opts) {
 
 function createApp(options = {}) {
   const app = express();
+  app.use((req, res, next) => {
+    // Apply to early gate and parser responses as well as the routes.
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"
+    );
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
   const inflight = createInflight();
   app.use(inflight.http);
   const control = createDeployControl({ socketPath: options.controlSocket, inflight });
@@ -1932,21 +1942,6 @@ function createApp(options = {}) {
     // Spec §5.3: observe authenticates before parsing bodies.
     if (/^\/api\/(?:observe|session-hub|owned-sessions)(?:\/|$)/i.test(req.path)) return next();
     return parseJson(req, res, next);
-  });
-  app.use((req, res, next) => {
-    // All assets self-hosted: vendor/ has Preact/HTM/marked/DOMPurify,
-    // vendor/fonts/ has Inter woff2. No external CDN dependencies.
-    res.setHeader(
-      'Content-Security-Policy',
-      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'; connect-src 'self'"
-    );
-    // PR1 round 2: prevent any URL-carried credentials (even if a caller
-    // accidentally builds a URL like `/?foo=token`) from leaking via
-    // Referer headers to the external font hosts that CSP above still
-    // permits. `no-referrer` is fine here — the SPA is same-origin and
-    // nothing uses Referer for functionality.
-    res.setHeader('Referrer-Policy', 'no-referrer');
-    next();
   });
   const serveStatic = express.static(publicDir);
   app.use(function servePublic(req, res, next) {

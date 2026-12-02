@@ -13,6 +13,7 @@ const { fixture: appFixture, request, COOKIE, TOKEN } = require('./helpers/sessi
 const { serviceFixture } = require('./helpers/session-hub-service-fixture.cjs');
 const cwd = require('node:fs').realpathSync(process.cwd());
 const noop = () => {};
+const cookieActor = 'cookie_operator';
 function host(t) {
   const f = fixture(t, { manual: true });
   const service = {
@@ -70,7 +71,7 @@ function setup(t, options = {}) {
   async function start(project) {
     const row = await propose(project),
       preview = await work.preview('thread', row.id);
-    return (await work.execute('thread', row.id, preview.confirmation)).work;
+    return (await work.execute('thread', row.id, preview.confirmation, cookieActor)).work;
   }
   return { db, local, remote, work, openWork, propose, start, peer, turn };
 }
@@ -162,10 +163,10 @@ test('unknown transport acceptance reconciles by key even after a retry, never s
     }
     return result;
   };
-  assert.equal((await work.execute('thread', row.id)).work.stage, 'sending');
+  assert.equal((await work.execute('thread', row.id, work.review(row).approval, cookieActor)).work.stage, 'sending');
   assert.equal(work.list('thread')[0].stage, 'sending');
   assert.equal((await work.inspect('thread', row.id)).work.stage, 'delivered');
-  await work.execute('thread', row.id);
+  await work.execute('thread', row.id, work.review(row).approval, cookieActor);
   const prompts = remote.f.core
     .snapshot(parent.session_id)
     .state.deliveries.filter((d) => d.kind === 'prompt');
@@ -174,7 +175,7 @@ test('unknown transport acceptance reconciles by key even after a retry, never s
 test('binding, incarnation, settings, archived thread and offline checks prevent wrong delivery', async (t) => {
   const { db, work, local, propose, start, turn } = setup(t);
   const row = await propose('p1');
-  await assert.rejects(work.execute('thread', row.id, 'changed'), { code: 'settings_confirmation_required' });
+  await assert.rejects(work.execute('thread', row.id, 'changed', cookieActor), { code: 'approval_stale' });
   const old = await work.sessions('p1');
   db.prepare("UPDATE projects SET directory=? WHERE id='p1'").run(path.dirname(cwd));
   await assert.rejects(work.preview('thread', row.id), { code: 'project_binding_changed' });
@@ -192,9 +193,9 @@ test('binding, incarnation, settings, archived thread and offline checks prevent
     instruction: 'more',
   });
   db.prepare("UPDATE nodes SET reachable=0,last_heartbeat_at='now' WHERE id='remote'").run();
-  await assert.rejects(work.execute('thread', another.id), { code: 'node_offline' });
+  await assert.rejects(work.execute('thread', another.id, work.review(another).approval, cookieActor), { code: 'node_offline' });
   db.prepare("UPDATE assistant_threads SET archived_at='now' WHERE id='thread'").run();
-  await assert.rejects(work.execute('thread', another.id), { code: 'thread_not_active' });
+  await assert.rejects(work.execute('thread', another.id, work.review(another).approval, cookieActor), { code: 'thread_not_active' });
 });
 test('session question and followup require original target and idempotent user input', async (t) => {
   const { work, local, start } = setup(t);
@@ -206,16 +207,16 @@ test('session question and followup require original target and idempotent user 
   const { questions } = await work.inspect('thread', row.id);
   assert.equal(questions[0].id, 'question-1');
   const answer = { question: 'question-1', answer: { '언어?': '한국어' } };
-  await work.answer('thread', row.id, answer);
-  await work.answer('thread', row.id, answer);
-  await assert.rejects(work.answer('thread', row.id, { ...answer, answer: { '언어?': 'English' } }), {
+  await work.answer('thread', row.id, answer, cookieActor);
+  await work.answer('thread', row.id, answer, cookieActor);
+  await assert.rejects(work.answer('thread', row.id, { ...answer, answer: { '언어?': 'English' } }, cookieActor), {
     code: 'fingerprint_conflict',
   });
   assert.equal(local.f.adapter.log.decisions.length, 1);
-  const next = { instruction: '후속 작업', request_id: 'request-12345678' };
-  const follow = await work.followup('thread', row.id, next);
-  assert.equal((await work.followup('thread', row.id, next)).work.id, follow.work.id);
-  await assert.rejects(work.followup('thread', row.id, { ...next, instruction: '다른 지시' }), {
+  const next = { instruction: '후속 작업', request_id: 'request-12345678', target: work.review(row).followup_target };
+  const follow = await work.followup('thread', row.id, next, cookieActor);
+  assert.equal((await work.followup('thread', row.id, next, cookieActor)).work.id, follow.work.id);
+  await assert.rejects(work.followup('thread', row.id, { ...next, instruction: '다른 지시' }, cookieActor), {
     code: 'request_conflict',
   });
 });
@@ -261,13 +262,20 @@ test('real API exposes capabilities only in enabled mode and only the active bro
 });
 
 for (const delegate of [false, true])
-  test('active model work proposal through API, delegate=' + delegate, async (t) => {
+  test(delegate ? 'assistant proposal never submits a prompt despite legacy delegate:true' : 'active model work proposal through API, delegate=false', async (t) => {
     const fx = appFixture(t),
       proc = serviceFixture(t),
       managed = host(t);
+    const promptSubmissions = [];
     const app = fx.app({
       managerWorkEnabled: true,
-      ownedSessionService: { ...managed.service, shutdown: async () => {} },
+      ownedSessionService: {
+        ...managed.service, shutdown: async () => {},
+        submit: (command) => {
+          if (command.kind === 'prompt') promptSubmissions.push(command);
+          return managed.service.submit(command);
+        },
+      },
       sessionHubServiceOptions: { ...proc.options, store: undefined },
     });
     const project = app.services.projectService.createProject({ name: 'workspace', directory: cwd });
@@ -279,12 +287,14 @@ for (const delegate of [false, true])
       api = request(app);
     await hub.start();
     const thread = hub.state().thread_id;
-    await hub.message({
+    const human = (call) => call.set('Cookie', COOKIE).set('Origin', 'http://localhost');
+    const message = await human(api.post('/api/session-hub/chat/message')).send({
       thread_id: thread,
       request_id: 'delegate-test',
       text: '이 프로젝트에 작업을 맡겨',
       delegate,
     });
+    assert.equal(message.status, 200);
     const auth = (call) => call.set('Authorization', 'Bearer ' + hub.current());
     const base = '/api/session-hub/work',
       spec = { project: project.id, session, incarnation, instruction: 'verify' };
@@ -295,26 +305,38 @@ for (const delegate of [false, true])
     assert.equal(sent.status, 200);
     const repeat = await auth(api.post(base + '/proposals')).send(spec);
     assert.equal(repeat.body.id, sent.body.id);
-    assert.equal(sent.body.stage, delegate ? 'delivered' : 'proposed');
-    assert.equal(managed.f.adapter.log.received.length, delegate ? 1 : 0);
-    const human = (call) => call.set('Cookie', COOKIE).set('Origin', 'http://localhost');
+    assert.equal(promptSubmissions.length, 0);
+    assert.equal(sent.body.stage, 'proposed');
+    assert.equal(managed.f.adapter.log.received.length, 0);
     const inventory = await human(api.get(base + '/projects/' + project.id + '/sessions'));
     assert.equal(inventory.status, 200);
     const query = new URLSearchParams({ incarnation, binding: inventory.body.binding });
     const address = base + '/projects/' + project.id + '/sessions/' + session;
     const conversation = await human(api.get(address + '/conversation?' + query));
     assert.equal(conversation.status, 200);
-    assert.equal(conversation.body.prompts.length, delegate ? 1 : 0);
+    assert.equal(conversation.body.prompts.length, 0);
+    if (delegate) {
+      const { body } = await human(api.get(base + '/threads/' + thread));
+      assert.equal(body.work.find((card) => card.id === sent.body.id)?.original_request, '이 프로젝트에 작업을 맡겨');
+    }
   });
 
 test('a saved proposal older than the host key window can still start exactly once', async (t) => {
-  const { local, work, propose } = setup(t);
+  const { local, work, db, propose } = setup(t);
   const row = await propose('p1');
   local.f.advance(3 * 86400000);
   const preview = await work.preview('thread', row.id);
+  const settingsPreview = local.service.settingsPreview;
+  local.service.settingsPreview = async (directory) => ({
+    ...await settingsPreview(directory), warnings: ['permission_request_hook'],
+  });
+  await assert.rejects(work.execute('thread', row.id, preview.confirmation, cookieActor), { code: 'approval_stale' });
+  assert.equal(local.f.adapter.log.starts.length, 0);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM manager_work_approvals').get().n, 0);
+  local.service.settingsPreview = settingsPreview;
   const calls = await Promise.all([
-    work.execute('thread', row.id, preview.confirmation),
-    work.execute('thread', row.id, preview.confirmation),
+    work.execute('thread', row.id, preview.confirmation, cookieActor),
+    work.execute('thread', row.id, preview.confirmation, cookieActor),
   ]);
   assert.deepEqual(
     calls.map((r) => r.work.stage),
@@ -322,6 +344,11 @@ test('a saved proposal older than the host key window can still start exactly on
   );
   assert.equal(local.f.adapter.log.starts.length, 1);
   assert.equal(local.f.adapter.log.received.length, 1);
+  const approval = db.prepare('SELECT * FROM manager_work_approvals WHERE work_id=?').get(row.id);
+  assert.match(approval.settings_hash, /^[a-f0-9]{64}$/);
+  assert.equal(approval.version_hash, preview.confirmation);
+  assert.equal(approval.session_id, calls[0].work.session_id);
+  assert.equal(approval.incarnation_id, calls[0].work.incarnation_id);
 });
 test('MCP offers work tools only when enabled and validates the proposal before contacting the broker', async () => {
   const { dispatch } = require('../../scripts/session-hub-mcp.cjs');
@@ -444,7 +471,7 @@ test('Claude and Codex proposals in the same folder stay distinct and Codex foll
   const preview = await work.preview('thread', b.id);
   assert.equal(preview.settings.provider, 'codex');
   assert.equal(preview.settings.sandbox, 'workspace-write');
-  const first = (await work.execute('thread', b.id, preview.confirmation)).work;
+  const first = (await work.execute('thread', b.id, preview.confirmation, cookieActor)).work;
   assert.equal(first.stage, 'delivered');
   assert.match(first.session_id, /^cx_/);
   assert.equal(cli.calls.length, 1);
@@ -452,7 +479,7 @@ test('Claude and Codex proposals in the same folder stay distinct and Codex foll
   assert.equal(cli.calls[0].directory, cwd);
   assert.equal(cli.calls[0].input.join(''), '독립 작업');
   assert.ok(!cli.calls[0].args.includes('--dangerously-bypass-approvals-and-sandbox'));
-  await work.execute('thread', b.id);
+  await work.execute('thread', b.id, preview.confirmation, cookieActor);
   const busy = await work.sessions('p2', 'codex');
   assert.equal(busy.sessions[0].state, 'busy');
   assert.equal(
@@ -472,8 +499,8 @@ test('Claude and Codex proposals in the same folder stay distinct and Codex foll
     request_id: 'different-run-1234',
   };
   const scope = { binding: busy.binding, session: first.session_id, incarnation: first.incarnation_id };
-  await work.directFollowup('thread', 'p2', scope, next);
-  await work.directFollowup('thread', 'p2', scope, next);
+  await work.directFollowup('thread', 'p2', scope, next, cookieActor);
+  await work.directFollowup('thread', 'p2', scope, next, cookieActor);
   assert.equal(cli.calls.length, 2);
   assert.equal(cli.calls[1].thread, cli.calls[0].thread);
   assert.ok(cli.calls[1].args.includes('resume'));
@@ -491,7 +518,7 @@ test('Codex stream loss preserves unknown receipt, blocks overlapping follow-up 
     { work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const row = await propose('p1', { provider: 'codex' }),
     preview = await work.preview('thread', row.id);
-  await work.execute('thread', row.id, preview.confirmation);
+  const { work: started } = await work.execute('thread', row.id, preview.confirmation, cookieActor);
   cli.calls[0].child.emit('close', 255);
   const info = await work.inspect('thread', row.id);
   assert.equal(info.work.outcome, 'outcome_unknown');
@@ -500,7 +527,8 @@ test('Codex stream loss preserves unknown receipt, blocks overlapping follow-up 
   const follow = await work.followup('thread', row.id, {
     instruction: 'next',
     request_id: 'same-target-followup',
-  });
+    target: work.review(started).followup_target,
+  }, cookieActor);
   assert.equal(follow.work.outcome, 'session_busy');
   assert.equal(cli.calls.length, 1);
 });
@@ -534,8 +562,8 @@ test('closed owned sessions appear in the project inventory and open read-only',
     work.directFollowup('thread', 'p1', scope, {
       instruction: 'x',
       request_id: 'test-follow-1234',
-    }),
-    { code: 'target_changed' }
+    }, cookieActor),
+    { code: 'approval_stale' }
   );
 });
 
@@ -549,7 +577,7 @@ test('Codex-only SSH projects work without a Claude bridge', async (t) => {
   });
   const row = await propose('p2', { provider: 'codex' });
   const preview = await work.preview('thread', row.id);
-  await work.execute('thread', row.id, preview.confirmation);
+  await work.execute('thread', row.id, preview.confirmation, cookieActor);
   cli.calls[0].complete('OCR 완료');
   assert.equal((await work.inspect('thread', row.id)).work.summary, 'OCR 완료');
 });
@@ -559,9 +587,11 @@ test('an unexpected Codex resume thread never supplies a result for the original
   const { work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const row = await propose('p1', { provider: 'codex' });
   const preview = await work.preview('thread', row.id);
-  await work.execute('thread', row.id, preview.confirmation);
+  const { work: started } = await work.execute('thread', row.id, preview.confirmation, cookieActor);
   cli.calls[0].complete('원래 대화');
-  const next = await work.followup('thread', row.id, { request_id: 'follow-wrong-uuid', instruction: '후속 지시' });
+  const next = await work.followup('thread', row.id, {
+    request_id: 'follow-wrong-uuid', instruction: '후속 지시', target: work.review(started).followup_target,
+  }, cookieActor);
   const child = cli.calls[1].child;
   child.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: require('node:crypto').randomUUID() }) + '\n');
   cli.calls[1].complete('다른 대화의 응답');
@@ -588,7 +618,7 @@ test('B1 work resolution after shutdown unblocks the recorded Codex thread and p
   const { work, openWork, db, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const row = await propose('p2', { provider: 'codex' });
   const preview = await work.preview('thread', row.id);
-  const { work: started } = await work.execute('thread', row.id, preview.confirmation);
+  const { work: started } = await work.execute('thread', row.id, preview.confirmation, cookieActor);
   const first = cli.calls[0];
   first.child.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: first.thread }) + '\n');
   work.shutdown();
@@ -620,7 +650,9 @@ test('B1 work resolution after shutdown unblocks the recorded Codex thread and p
   const conversation = await reopened.conversation('thread', row.id);
   assert.equal(conversation.can_send, true);
   assert.ok(conversation.events.some((event) => event.text === '결과 불명 — 사람이 종료 처리'));
-  await reopened.followup('thread', started.id, { instruction: '다음 지시', request_id: 'after-resolve-001' });
+  await reopened.followup('thread', started.id, {
+    instruction: '다음 지시', request_id: 'after-resolve-001', target: reopened.review(started).followup_target,
+  }, cookieActor);
   assert.equal(cli.calls.length, 2);
   assert.equal(cli.calls[1].thread, first.thread);
   assert.ok(cli.calls[1].args.includes('resume'));
@@ -632,7 +664,7 @@ test('B1 direct resolution rejects running and stale scopes, and ends a Codex se
   const { db, work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const row = await propose('p1', { provider: 'codex' });
   const preview = await work.preview('thread', row.id);
-  const { work: started } = await work.execute('thread', row.id, preview.confirmation);
+  const { work: started } = await work.execute('thread', row.id, preview.confirmation, cookieActor);
   const api = workApi(work);
   const id = started.session_id;
   const address = workBase + '/projects/p1/sessions/' + id;
@@ -685,7 +717,7 @@ test('round 4.1 local resolution refuses a live identity and requires confirmati
   });
   const row = await propose('p1', { provider: 'codex' });
   const preview = await work.preview('thread', row.id);
-  const { work: started } = await work.execute('thread', row.id, preview.confirmation);
+  const { work: started } = await work.execute('thread', row.id, preview.confirmation, cookieActor);
   await work.shutdown();
   const recovered = openWork();
   const api = workApi(recovered);
@@ -719,7 +751,7 @@ test('round 4.1 shutdown waits for a killed local Codex child to exit', async (t
   const { work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const row = await propose('p1', { provider: 'codex' });
   const preview = await work.preview('thread', row.id);
-  await work.execute('thread', row.id, preview.confirmation);
+  await work.execute('thread', row.id, preview.confirmation, cookieActor);
   const { child } = cli.calls[0];
   let killed = false, settled = false;
   child.kill = () => { killed = true; };
@@ -737,7 +769,7 @@ test('round 4.1 shutdown stops waiting after five seconds when a local child doe
   const { work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const row = await propose('p1', { provider: 'codex' });
   const preview = await work.preview('thread', row.id);
-  await work.execute('thread', row.id, preview.confirmation);
+  await work.execute('thread', row.id, preview.confirmation, cookieActor);
   cli.calls[0].child.kill = () => {};
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let settled = false;
@@ -778,7 +810,7 @@ test('review 3 both SSH Codex resolution routes require a boolean remote stop co
   for (const direct of [false, true]) {
     const row = await propose('p2', { provider: 'codex', instruction: direct ? 'direct' : 'card' });
     const preview = await work.preview('thread', row.id);
-    const { work: started } = await work.execute('thread', row.id, preview.confirmation);
+    const { work: started } = await work.execute('thread', row.id, preview.confirmation, cookieActor);
     cli.calls.at(-1).child.emit('close', 255);
     const scope = new URLSearchParams({ binding: row.binding, incarnation: started.incarnation_id });
     const address = direct ? workBase + '/projects/p2/sessions/' + started.session_id
@@ -800,7 +832,7 @@ test('review 4 an archived work card can resolve its uncertain Codex turn', asyn
   const { db, work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const row = await propose('p1', { provider: 'codex' });
   const preview = await work.preview('thread', row.id);
-  await work.execute('thread', row.id, preview.confirmation);
+  await work.execute('thread', row.id, preview.confirmation, cookieActor);
   cli.calls[0].child.emit('close', 255);
   db.prepare("UPDATE assistant_threads SET archived_at='now' WHERE id='thread'").run();
 
@@ -817,7 +849,7 @@ test('review 4 direct resolution and follow-up find an older Codex session outsi
   const { db, work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const row = await propose('p1', { provider: 'codex' });
   const preview = await work.preview('thread', row.id);
-  const { work: started } = await work.execute('thread', row.id, preview.confirmation);
+  const { work: started } = await work.execute('thread', row.id, preview.confirmation, cookieActor);
   cli.calls[0].child.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: cli.calls[0].thread }) + '\n');
   cli.calls[0].child.emit('close', 255);
   const seq = (await work.conversation('thread', row.id)).resolvable_turn;
@@ -980,7 +1012,7 @@ test('B2 rejects a truncated event from another incarnation in the same Claude s
 });
 
 test('F1 retry after transport loss before acceptance delivers once with the original key', async (t) => {
-  const { work, peer, remote, start } = setup(t);
+  const { work, db, peer, remote, start } = setup(t);
   const parent = await start('p2');
   const { body: { work: card } } = await human(workApi(work).get(workBase + '/threads/thread/' + parent.id));
   assert.equal(card.project_id, parent.project_id);
@@ -998,21 +1030,23 @@ test('F1 retry after transport loss before acceptance delivers once with the ori
     }
     return result;
   };
-  const body = { request_id: 'pending-retry-123', instruction: '한 번만 실행' };
-  const first = await work.followup('thread', parent.id, body);
+  const body = { request_id: 'pending-retry-123', instruction: '한 번만 실행',
+    target: work.review(parent).followup_target };
+  const first = await work.followup('thread', parent.id, body, cookieActor);
   assert.equal(first.work.stage, 'sending');
   assert.equal(accepted.size, 0);
   assert.equal((await work.inspect('thread', first.work.id)).work.stage, 'sending');
   assert.equal(submissions.length, 1);
-  await assert.rejects(work.followup('thread', parent.id, { ...body, instruction: '다른 지시' }), {
+  await assert.rejects(work.followup('thread', parent.id, { ...body, instruction: '다른 지시' }, cookieActor), {
     code: 'request_conflict',
   });
 
-  const retry = await work.followup('thread', parent.id, body);
+  const retry = await work.followup('thread', parent.id, body, cookieActor);
   assert.equal(retry.work.id, first.work.id);
+  assert.equal(db.prepare('SELECT actor FROM manager_work_approvals WHERE work_id=?').get(first.work.id).actor, cookieActor);
   assert.equal(retry.work.stage, 'delivered');
   const scope = { binding: parent.binding, session: parent.session_id, incarnation: parent.incarnation_id };
-  assert.equal((await work.directFollowup('thread', 'p2', scope, body)).work.stage, 'delivered');
+  assert.equal((await work.directFollowup('thread', 'p2', scope, body, cookieActor)).work.stage, 'delivered');
   assert.equal(submissions.length, 2);
   assert.equal(submissions[1].key, submissions[0].key);
   assert.ok(submissions.every(({ instruction }) => instruction === body.instruction));
@@ -1042,6 +1076,7 @@ test('F4 accepts 8000 UTF-8 bytes even if escaping the instruction makes the JSO
   const address = workBase + '/threads/thread/' + parent.id + '/followup';
   const response = await human(workApi(work).post(address)).send({
     instruction: '\\'.repeat(2000) + '\u0001'.repeat(6000), request_id: 'byte-limit-12345',
+    target: work.review(parent).followup_target,
   });
   assert.equal(response.status, 200);
   assert.equal(response.body.work.instruction.length, 8000);
@@ -1052,4 +1087,215 @@ test('F7 a cordoned project cannot accept a new work proposal', async (t) => {
   db.prepare("UPDATE nodes SET cordoned=1 WHERE id='remote'").run();
   assert.equal(work.targets().find((target) => target.project === 'p2').cordoned, true);
   await assert.rejects(propose('p2'), { code: 'node_cordoned' });
+});
+
+test('human send refuses missing and stale approval, then records and submits the exact approved draft', async (t) => {
+  const { work, db, peer, propose, start } = setup(t);
+  const parent = await start('p2');
+  const row = await propose('p2', { session: parent.session_id, incarnation: parent.incarnation_id });
+  const api = workApi(work);
+  const address = workBase + '/threads/thread/' + row.id;
+  const send = (body) => human(api.post(address + '/send')).send(body);
+  const old = (await human(api.get(address))).body.work.approval;
+  const missing = await send({});
+  assert.equal(missing.status, 409);
+  assert.equal(missing.body.error, 'approval_stale');
+  const changedIncarnation = db.prepare('UPDATE manager_work SET incarnation_id=? WHERE id=?');
+  changedIncarnation.run('different-incarnation', row.id);
+  assert.equal((await send({ approval: old })).body.error, 'approval_stale');
+  changedIncarnation.run(row.incarnation_id, row.id);
+
+  const changedDirectory = db.prepare("UPDATE projects SET directory=? WHERE id='p2'");
+  changedDirectory.run(path.dirname(cwd));
+  assert.equal((await send({ approval: old })).body.error, 'approval_stale');
+  changedDirectory.run(cwd);
+
+  db.prepare('UPDATE manager_work SET instruction=? WHERE id=?').run('변경된 본문', row.id);
+  const stale = await send({ approval: old });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.error, 'approval_stale');
+  assert.equal(db.prepare('SELECT count(*) AS n FROM manager_work_approvals WHERE work_id=?').get(row.id).n, 0);
+  const approval = (await human(api.get(address))).body.work.approval;
+  assert.notEqual(approval, old);
+  let submitted = 0;
+  const call = peer.managerWork;
+  peer.managerWork = async (script, data) => {
+    if (data.op === 'prompt') {
+      submitted++;
+      const record = db.prepare('SELECT * FROM manager_work_approvals WHERE work_id=?').get(row.id);
+      assert.equal(record.version_hash, approval);
+      assert.equal(record.actor, 'cookie_operator');
+      assert.ok(record.approved_at > 0);
+      assert.equal(data.instruction, '변경된 본문');
+      assert.equal(data.session, parent.session_id);
+      assert.equal(data.incarnation, parent.incarnation_id);
+    }
+    return call(script, data);
+  };
+  assert.equal((await send({ approval, actor: 'claimed_actor' })).body.work.stage, 'delivered');
+  assert.equal(submitted, 1);
+});
+
+test('same approval replays a lost send reply without a second host submission or approval', async (t) => {
+  const { work, openWork, db, peer, propose, start } = setup(t);
+  const parent = await start('p2');
+  const row = await propose('p2', { session: parent.session_id, incarnation: parent.incarnation_id, instruction: '한 번만' });
+  const address = workBase + '/threads/thread/' + row.id;
+  const approval = (await human(workApi(work).get(address))).body.work.approval;
+  const call = peer.managerWork;
+  const submissions = [];
+  peer.managerWork = async (script, data) => {
+    if (data.op !== 'prompt') return call(script, data);
+    submissions.push(data.key);
+    const result = await call(script, data);
+    if (submissions.length === 1) throw Error('reply lost');
+    return result;
+  };
+  assert.equal((await human(workApi(work).post(address + '/send')).send({ approval })).body.work.stage, 'sending');
+  const getApprovals = () => db.prepare('SELECT * FROM manager_work_approvals WHERE work_id=?').all(row.id);
+  const initial = getApprovals();
+  assert.equal(initial.length, 1);
+  assert.equal(initial[0].version_hash, approval);
+  assert.equal((await human(workApi(openWork()).post(address + '/send')).send({ approval })).body.work.stage, 'delivered');
+  assert.deepEqual(getApprovals(), initial);
+  assert.equal(submissions.length, 1);
+});
+
+test('direct human first prompt records cookie approval and preserves it on the same request key', async (t) => {
+  const { work, db, local } = setup(t);
+  const started = await local.service.submit({ kind: 'start', cwd, request_key: local.f.key() });
+  const { session_id: session, incarnation_id: incarnation } = started.result;
+  const { binding } = await work.sessions('p1');
+  const query = new URLSearchParams({ binding, incarnation });
+  const address = workBase + '/projects/p1/sessions/' + session + '/followup?' + query;
+  const body = { thread: 'thread', request_id: 'direct-first-prompt', instruction: '첫 지시', actor: 'spoof' };
+  const api = workApi(work);
+  const first = await human(api.post(address)).send(body);
+  assert.equal(first.body.work.stage, 'delivered');
+  const getApprovals = () => db.prepare('SELECT * FROM manager_work_approvals WHERE work_id=?').all(first.body.work.id);
+  const approval = getApprovals();
+  assert.equal(approval.length, 1);
+  assert.equal(approval[0].actor, 'cookie_operator');
+  assert.equal(approval[0].session_id, session);
+  assert.equal(approval[0].incarnation_id, incarnation);
+  assert.equal((await human(api.post(address)).send(body)).body.work.id, first.body.work.id);
+  assert.deepEqual(getApprovals(), approval);
+  db.prepare('DELETE FROM manager_work_approvals WHERE work_id=?').run(first.body.work.id);
+  assert.equal((await human(api.post(address)).send(body)).body.work.id, first.body.work.id);
+  assert.deepEqual(getApprovals(), []);
+  assert.equal(local.f.adapter.log.received.length, 1);
+});
+
+test('MCP and the manager prompt limit the assistant to drafts approved by a human on the work card', async () => {
+  const { dispatch } = require('../../scripts/session-hub-mcp.cjs');
+  const { sessionHubPrompt, sessionHubPromptVersion } = require('../services/sessionHubPrompt');
+  const tools = await dispatch({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, { managerWork: true });
+  const description = tools.result.tools.find(({ name }) => name === 'propose_work').description;
+  assert.match(description, /draft.*human.*approv/i);
+  assert.doesNotMatch(description, /may send|delegated turns/i);
+  assert.match(sessionHubPrompt(false, true), /비서는 .*초안.*작성.*직접 보내지 않는다/);
+  assert.match(sessionHubPrompt(false, true), /사람이 작업 카드에서 .*승인/);
+  assert.notEqual(sessionHubPromptVersion(false, true), 'c1-pa-pr-m-3-work1');
+});
+
+test('legacy retries require fresh approval before first delivery and only reconcile existing receipts', async t => {
+  const { work, db, peer, start } = setup(t);
+  const parent = await start('p2');
+  const scope = { binding: parent.binding, session: parent.session_id, incarnation: parent.incarnation_id };
+  const call = peer.managerWork;
+  const submissions = [];
+  peer.managerWork = async (script, data) => {
+    if (data.op !== 'prompt') return call(script, data);
+    submissions.push(data);
+    if (submissions.length === 1) throw Error('request lost before the host');
+    const result = await call(script, data);
+    if (submissions.length === 3) throw Error('reply lost after the host accepted');
+    return result;
+  };
+  const body = { request_id: 'legacy-no-receipt', instruction: '첫 번째', target: work.review(parent).followup_target };
+  const first = (await work.followup('thread', parent.id, body, cookieActor)).work;
+  assert.equal(first.stage, 'sending');
+  const approvalRecord = db.prepare('SELECT * FROM manager_work_approvals WHERE work_id=?');
+  const dropApproval = db.prepare('DELETE FROM manager_work_approvals WHERE work_id=?');
+  dropApproval.run(first.id);
+
+  const api = workApi(work);
+  const send = (row, data) => human(api.post(workBase + '/threads/thread/' + row.id + '/send')).send(data);
+  const approval = work.review(first).approval;
+  const rejected = await send(first, { approval });
+  assert.equal(rejected.status, 409);
+  assert.equal(rejected.body.error, 'approval_required');
+  await assert.rejects(work.directFollowup('thread', 'p2', scope, body, cookieActor), { code: 'approval_required' });
+  assert.equal(submissions.length, 1);
+  assert.equal(approvalRecord.get(first.id), undefined);
+
+  assert.equal((await send(first, { approval, approve: true })).body.work.stage, 'delivered');
+  assert.equal(approvalRecord.get(first.id).version_hash, approval);
+  assert.equal(submissions[1].key, submissions[0].key);
+  assert.equal(submissions[1].instruction, body.instruction);
+
+  const acknowledged = (await work.followup('thread', parent.id, {
+    ...body, request_id: 'legacy-with-receipt', instruction: '두 번째',
+  }, cookieActor)).work;
+  assert.equal(acknowledged.stage, 'sending');
+  dropApproval.run(acknowledged.id);
+  const replay = await send(acknowledged, { approval: work.review(acknowledged).approval });
+  assert.equal(replay.body.work.stage, 'delivered');
+  assert.equal(approvalRecord.get(acknowledged.id), undefined);
+  assert.equal(submissions.length, 3);
+});
+
+test('work card allow, deny and question answers are recorded before host submission and retain their identity on replay', async t => {
+  const { work, db, local, start } = setup(t);
+  const row = await start('p1');
+  const seen = [];
+  const submit = local.service.submit;
+  local.service.submit = command => {
+    if (['tool_decision', 'question_answer'].includes(command.kind)) {
+      const record = db.prepare('SELECT * FROM manager_work_decisions WHERE request_key=?').get(command.request_key);
+      seen.push({ command, record });
+    }
+    return submit(command);
+  };
+  const api = workApi(work);
+  const endpoint = workBase + '/threads/thread/' + row.id + '/answer';
+  const send = body => human(api.post(endpoint)).send({ ...body, actor: 'claimed_actor' });
+  const decisions = [
+    { question: 'question', answer: { '언어?': '한국어', '형식?': '문서' }, tool: 'AskUserQuestion',
+      input: { questions: [
+        { question: '언어?', options: [{ label: '한국어' }] },
+        { question: '형식?', options: [{ label: '문서' }] },
+      ] } },
+    { question: 'allow', behavior: 'allow', tool: 'Bash', input: {} },
+    { question: 'deny', behavior: 'deny', tool: 'Bash', input: {} },
+  ];
+  for (const { question, tool, input, ...decision } of decisions) {
+    local.f.adapter.toolRequest(row.incarnation_id, question, tool, input);
+    await local.f.settle();
+    const body = { question, ...decision };
+    assert.equal((await api.post(endpoint).set('Authorization', 'Bearer ' + TOKEN).send(body)).status, 403);
+    assert.equal((await send(body)).status, 200);
+    const first = seen.at(-1);
+    assert.ok(first?.record);
+    assert.equal(first.record.work_id, row.id);
+    assert.equal(first.record.session_id, row.session_id);
+    assert.equal(first.record.incarnation_id, row.incarnation_id);
+    assert.equal(first.record.tool_request_id, question);
+    assert.equal(first.record.actor, cookieActor);
+    assert.equal(first.record.decided_at, local.f.time);
+    assert.deepEqual(JSON.parse(first.record.decision_json), decision);
+    assert.deepEqual(first.command.body, decision);
+
+    local.f.advance(1000);
+    const replay = decision.answer ? { question, answer: { '형식?': '문서', '언어?': '한국어' } } : body;
+    assert.equal((await send(replay)).status, 200);
+    assert.deepEqual(seen.at(-1).record, first.record);
+  }
+  const sent = seen.length;
+  const conflict = await send({ question: 'allow', behavior: 'deny' });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.body.error, 'fingerprint_conflict');
+  assert.equal(seen.length, sent);
+  assert.equal(local.f.adapter.log.decisions.length, decisions.length);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM manager_work_decisions').get().n, decisions.length);
 });

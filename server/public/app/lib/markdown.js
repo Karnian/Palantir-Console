@@ -1,12 +1,15 @@
-// Markdown rendering with sanitization. Depends on the `marked` and
-// `DOMPurify` globals injected by the CDN <script> tags in index.html.
-// When either lib hasn't loaded (e.g. test fixtures, blocked CDN), we fall
-// back to a literal HTML-escape so callers always get a string they can
-// safely set via `dangerouslySetInnerHTML`.
+// Markdown rendering with the self-hosted marked and DOMPurify scripts.
 
 // Single source of truth for marked's render flags. Exported so legacy paths
 // (or future call sites) can use the same shape without duplicating it.
 export const MARKDOWN_OPTIONS = { breaks: true, gfm: true };
+
+// Raw markup from a model may be displayed next to trusted application controls.
+const MARKDOWN_SANITIZER_OPTIONS = {
+  USE_PROFILES: { html: true },
+  FORBID_ATTR: ['style', 'class', 'popover', 'popovertarget', 'popovertargetaction'],
+  FORBID_TAGS: ['style', 'dialog'],
+};
 
 // Idempotent: safe to call any number of times. main.js calls this once at
 // boot so the global `marked` setting matches MARKDOWN_OPTIONS — that lets
@@ -21,8 +24,8 @@ export function configureMarked() {
 export function renderMarkdown(text) {
   if (!text) return '';
   if (window.marked && window.DOMPurify) {
-    const html = window.marked.parse(text, { breaks: true, gfm: true });
-    return window.DOMPurify.sanitize(html);
+    const html = window.marked.parse(text, MARKDOWN_OPTIONS);
+    return window.DOMPurify.sanitize(html, MARKDOWN_SANITIZER_OPTIONS);
   }
   // Fallback: escape HTML and convert newlines
   return text

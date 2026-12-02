@@ -243,7 +243,9 @@ test('F2 Claude settings preview lists the settings and warnings and requires ch
   const starts = [];
   const e = setup(t, async (url, opts) => {
     if (!opts) return { work: [{ ...row, session: null }] };
-    if (url.endsWith('/preview')) return { confirmation: 'preview-token', settings };
+    if (url.endsWith('/preview')) return {
+      confirmation: 'preview-token', settings, work: { ...row, session: null, instruction: '다시 불러온 지시' },
+    };
     starts.push(JSON.parse(opts.body));
     return { work: { ...row, stage: 'ready' } };
   });
@@ -254,7 +256,9 @@ test('F2 Claude settings preview lists the settings and warnings and requires ch
   for (const text of ['/hook-settings', 'files-mcp', '/mcp-settings', '/settings-source', '프로젝트 설정', '~/.claude', '먼저 허용·거부']) {
     assert.ok(e.root.textContent.includes(text), text);
   }
-  const start = e.button('설정 확인 후 시작');
+  assert.match(e.root.textContent, /새 세션/);
+  assert.match(e.root.textContent, /다시 불러온 지시/);
+  const start = e.button('설정 확인 후 승인하고 전송');
   assert.equal(start.disabled, true);
   start.click();
   assert.equal(starts.length, 0);
@@ -263,8 +267,8 @@ test('F2 Claude settings preview lists the settings and warnings and requires ch
   assert.equal(start.disabled, false);
   start.click();
   await tick();
-  assert.deepEqual(starts, [{ confirmation: 'preview-token' }]);
-  assert.equal(e.button('설정 확인 후 시작'), undefined);
+  assert.deepEqual(starts, [{ approval: 'preview-token' }]);
+  assert.equal(e.button('설정 확인 후 승인하고 전송'), undefined);
 });
 
 test('F2 unsuccessful preview shows the reason and stale Codex consent is discarded after settings change', async (t) => {
@@ -282,7 +286,7 @@ test('F2 unsuccessful preview shows the reason and stale Codex consent is discar
   e.button('새 세션 설정 확인').click();
   await tick();
   assert.match(e.root.textContent, /구독 인증을 덮어쓰는 환경 변수/);
-  assert.ok(e.button('설정 확인 후 시작')?.disabled !== false);
+  assert.ok(e.button('설정 확인 후 승인하고 전송')?.disabled !== false);
   e.button('새 세션 설정 확인').click();
   await tick();
   assert.match(e.root.textContent, /never.*명령을 묻지 않고 실행/);
@@ -291,9 +295,9 @@ test('F2 unsuccessful preview shows the reason and stale Codex consent is discar
   assert.match(e.root.textContent, /\/codex\/project/);
   e.root.querySelector('input[type=checkbox]').click();
   await tick();
-  e.button('설정 확인 후 시작').click();
+  e.button('설정 확인 후 승인하고 전송').click();
   await tick();
-  assert.equal(e.button('설정 확인 후 시작'), undefined);
+  assert.equal(e.button('설정 확인 후 승인하고 전송'), undefined);
   assert.match(e.root.textContent, /프로젝트 설정을 다시 확인/);
 });
 
@@ -829,4 +833,55 @@ test('F7 cordoned inventory names the state, labels the CLI filter, and disables
   assert.equal(propose.disabled, true);
   propose.click();
   assert.equal(proposed.length, 0);
+});
+
+test('work card shows the original request, assistant authorship, fixed target and full instruction before approval', async (t) => {
+  const instruction = '첫 줄\n' + '긴 지시 본문 '.repeat(100) + '마지막 줄';
+  const work = { ...row, session: 'session-full-identifier', incarnation_id: 'incarnation-full-identifier',
+    original_request: '로그를 확인해 줘', assistant_authored: true, instruction, approval: 'fixed-approval' };
+  const sends = [];
+  const e = setup(t, async (url, opts) => {
+    if (url === base) return { work: [work] };
+    if (opts?.method !== 'POST')
+      return { work: { ...work, instruction: '갱신된 지시', approval: 'new-approval' } };
+    sends.push(JSON.parse(opts.body));
+    throw failure('approval_stale');
+  });
+  e.cards();
+  await tick();
+  const review = e.root.querySelector('[aria-label="전송 승인 검토"]');
+  assert.ok(review);
+  for (const text of ['로그를 확인해 줘', '비서가 작성한 지시', 'Mac', 'Project', 'Claude',
+    work.session, work.incarnation_id, instruction]) {
+    assert.ok(review.textContent.includes(text), text);
+  }
+  const approve = e.button('승인하고 전송');
+  assert.ok(approve);
+  approve.click();
+  await tick();
+  assert.deepEqual(sends, [{ approval: 'fixed-approval' }]);
+  assert.match(e.root.textContent, /다시 검토.*승인/);
+  assert.match(e.root.textContent, /갱신된 지시/);
+  assert.equal(e.button('승인하고 전송').disabled, false);
+});
+
+test('a work card switches from checking a legacy request to explicit approval after approval_required', async t => {
+  const work = { ...row, stage: 'sending', approval: 'legacy-draft', approval_recorded: false };
+  const sends = [];
+  const e = setup(t, async (url, opts) => {
+    if (url === base) return { work: [work] };
+    if (opts?.method !== 'POST') return { work };
+    sends.push(JSON.parse(opts.body));
+    if (sends.length === 1) throw failure('approval_required');
+    return { work: { ...work, stage: 'delivered', approval_recorded: true } };
+  });
+  e.cards();
+  await tick();
+  e.button('같은 요청 다시 확인').click();
+  await tick();
+  assert.deepEqual(sends, [{ approval: 'legacy-draft' }]);
+  assert.match(e.root.textContent, /지시와 대상을 확인한 뒤 승인/);
+  e.button('승인하고 전송').click();
+  await tick();
+  assert.deepEqual(sends, [{ approval: 'legacy-draft' }, { approval: 'legacy-draft', approve: true }]);
 });

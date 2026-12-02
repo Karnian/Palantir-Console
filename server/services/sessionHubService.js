@@ -147,7 +147,9 @@ function createSessionHubService(options = {}) {
     if (!turn || turn.generation !== generation || turn.user.thread_id !== boundThread) {
       throw fail('turn_not_active');
     }
-    return Object.freeze({ generation, thread_id: boundThread, turn_id: turn.user.turn_id, ...(managerWork ? { delegate: turn.delegate === true } : {}), token });
+    return Object.freeze({
+      generation, thread_id: boundThread, turn_id: turn.user.turn_id, request_text: turn.user.content, token,
+    });
   }
   function currentScope(handle) {
     if (!handle || typeof handle !== 'object' || !token || state !== 'running' || !turn
@@ -627,9 +629,9 @@ function createSessionHubService(options = {}) {
         rotateContext = invalidation !== invalidationVersion;
       }
       if (permanent || state !== 'running') throw fail('session_hub_not_running');
-      const reserved = store.reserve(payload);
+      const reserved = store.reserve({ thread_id, request_id, text });
       const gen = generation;
-      turn = { ...reserved, releaseInflight, delegate: managerWork && payload.delegate === true, generation: gen, raw: '', content: '', lastCommit: Date.now() - 2000 };
+      turn = { ...reserved, releaseInflight, generation: gen, raw: '', content: '', lastCommit: Date.now() - 2000 };
       handedOff = true;
       partialTimer = setInterval(() => {
         if (live(gen) && turn?.generation === gen) persistPartial();
