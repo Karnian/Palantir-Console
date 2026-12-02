@@ -228,7 +228,8 @@ function createSnapshotRefreshService(options = {}) {
         entry.releaseReaping = inflight.retainProcessGroup(run.pgid, {
           kill: options.reapOptions?.kill,
           onRelease() {
-            entry.locked = false;
+            // A closed service keeps its last lock state for diagnostics.
+            if (!closed) entry.locked = false;
             entry.failedPgid = null;
             entry.releaseReaping = null;
             retired.delete(entry);
