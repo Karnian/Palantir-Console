@@ -1041,8 +1041,6 @@ test('F1 retry after transport loss before acceptance delivers once with the ori
     code: 'request_conflict',
   });
 
-  // Simulate a pending delivery created before migration 102.
-  db.prepare('DELETE FROM manager_work_approvals WHERE work_id=?').run(first.work.id);
   const retry = await work.followup('thread', parent.id, body, cookieActor);
   assert.equal(retry.work.id, first.work.id);
   assert.equal(db.prepare('SELECT actor FROM manager_work_approvals WHERE work_id=?').get(first.work.id).actor, cookieActor);
@@ -1198,4 +1196,51 @@ test('MCP and the manager prompt limit the assistant to drafts approved by a hum
   assert.match(sessionHubPrompt(false, true), /비서는 .*초안.*작성.*직접 보내지 않는다/);
   assert.match(sessionHubPrompt(false, true), /사람이 작업 카드에서 .*승인/);
   assert.notEqual(sessionHubPromptVersion(false, true), 'c1-pa-pr-m-3-work1');
+});
+
+test('legacy retries require fresh approval before first delivery and only reconcile existing receipts', async t => {
+  const { work, db, peer, start } = setup(t);
+  const parent = await start('p2');
+  const scope = { binding: parent.binding, session: parent.session_id, incarnation: parent.incarnation_id };
+  const call = peer.managerWork;
+  const submissions = [];
+  peer.managerWork = async (script, data) => {
+    if (data.op !== 'prompt') return call(script, data);
+    submissions.push(data);
+    if (submissions.length === 1) throw Error('request lost before the host');
+    const result = await call(script, data);
+    if (submissions.length === 3) throw Error('reply lost after the host accepted');
+    return result;
+  };
+  const body = { request_id: 'legacy-no-receipt', instruction: '첫 번째', target: work.review(parent).followup_target };
+  const first = (await work.followup('thread', parent.id, body, cookieActor)).work;
+  assert.equal(first.stage, 'sending');
+  const approvalRecord = db.prepare('SELECT * FROM manager_work_approvals WHERE work_id=?');
+  const dropApproval = db.prepare('DELETE FROM manager_work_approvals WHERE work_id=?');
+  dropApproval.run(first.id);
+
+  const api = workApi(work);
+  const send = (row, data) => human(api.post(workBase + '/threads/thread/' + row.id + '/send')).send(data);
+  const approval = work.review(first).approval;
+  const rejected = await send(first, { approval });
+  assert.equal(rejected.status, 409);
+  assert.equal(rejected.body.error, 'approval_required');
+  await assert.rejects(work.directFollowup('thread', 'p2', scope, body, cookieActor), { code: 'approval_required' });
+  assert.equal(submissions.length, 1);
+  assert.equal(approvalRecord.get(first.id), undefined);
+
+  assert.equal((await send(first, { approval, approve: true })).body.work.stage, 'delivered');
+  assert.equal(approvalRecord.get(first.id).version_hash, approval);
+  assert.equal(submissions[1].key, submissions[0].key);
+  assert.equal(submissions[1].instruction, body.instruction);
+
+  const acknowledged = (await work.followup('thread', parent.id, {
+    ...body, request_id: 'legacy-with-receipt', instruction: '두 번째',
+  }, cookieActor)).work;
+  assert.equal(acknowledged.stage, 'sending');
+  dropApproval.run(acknowledged.id);
+  const replay = await send(acknowledged, { approval: work.review(acknowledged).approval });
+  assert.equal(replay.body.work.stage, 'delivered');
+  assert.equal(approvalRecord.get(acknowledged.id), undefined);
+  assert.equal(submissions.length, 3);
 });

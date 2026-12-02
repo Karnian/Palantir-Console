@@ -44,6 +44,7 @@ const errorLabel = {
   work_not_found: '이 대화에서 작업을 찾을 수 없습니다.',
   work_changed: '작업 상태가 바뀌었습니다. 새로 확인해 주세요.',
   approval_stale: '현재 지시와 대상을 다시 검토한 뒤 승인해 주세요.',
+  approval_required: '전송 승인 기록이 없습니다. 지시와 대상을 확인한 뒤 승인해 주세요.',
   project_unavailable: '이 프로젝트를 작업 위임에 사용할 수 없습니다.',
   answer_rejected: '세션 호스트가 답변을 거부했습니다.',
   codex_unavailable: '이 기기에서 Codex CLI를 확인할 수 없습니다.',
@@ -203,7 +204,8 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
     [error, setError] = useState(''),
     [pollError, setPollError] = useState('');
   const [preview, setPreview] = useState(null),
-    [confirmed, setConfirmed] = useState(false);
+    [confirmed, setConfirmed] = useState(false),
+    [reviewRequired, setReviewRequired] = useState(false);
   const pending = useRef(false),
     submissionController = useRef(null),
     mounted = useRef(true),
@@ -333,7 +335,8 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
           setConfirmed(false);
         }
         setError(describe(err));
-        if (code === 'approval_stale' && name === 'send') {
+        if ((code === 'approval_stale' || code === 'approval_required') && name === 'send') {
+          if (code === 'approval_required') setReviewRequired(true);
           setSubmissionPending(sendKey, false);
           try {
             const latest = await apiFetch(address, { signal: controller.signal });
@@ -349,6 +352,7 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
     }
   }
   const canSend = ['proposed', 'ready', 'starting', 'sending'].includes(row.stage);
+  const needsReview = reviewRequired && !row.approval_recorded;
   const uncertain = ['outcome_unknown', 'outcome_resolved'].includes(row.outcome);
   const status = uncertain ? workLabel(row.outcome) : stageLabel[row.stage] || row.stage;
   const questions = row.stage === 'delivered' ? live?.questions || [] : [];
@@ -371,8 +375,9 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
       <footer>
         ${row.session && html`<button class="ghost" onClick=${() => onOpen({ thread, work: row, readOnly })}>세션 열기</button>`}
         ${canSend && !readOnly && row.approval &&
-          html`<button class="primary" disabled=${busy} onClick=${() => act('send', { approval: row.approval })}>
-            ${['starting', 'sending'].includes(row.stage) ? '같은 요청 다시 확인'
+          html`<button class="primary" disabled=${busy}
+            onClick=${() => act('send', needsReview ? { approval: row.approval, approve: true } : { approval: row.approval })}>
+            ${!needsReview && ['starting', 'sending'].includes(row.stage) ? '같은 요청 다시 확인'
               : row.approval_recorded ? '승인한 지시 전송' : '승인하고 전송'}
           </button>`}
         ${canPreview && !row.approval && !readOnly &&
@@ -660,12 +665,13 @@ export function ManagerWorkDetail({ selection }) {
     [pollError, setPollError] = useState(''),
     [text, setText] = useState(restored?.instruction || ''),
     [busy, setBusy] = useState(false),
-    [checking, setChecking] = useState(!!restored && !restored.failed);
+    [checking, setChecking] = useState(!!restored && !restored.failed),
+    [reviewRequired, setReviewRequired] = useState(restored?.outcome === 'approval_required');
   const [page, setPage] = useState(undefined),
     [older, setOlder] = useState([]),
     [reload, setReload] = useState(0),
     [fullText, setFullText] = useState({});
-  const retry = useRef(restored?.failed ? null : restored),
+  const retry = useRef(restored?.failed && !reviewRequired ? null : restored),
     lock = useRef(false),
     submissionController = useRef(null),
     readEpoch = useRef(0),
@@ -729,7 +735,9 @@ export function ManagerWorkDetail({ selection }) {
     const request = retry.current ?? { instruction: text, request_id: createClientMessageKey() };
     const { instruction, request_id } = request;
     const target = request.target ?? work.followup_target;
-    retry.current = { instruction, request_id, target };
+    const approve = reviewRequired || request.approve === true ? true : undefined;
+    retry.current = { instruction, request_id, target, approve };
+    setReviewRequired(false);
     const attempt = { ...retry.current, attempt_token: createClientMessageKey() };
     const submission = 'work:followup:' + request_id;
     const controller = new AbortController();
@@ -737,7 +745,7 @@ export function ManagerWorkDetail({ selection }) {
     setSubmissionPending(submission, true);
     savePendingFollowup(pendingKey, attempt);
     try {
-      const { work: receipt } = await post(endpoint('followup'), { instruction, request_id, thread, target }, {
+      const { work: receipt } = await post(endpoint('followup'), { instruction, request_id, thread, target, approve }, {
         restartRetrySignal: controller.signal, restartRetry: true
       });
       const settled = ['failed', 'delivered', 'finished'].includes(receipt.stage);
@@ -762,14 +770,17 @@ export function ManagerWorkDetail({ selection }) {
       }
     } catch (err) {
       // A rejection of a retry may have happened before lookup of the original request.
-      const rejected = errorCode(err) === 'approval_stale' || (!checking && err.status >= 400 && err.status < 500 &&
+      const code = errorCode(err);
+      const approvalRequired = code === 'approval_required';
+      const rejected = approvalRequired || code === 'approval_stale' || (!checking && err.status >= 400 && err.status < 500 &&
         typeof err.data?.error === 'string' && !isTransport(err));
       if (rejected) {
-        settlePendingFollowup(pendingKey, attempt, mounted.current ? undefined : err.data.error);
+        settlePendingFollowup(pendingKey, attempt, approvalRequired || !mounted.current ? code : undefined);
       }
       if (!mounted.current) return;
       if (rejected) {
-        retry.current = null;
+        if (!approvalRequired) retry.current = null;
+        setReviewRequired(approvalRequired);
         setChecking(false);
       } else setChecking(true);
       setError(describe(err));
@@ -863,11 +874,15 @@ export function ManagerWorkDetail({ selection }) {
         value=${text}
         disabled=${busy}
         readOnly=${checking}
-        onInput=${(e) => { if (!checking) setText(e.target.value); }}
+        onInput=${(e) => {
+          if (checking) return;
+          if (reviewRequired) retry.current = null;
+          setText(e.target.value);
+        }}
       />
       <small id="manager-work-instruction-bytes">${bytes} / ${instructionLimit}바이트</small>
       <button class="primary" disabled=${!canSend || busy || !text.trim() || overLimit}>
-        ${checking ? '같은 요청 다시 확인' : '세션에 전달'}
+        ${checking ? '같은 요청 다시 확인' : reviewRequired ? '승인하고 전송' : '세션에 전달'}
       </button>
     </form>`}
   </section>`;

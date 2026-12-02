@@ -227,7 +227,8 @@ function createManagerWorkRouter({ work, hub, postBodyGate }) {
     '/threads/:thread/:id/send',
     handle(async (req) => ({
       work: human((await work.execute(
-        req.params.thread, req.params.id, req.body?.approval ?? req.body?.confirmation, cookieActor
+        req.params.thread, req.params.id, req.body?.approval ?? req.body?.confirmation,
+        cookieActor, req.body?.approve === true
       )).work),
     }))
   );

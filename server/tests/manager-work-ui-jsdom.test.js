@@ -864,3 +864,24 @@ test('work card shows the original request, assistant authorship, fixed target a
   assert.match(e.root.textContent, /갱신된 지시/);
   assert.equal(e.button('승인하고 전송').disabled, false);
 });
+
+test('a work card switches from checking a legacy request to explicit approval after approval_required', async t => {
+  const work = { ...row, stage: 'sending', approval: 'legacy-draft', approval_recorded: false };
+  const sends = [];
+  const e = setup(t, async (url, opts) => {
+    if (url === base) return { work: [work] };
+    if (opts?.method !== 'POST') return { work };
+    sends.push(JSON.parse(opts.body));
+    if (sends.length === 1) throw failure('approval_required');
+    return { work: { ...work, stage: 'delivered', approval_recorded: true } };
+  });
+  e.cards();
+  await tick();
+  e.button('같은 요청 다시 확인').click();
+  await tick();
+  assert.deepEqual(sends, [{ approval: 'legacy-draft' }]);
+  assert.match(e.root.textContent, /지시와 대상을 확인한 뒤 승인/);
+  e.button('승인하고 전송').click();
+  await tick();
+  assert.deepEqual(sends, [{ approval: 'legacy-draft' }, { approval: 'legacy-draft', approve: true }]);
+});

@@ -55,6 +55,8 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
   ) {
     throw error('invalid_manager_peers', 400);
   }
+  const storedRequest = db.prepare('SELECT request_key FROM manager_work_requests WHERE work_id=? AND step=?');
+  const findRequestKey = (row, step) => storedRequest.get(row.id, JSON.stringify(step))?.request_key;
   // Start the host's receipt TTL on first submission, even for a proposal reviewed days later.
   function requestKey(row, step, create = false) {
     const name = JSON.stringify(step);
@@ -63,11 +65,9 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
         'INSERT INTO manager_work_requests(work_id,step,request_key) VALUES(?,?,?) ON CONFLICT(work_id,step) DO NOTHING'
       ).run(row.id, name, `rk_${clock()}_${hash([row.id, step]).slice(0, 32)}`);
     }
-    const request = db
-      .prepare('SELECT request_key FROM manager_work_requests WHERE work_id=? AND step=?')
-      .get(row.id, name);
-    if (!request) throw error('receipt_unavailable');
-    return request.request_key;
+    const key = findRequestKey(row, step);
+    if (!key) throw error('receipt_unavailable');
+    return key;
   }
   const codex = createManagerCodexHost({
     db,
@@ -389,7 +389,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       work: row,
     };
   }
-  async function execute(thread, id, approval, actor) {
+  async function execute(thread, id, approval, actor, approve = false) {
     return locked(id, async () => {
       let row = rowFor(thread, id);
       active(thread);
@@ -429,6 +429,9 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
         else {
           if (approval !== approvalVersion(current, settingsHash) ||
               (settingsHash !== null && current.session_id)) throw error('approval_stale');
+          // A legacy key can be checked for receipts, but first delivery needs a review action.
+          if (phase === 'prompt' && findRequestKey(current, phase) && approve !== true)
+            throw error('approval_required');
           saveApproval.run(id, approval, actor, clock(), settingsHash, current.session_id, current.incarnation_id);
         }
         if (approvalVersion(row) !== approvalVersion(current) || row.stage !== current.stage ||
@@ -475,10 +478,11 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
         return absorbSubmission('prompt', result);
       }
       const phase = row.session_id ? 'prompt' : 'start';
-      if (['starting', 'sending'].includes(row.stage)) {
+      const legacyPromptKey = phase === 'prompt' && !recorded && findRequestKey(row, phase);
+      if (legacyPromptKey || ['starting', 'sending'].includes(row.stage)) {
         // An interrupted legacy start has no confirmed settings to recover from.
         if (phase === 'start' && !recorded) throw error('approval_stale');
-        const key = requestKey(row, phase);
+        const key = legacyPromptKey || requestKey(row, phase);
         const existing = await endpoint.call({ op: 'lookup', key });
         if (existing) {
           const current = rowFor(thread, id);
@@ -669,7 +673,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       throw err;
     }
   }
-  async function sendFollowup(thread, parent, { instruction, request_id }, actor) {
+  async function sendFollowup(thread, parent, { instruction, request_id, approve }, actor) {
     if (
       !parent.session_id ||
       typeof instruction !== 'string' ||
@@ -690,7 +694,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       instruction,
     });
     // Sending a human-authored follow-up approves the submitted text and the selected target.
-    return execute(thread, row.id, approvalVersion(row), actor);
+    return execute(thread, row.id, approvalVersion(row), actor, approve === true);
   }
   const trackWork = (fn, turnArg) => (...args) => {
     return inflight.run('work', () => {
