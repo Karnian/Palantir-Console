@@ -2,7 +2,7 @@
 // part of Phase 4 (B3) so the data hooks could stop reaching at it via
 // global identifiers and so it could be tested or mocked in isolation.
 //
-import { apiFetch } from './api.js';
+import { apiFetch, isRestarting, RESTARTING_MESSAGE, subscribeRestarting } from './api.js';
 
 import { h } from '../../vendor/preact.module.js';
 import { useState, useEffect } from '../../vendor/hooks.module.js';
@@ -52,7 +52,9 @@ export function useToasts() {
 
 export function ToastContainer() {
   const toasts = useToasts();
-  if (!toasts.length) return null;
+  const [restarting, setRestarting] = useState(false);
+  useEffect(() => subscribeRestarting(setRestarting), []);
+  if (!toasts.length && !restarting) return null;
   return html`
     <div class="toast-container" role="status" aria-live="polite">
       ${toasts.map(t => html`
@@ -60,6 +62,7 @@ export function ToastContainer() {
           <span class="toast-message">${t.message}</span>
         </div>
       `)}
+      ${restarting && html`<div class="toast toast-restarting">${RESTARTING_MESSAGE}</div>`}
     </div>
   `;
 }
@@ -87,7 +90,7 @@ export async function apiFetchWithToast(url, opts = {}) {
   try {
     return await apiFetch(url, fetchOpts);
   } catch (err) {
-    addToast(resolveToastErrorMessage(err, { errorMessage, errorMessagesByStatus }), 'error');
+    if (!isRestarting(err)) addToast(resolveToastErrorMessage(err, { errorMessage, errorMessagesByStatus }), 'error');
     throw err;
   }
 }

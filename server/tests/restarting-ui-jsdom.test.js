@@ -1,0 +1,318 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+const { createPreactEnv, flushEffects, transformComponentSource } = require('./helpers/jsdom-preact');
+
+const app = path.join(__dirname, '../public/app');
+const notice = '배포 중입니다. 잠시 뒤 같은 요청으로 다시 시도합니다';
+const response = (data, status = 200) => ({ status, ok: status === 200, json: async () => data });
+const restarting = () => response({ error: 'restarting', reason: 'restarting' }, 503);
+const snapshot = (epoch, version = 0, state = 'running') => ({
+  epoch, version, state, thread_id: 'chat', messages: [], turnInProgress: false,
+});
+const tick = () => flushEffects(45);
+
+function load(env, name, expose = '', parameters = '') {
+  const source = fs.readFileSync(path.join(app, name), 'utf8').replace(/^export /gm, '');
+  const code = transformComponentSource(source);
+  vm.runInContext(expose
+    ? '(function (' + parameters + ') {\n' + code + '\nObject.assign(this, {' + expose + '});\n}).call(this, reloadLocation);'
+    : code, env.context);
+}
+
+// Keep Preact's rendering timers real and advance application delays explicitly.
+function installClock(context) {
+  let now = 0, id = 0;
+  const tasks = new Map();
+  const realSet = context.setTimeout.bind(context), realClear = context.clearTimeout.bind(context);
+  context.Date = class extends Date { static now() { return now; } };
+  context.setTimeout = (fn, ms, ...args) => {
+    if (ms < 1000 || !ms) return realSet(fn, ms, ...args);
+    const token = --id;
+    tasks.set(token, { at: now + ms, fn, args });
+    return token;
+  };
+  context.clearTimeout = token => token < 0 ? tasks.delete(token) : realClear(token);
+  return {
+    delays: () => [...tasks.values()].map(task => task.at - now),
+    async advance(ms) {
+      const end = now + ms;
+      for (;;) {
+        const next = [...tasks.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+        if (!next || next[1].at > end) break;
+        const [token, task] = next;
+        tasks.delete(token);
+        now = task.at;
+        task.fn(...task.args);
+        await tick();
+      }
+      now = end;
+    },
+  };
+}
+
+function setup(t) {
+  const env = createPreactEnv();
+  const root = env.document.getElementById('root'), streams = [];
+  t.after(() => { env.render(null, root); env.cleanup(); });
+  const clock = installClock(env.context);
+  env.context.TextEncoder = TextEncoder;
+  env.context.EventSource = class {
+    static CLOSED = 2;
+    constructor(url) {
+      this.url = url;
+      this.listeners = new Map();
+      streams.push(this);
+    }
+    addEventListener(name, handler) { this.listeners.set(name, handler); }
+    emit(name, data) {
+      const event = { data: JSON.stringify(data) };
+      this['on' + name]?.(event);
+      this.listeners.get(name)?.(event);
+    }
+    close() { this.closed = true; }
+  };
+  const reloads = [];
+  env.context.reloadLocation = { reload: () => reloads.push(env.context.Date.now()) };
+  load(env, 'lib/api.js');
+  load(env, 'lib/toast.js');
+  const mount = (Component, props) => env.render(env.h('div', null,
+    Component && env.h(Component, props), env.h(env.context.ToastContainer)), root);
+  const status = () => [...root.querySelectorAll('[role="status"]')].some(node => node.textContent === notice);
+  return { ...env, root, streams, clock, mount, status, reloads };
+}
+
+function loadChat(env) {
+  env.context.useAssistantMemory = () => ({ data: { proposals: [] } });
+  env.loadComponent('SessionHubChat');
+}
+
+async function sendChat(env, value) {
+  const input = env.root.querySelector('textarea');
+  input.value = value;
+  input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+  await tick();
+  env.root.querySelector('button[type=submit]').click();
+  await tick();
+  return input;
+}
+
+test('keyed C1 send announces restarting and retries the identical body with backoff', async t => {
+  const env = setup(t), requests = [];
+  loadChat(env);
+  env.context.fetch = async (url, options) => {
+    if (!url.endsWith('/message')) return response(snapshot('boot'));
+    requests.push(options.body);
+    return requests.length < 6 ? restarting() : response(snapshot('boot', 1));
+  };
+  env.mount(env.context.SessionHubChat);
+  await tick();
+  const input = await sendChat(env, '같은 질문');
+  assert.ok(env.status());
+  assert.equal(input.value, '같은 질문');
+  assert.equal(env.context.hasPendingSubmissions(), true);
+  assert.ok(JSON.parse(requests[0]).request_id);
+  for (const delay of [1000, 2000, 4000, 8000, 8000]) {
+    assert.deepEqual(env.clock.delays(), [delay]);
+    await env.clock.advance(delay);
+  }
+  assert.equal(requests.length, 6);
+  assert.ok(requests.every(body => body === requests[0]));
+  assert.equal(input.value, '');
+  assert.equal(env.status(), false);
+  assert.equal(env.context.hasPendingSubmissions(), false);
+});
+
+test('a non-keyed restart response announces the notice and only sends once', async t => {
+  const env = setup(t);
+  let calls = 0;
+  env.context.fetch = async () => { calls++; return restarting(); };
+  env.mount();
+  await assert.rejects(env.context.apiFetch('/api/unkeyed', { method: 'POST', body: '{}' }), { status: 503 });
+  await tick();
+  assert.ok(env.status());
+  await env.clock.advance(5000);
+  assert.equal(calls, 1);
+  assert.equal(env.status(), false);
+  assert.equal(env.context.hasPendingSubmissions(), false);
+});
+
+test('the retry chain cannot wait for more than 60 seconds', async t => {
+  const env = setup(t), attemptedAt = [];
+  env.context.fetch = async () => { attemptedAt.push(env.context.Date.now()); return restarting(); };
+  const request = env.context.apiFetch('/api/keyed', {
+    method: 'POST', body: '{"request_id":"stable"}', restartRetry: true,
+  });
+  const failed = assert.rejects(request, { status: 503 });
+  await tick();
+  await env.clock.advance(60000);
+  await failed;
+  assert.deepEqual(attemptedAt, [0, 1000, 3000, 7000, 15000, 23000, 31000, 39000, 47000, 55000, 60000]);
+});
+
+for (const ending of ['unmount', 'navigation']) test(ending + ' aborts a retry waiting on deployment', async t => {
+  const env = setup(t), requests = [];
+  loadChat(env);
+  env.context.fetch = async (url, options) => {
+    if (!url.endsWith('/message')) return response(snapshot('boot'));
+    requests.push(options);
+    return restarting();
+  };
+  env.mount(env.context.SessionHubChat);
+  await tick();
+  await sendChat(env, '중단할 질문');
+  assert.ok(env.status());
+  if (ending === 'unmount') env.mount();
+  else env.window.dispatchEvent(new env.window.HashChangeEvent('hashchange'));
+  await tick();
+  assert.equal(requests[0].signal.aborted, true);
+  assert.equal(env.context.hasPendingSubmissions(), false);
+  assert.equal(env.status(), false);
+  await env.clock.advance(10000);
+  assert.equal(requests.length, 1);
+});
+
+test('an epoch change preserves an in-flight C1 draft and resends after the new C1 is running', async t => {
+  const env = setup(t), requests = [];
+  loadChat(env);
+  let state = snapshot('old'), releaseOld, releaseNew;
+  env.context.fetch = async (url, options) => {
+    if (url === '/api/health') return response({ control: 'held' });
+    if (!url.endsWith('/message')) return response(state);
+    requests.push(options);
+    return new Promise(resolve => {
+      if (requests.length === 1) releaseOld = resolve;
+      else releaseNew = resolve;
+    });
+  };
+  env.mount(env.context.SessionHubChat);
+  await tick();
+  const input = await sendChat(env, '보존할 질문');
+  state = snapshot('new', 0, 'idle');
+  env.streams[0].emit('snapshot', state);
+  await tick();
+  assert.equal(input.value, '보존할 질문');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].signal.aborted, false);
+  assert.equal(env.context.hasPendingSubmissions(), true);
+  state = snapshot('new', 1);
+  env.streams[1].emit('snapshot', state);
+  await tick();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].body, requests[0].body);
+  releaseOld(response(snapshot('old', 99)));
+  await tick();
+  assert.equal(input.value, '보존할 질문');
+  assert.equal(env.context.hasPendingSubmissions(), true);
+  releaseNew(response(snapshot('new', 2)));
+  await tick();
+  assert.equal(input.value, '');
+  assert.equal(env.context.hasPendingSubmissions(), false);
+});
+
+test('the global stream reconnects, refreshes its snapshot, and defers boot reload until settlement', async t => {
+  const env = setup(t);
+  load(env, 'lib/hooks/sse.js', 'useSSE', 'location');
+  let refreshes = 0, settle;
+  const App = () => { env.context.useSSE({}, () => refreshes++); return null; };
+  env.context.fetch = () => new Promise(resolve => { settle = resolve; });
+  env.mount(App);
+  await tick();
+  env.streams[0].emit('server_session', { server_session_id: 'old' });
+  const pending = env.context.apiFetch('/api/submission', { method: 'POST' });
+  env.streams[0].emit('restarting', { reason: 'restarting' });
+  assert.equal(env.streams[0].closed, true);
+  assert.equal(env.streams.length, 1);
+  await env.clock.advance(1000);
+  assert.equal(env.streams[1].url, '/api/events');
+  env.streams[1].emit('open');
+  env.streams[1].emit('server_session', { server_session_id: 'new' });
+  assert.equal(refreshes, 1);
+  assert.deepEqual(env.reloads, []);
+  await env.clock.advance(1000);
+  assert.deepEqual(env.reloads, []);
+  settle(response({ accepted: true }));
+  await pending;
+  await env.clock.advance(1000);
+  assert.deepEqual(env.reloads, [3000]);
+});
+
+test('boot reload is forced at 120 seconds even with an unconfirmed submission', async t => {
+  const env = setup(t);
+  load(env, 'lib/hooks/sse.js', 'useSSE', 'location');
+  const App = () => { env.context.useSSE({}); return null; };
+  env.mount(App);
+  await tick();
+  env.context.setSubmissionPending('work:unconfirmed', true);
+  env.streams[0].emit('server_session', { bootId: 'old' });
+  env.streams[0].emit('server_session', { bootId: 'new' });
+  // Simulate an inactive tab where timers cannot run until the cap.
+  const deadline = env.context.Date.now() + 120000;
+  env.context.Date.now = () => deadline;
+  await env.clock.advance(1000);
+  assert.deepEqual(env.reloads, [120000]);
+});
+
+test('a C1 restarting frame recreates the stream and refetches the snapshot', async t => {
+  const env = setup(t);
+  loadChat(env);
+  const reads = [];
+  env.context.fetch = async url => {
+    reads.push(url);
+    return response(snapshot(reads.length === 1 ? 'old' : 'new'));
+  };
+  env.mount(env.context.SessionHubChat);
+  await tick();
+  env.streams[0].emit('restarting', { reason: 'restarting' });
+  assert.equal(env.streams[0].closed, true);
+  assert.equal(reads.length, 1);
+  await env.clock.advance(1000);
+  assert.equal(env.streams[1].url, '/api/session-hub/chat/stream');
+  assert.deepEqual(reads, Array(2).fill('/api/session-hub/chat/state'));
+});
+
+test('an owned restarting frame refreshes state and transcript while keeping a keyed submission', async t => {
+  const env = setup(t), reads = [], posts = [];
+  for (const name of ['format', 'state', 'client', 'pending', 'useOwnedSessions']) env.loadComponent('owned/' + name);
+  let owned;
+  const App = () => { owned = env.context.useOwnedSessions('session'); return null; };
+  env.context.fetch = async (url, options) => {
+    if (options.method === 'POST') {
+      posts.push(options.body);
+      return posts.length === 1 ? restarting() : response({ acceptance: 'accepted', result: { state: 'done' } });
+    }
+    reads.push(url);
+    return response(url.includes('/transcript') ? { host: 'running', events: [] } : {
+      host: 'running', seq_high: 5, state: {
+        session: { id: 'session', state: 'active' }, current_incarnation_id: 'inc',
+        incarnations: [{ id: 'inc', state: 'alive' }], deliveries: [], tool_requests: [], controls: [],
+      },
+    });
+  };
+  env.mount(App);
+  await tick();
+  env.streams[0].emit('open');
+  await tick();
+  const pending = owned.execute('/api/owned-sessions/session/stop', { incarnation_id: 'inc' });
+  await tick();
+  assert.ok(env.status());
+  assert.equal(env.context.hasPendingSubmissions(), true);
+  const before = reads.length;
+  env.streams[0].emit('restarting', { reason: 'restarting' });
+  assert.equal(env.streams[0].closed, true);
+  await env.clock.advance(1000);
+  assert.equal(env.streams[1].url, '/api/owned-sessions/stream?since=5');
+  env.streams[1].emit('open');
+  await pending;
+  await tick();
+  assert.ok(reads.slice(before).includes('/api/owned-sessions/session'));
+  assert.ok(reads.slice(before).includes('/api/owned-sessions/session/transcript?limit=50'));
+  assert.equal(posts.length, 2);
+  assert.ok(JSON.parse(posts[0]).request_key);
+  assert.equal(posts[1], posts[0]);
+  assert.equal(env.context.hasPendingSubmissions(), false);
+});

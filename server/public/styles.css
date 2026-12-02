@@ -4440,6 +4440,12 @@ input[type="date"]::-webkit-datetime-edit-day-field {
   color: #93c5fd;
 }
 
+.toast-restarting {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  box-shadow: none;
+}
+
 .toast-message {
   word-break: break-word;
 }

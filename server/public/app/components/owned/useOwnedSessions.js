@@ -35,6 +35,7 @@ export function useOwnedSessions(sessionId, { timers = globalThis, retryMs = 100
   activeSessionId.current = sessionId;
   const routeEpoch = useRef(0);
   const submitLock = useRef(false);
+  const submissionController = useRef(null);
   const sequence = useRef(0);
   const lastDraw = useRef(null);
   const reload = useRef(() => {});
@@ -73,6 +74,8 @@ export function useOwnedSessions(sessionId, { timers = globalThis, retryMs = 100
     let source;
     let timer;
     let retryTimer;
+    let reconnectTimer;
+    let restarting = false;
     let syncRequest = 0;
     let disposed = false;
     let reading = false;
@@ -143,7 +146,22 @@ export function useOwnedSessions(sessionId, { timers = globalThis, retryMs = 100
       const stream = new EventSource(`${ownedApiPath()}/stream?since=${sequence.current}`);
       source = stream;
       const activeStream = () => current() && source === stream;
-      stream.addEventListener('error', () => { if (activeStream()) markLost(); });
+      const reconnect = () => {
+        markLost();
+        stream.close();
+        source = null;
+        reconnectTimer = timers.setTimeout(() => { if (current()) connect(); }, retryMs);
+      };
+      stream.addEventListener('restarting', () => {
+        if (!activeStream()) return;
+        restarting = true;
+        reconnect();
+      });
+      stream.addEventListener('error', () => {
+        if (!activeStream()) return;
+        if (restarting && stream.readyState === EventSource.CLOSED) reconnect();
+        else markLost();
+      });
       stream.addEventListener('host_unreachable', frame => {
         if (!activeStream()) return;
         markLost();
@@ -257,7 +275,7 @@ export function useOwnedSessions(sessionId, { timers = globalThis, retryMs = 100
         lastDraw.current = Date.now();
         setAsOf(lastDraw.current);
         sequence.current = result.seq_high || 0;
-        if (requestedId && !isDeleted && (!source || resubscribe)) {
+        if (requestedId && !isDeleted && (!source || resubscribe || restarting)) {
           const page = await apiFetch(`${ownedApiPath(requestedId)}/transcript?limit=50`);
           if (!valid() || deleted.current) return;
           if (page.host !== 'running') { synchronizationFailed(); return; }
@@ -267,6 +285,7 @@ export function useOwnedSessions(sessionId, { timers = globalThis, retryMs = 100
         if (!source || resubscribe) {
           connect();
         } else if (connection.current.open && generation === connection.current.generation) {
+          restarting = false;
           connection.current.snapshotGeneration = generation;
           connection.current.host = 'running';
           setHost('running');
@@ -322,6 +341,8 @@ export function useOwnedSessions(sessionId, { timers = globalThis, retryMs = 100
       source?.close();
       timers.clearTimeout(timer);
       timers.clearTimeout(retryTimer);
+      timers.clearTimeout(reconnectTimer);
+      submissionController.current?.abort();
     };
   }, [sessionId, timers, retryMs]);
 
@@ -351,6 +372,8 @@ export function useOwnedSessions(sessionId, { timers = globalThis, retryMs = 100
     };
     setUnaccepted(null);
     submitLock.current = true;
+    const controller = new AbortController();
+    submissionController.current = controller;
     setBusy(true);
     setStorageWarning(saveOwnedPending(request));
     setPending(request);
@@ -360,7 +383,9 @@ export function useOwnedSessions(sessionId, { timers = globalThis, retryMs = 100
     try {
       // No await separates the latest transport check and the POST.
       if (!ready() || sendingGeneration !== connection.current.generation) return;
-      const response = await apiFetch(path, { method, body: JSON.stringify(request.body) });
+      const response = await apiFetch(path, {
+        method, body: JSON.stringify(request.body), signal: controller.signal, restartRetry: true
+      });
       if (response.acceptance !== 'acceptance_unknown') receipt(request, response.result);
       if (!current()) return;
       if (response.acceptance === 'acceptance_unknown') {
@@ -376,15 +401,18 @@ export function useOwnedSessions(sessionId, { timers = globalThis, retryMs = 100
         await reload.current();
       }
     } catch (error) {
+      const restarting = error.status === 503 && error.data?.error === 'restarting';
       const definitive = error.status && error.status < 500;
       if (definitive) clearOwnedPending(request.body.request_key);
       if (!current()) return;
       if (definitive) setPending(null);
-      if (error.status >= 500 && sendingGeneration === connection.current.generation) recoverHttp.current();
-      setNotice(definitive ? ownedLabel(error.reason || error.message) : OWNED_COPY.acceptanceUnknown);
+      if (!restarting && error.status >= 500 && sendingGeneration === connection.current.generation) recoverHttp.current();
+      if (restarting) setNotice('배포가 끝난 뒤 다시 시도해 주세요.');
+      else setNotice(definitive ? ownedLabel(error.reason || error.message) : OWNED_COPY.acceptanceUnknown);
     } finally {
       if (current()) setBusy(false);
       submitLock.current = false;
+      submissionController.current = null;
     }
   };
   const submit = (action, body = {}) => {

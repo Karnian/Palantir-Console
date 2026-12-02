@@ -17,9 +17,46 @@
 //     `Authorization: Bearer <tok>` header — the server middleware accepts
 //     either path.
 //
-// Intentionally NOT bundled with `apiFetchWithToast`: that wrapper depends
-// on the toast state, which lives in app.js. Pulling toast into a module
-// is a separate refactor.
+import { setSubmissionPending } from './clientMessageKey.js';
+
+export const RESTARTING_MESSAGE = '배포 중입니다. 잠시 뒤 같은 요청으로 다시 시도합니다';
+export const RESTART_RECONNECT_MS = 1000;
+const restartingNotices = new Set();
+const restartingListeners = new Set();
+
+export function isRestarting(error) {
+  return error?.status === 503 && error.data?.error === 'restarting';
+}
+
+export function subscribeRestarting(listener) {
+  restartingListeners.add(listener);
+  listener(restartingNotices.size > 0);
+  return () => restartingListeners.delete(listener);
+}
+
+function showRestarting() {
+  const notice = Symbol();
+  restartingNotices.add(notice);
+  for (const listener of restartingListeners) listener(true);
+  return () => {
+    restartingNotices.delete(notice);
+    for (const listener of restartingListeners) listener(restartingNotices.size > 0);
+  };
+}
+
+function waitForRetry(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+}
 
 function redirectToLogin() {
   // Preserve where the user was trying to go so we can deep-link them back.
@@ -29,6 +66,57 @@ function redirectToLogin() {
 }
 
 export async function apiFetch(url, opts = {}) {
+  // Only callers with a stable, server-enforced request key opt in. The
+  // serialized body and all other fetch options are reused for each attempt.
+  const { restartRetry, trackSubmission = true, ...fetchOptions } = opts;
+  const method = (opts.method || 'GET').toUpperCase();
+  const submission = trackSubmission && !['GET', 'HEAD', 'OPTIONS'].includes(method) ? Symbol() : null;
+  if (submission) setSubmissionPending(submission, true);
+  const retryController = restartRetry ? new AbortController() : null;
+  const parentSignal = opts.signal;
+  const abort = () => retryController.abort(parentSignal?.reason);
+  const budget = restartRetry?.budget ?? { waited: 0, delay: 1000 };
+  let hideNotice;
+  if (retryController) {
+    if (parentSignal?.aborted) abort();
+    else parentSignal?.addEventListener('abort', abort, { once: true });
+    window.addEventListener('hashchange', abort);
+    window.addEventListener('pagehide', abort);
+    fetchOptions.signal = retryController.signal;
+  }
+  const signal = fetchOptions.signal;
+  try {
+    for (;;) {
+      signal?.throwIfAborted();
+      try {
+        return await fetchJson(url, fetchOptions);
+      } catch (error) {
+        if (signal?.aborted || !isRestarting(error)) throw error;
+        hideNotice ??= showRestarting();
+        if (!restartRetry || budget.waited >= 60000) {
+          setTimeout(hideNotice, 5000);
+          hideNotice = null;
+          throw error;
+        }
+        const delay = Math.min(budget.delay, 60000 - budget.waited);
+        budget.waited += delay;
+        budget.delay = Math.min(budget.delay * 2, 8000);
+        await waitForRetry(delay, signal);
+        if (restartRetry.canRetry?.() === false) throw error;
+      }
+    }
+  } finally {
+    hideNotice?.();
+    if (retryController) {
+      parentSignal?.removeEventListener('abort', abort);
+      window.removeEventListener('hashchange', abort);
+      window.removeEventListener('pagehide', abort);
+    }
+    if (submission) setSubmissionPending(submission, false);
+  }
+}
+
+async function fetchJson(url, opts) {
   // `allowAppForbidden` — opt in to distinguishing an APPLICATION 403 from an
   // auth 403 (task_85d43f96). /api/fs answers 403 for "that path is outside
   // the node's exposed_roots" and "permission denied on the node", which the

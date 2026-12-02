@@ -2,7 +2,7 @@ import { h } from '../../vendor/preact.module.js';
 import { useEffect, useRef, useState } from '../../vendor/hooks.module.js';
 import htm from '../../vendor/htm.module.js';
 import { apiFetch } from '../lib/api.js';
-import { createClientMessageKey } from '../lib/clientMessageKey.js';
+import { createClientMessageKey, setSubmissionPending } from '../lib/clientMessageKey.js';
 import { OWNED_COPY } from '../lib/copy.js';
 import { Modal } from './Modal.js';
 import { OwnedQuestion } from './owned/OwnedQuestion.js';
@@ -12,7 +12,8 @@ const html = htm.bind(h);
 const providerName = (value) => (value === 'codex' ? 'Codex' : 'Claude');
 const base = (thread) => '/api/session-hub/work/threads/' + encodeURIComponent(thread);
 const url = (thread, id) => base(thread) + '/' + encodeURIComponent(id);
-const post = (address, body) => apiFetch(address, { method: 'POST', body: JSON.stringify(body) });
+const post = (address, body, options) =>
+  apiFetch(address, { method: 'POST', body: JSON.stringify(body), ...options });
 const instructionLimit = 8000;
 const resolveWarning = '작업이 일부 실행됐거나 원격 기기에서 아직 실행 중일 수 있습니다. 이 지시는 다시 보내지 않습니다. 종료된 것으로 처리할까요?';
 const checkingReceipt = '전달 확인 중 — 다시 보내도 같은 요청으로 처리합니다';
@@ -51,6 +52,7 @@ const errorLabel = {
   settings_confirmation_required: '프로젝트 설정을 다시 확인해 주세요.',
   node_offline: '기기가 오프라인입니다.',
   request_conflict: '이 요청은 다른 지시로 이미 접수됐습니다.',
+  restarting: '배포가 끝난 뒤 다시 시도해 주세요.',
   turn_running: '이 작업은 아직 이 서버에서 실행 중입니다.',
   turn_maybe_running: '이전 Codex 실행이 아직 이 기기에서 돌고 있습니다',
   remote_confirmation_required: '원격 기기에서 Codex 작업이 끝났는지 확인해 주세요.',
@@ -197,10 +199,14 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
   const [preview, setPreview] = useState(null),
     [confirmed, setConfirmed] = useState(false);
   const pending = useRef(false),
+    submissionController = useRef(null),
     mounted = useRef(true),
     epoch = useRef(0),
     lateDeadline = useRef(null);
   const address = url(thread, work.id);
+  const sendKey = 'work:send:' + address;
+  const answerKey = question => 'work:answer:' + address + ':' + question;
+  const unconfirmedAnswer = useRef(null);
   const resultUpdated = waitingForClaudeResult(live?.work) && work.stage === 'finished' && !waitingForClaudeResult(work);
   const row = live && work.outcome !== 'outcome_resolved' && !resultUpdated &&
     stageOrder.indexOf(live.work.stage) >= stageOrder.indexOf(work.stage) ? live.work : work;
@@ -212,6 +218,7 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
     return () => {
       mounted.current = false;
       epoch.current++;
+      submissionController.current?.abort();
     };
   }, []);
   useEffect(() => {
@@ -234,6 +241,12 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
         if (!pending.current) {
           const next = await apiFetch(address);
           if (!closed && version === epoch.current) {
+            setSubmissionPending(sendKey, ['starting', 'sending'].includes(next.work.stage));
+            if (unconfirmedAnswer.current && Array.isArray(next.questions)
+                && !next.questions.some(question => question.id === unconfirmedAnswer.current)) {
+              setSubmissionPending(answerKey(unconfirmedAnswer.current), false);
+              unconfirmedAnswer.current = null;
+            }
             setLive(next);
             setPollError('');
             if (waitingForClaudeResult(next.work)) rememberDeadline(next.work.outcome_unknown_age_ms);
@@ -260,6 +273,8 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
   async function act(name, body = {}) {
     if (pending.current || (readOnly && name !== 'resolve')) return;
     pending.current = true;
+    const controller = new AbortController();
+    submissionController.current = controller;
     const version = ++epoch.current;
     setBusy(true);
     setError('');
@@ -268,7 +283,16 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
       setConfirmed(false);
     }
     try {
-      let result = await post(address + '/' + name, body);
+      // Proposal sends are keyed by work and phase, answers by work and question.
+      let result = await post(address + '/' + name, body, {
+        signal: controller.signal, restartRetry: name === 'send' || name === 'answer'
+      });
+      if (name === 'send') setSubmissionPending(sendKey, ['starting', 'sending'].includes(result.work.stage));
+      if (name === 'answer') {
+        const unknown = result.acceptance === 'acceptance_unknown';
+        setSubmissionPending(answerKey(body.question), unknown);
+        unconfirmedAnswer.current = unknown ? body.question : null;
+      }
       if (name === 'answer' && mounted.current && version === epoch.current)
         result = await apiFetch(address);
       if (!mounted.current || version !== epoch.current) return;
@@ -280,6 +304,13 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
         setConfirmed(false);
       }
     } catch (err) {
+      if (isTransport(err)) {
+        if (name === 'send') setSubmissionPending(sendKey, true);
+        if (name === 'answer') {
+          setSubmissionPending(answerKey(body.question), true);
+          unconfirmedAnswer.current = body.question;
+        }
+      }
       if (mounted.current && version === epoch.current) {
         if (errorCode(err) === 'settings_confirmation_required') {
           setPreview(null);
@@ -289,6 +320,7 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
         if (name === 'resolve') return err.data?.local_confirmation_required === true;
       }
     } finally {
+      submissionController.current = null;
       pending.current = false;
       if (mounted.current) setBusy(false);
     }
@@ -610,6 +642,7 @@ export function ManagerWorkDetail({ selection }) {
     [fullText, setFullText] = useState({});
   const retry = useRef(restored?.failed ? null : restored),
     lock = useRef(false),
+    submissionController = useRef(null),
     readEpoch = useRef(0),
     pendingEvents = useRef(new Set()),
     mounted = useRef(true);
@@ -620,8 +653,10 @@ export function ManagerWorkDetail({ selection }) {
   const canResolve = !page && projectId && data?.resolvable_turn != null;
   useEffect(() => {
     mounted.current = true;
+    if (restored && !restored.failed) setSubmissionPending('work:followup:' + restored.request_id, true);
     return () => {
       mounted.current = false;
+      submissionController.current?.abort();
     };
   }, []);
   useEffect(() => {
@@ -667,11 +702,18 @@ export function ManagerWorkDetail({ selection }) {
     setBusy(true);
     setError('');
     const request = retry.current ??= { instruction: text, request_id: createClientMessageKey() };
+    const submission = 'work:followup:' + request.request_id;
+    const controller = new AbortController();
+    submissionController.current = controller;
+    setSubmissionPending(submission, true);
     savePendingFollowup(pendingKey, request);
     try {
-      const { work: receipt } = await post(endpoint('followup'), { ...request, thread });
+      const { work: receipt } = await post(endpoint('followup'), { ...request, thread }, {
+        signal: controller.signal, restartRetry: true
+      });
       const settled = ['failed', 'delivered', 'finished'].includes(receipt.stage);
       if (settled) {
+        setSubmissionPending(submission, false);
         const failedOutcome = receipt.stage === 'failed' && !mounted.current ? (receipt.outcome ?? null) : undefined;
         settlePendingFollowup(pendingKey, request, failedOutcome);
       }
@@ -694,12 +736,16 @@ export function ManagerWorkDetail({ selection }) {
       // A rejection of a retry may have happened before lookup of the original request.
       const rejected = !checking && err.status >= 400 && err.status < 500 &&
         typeof err.data?.error === 'string' && !isTransport(err);
-      if (rejected) settlePendingFollowup(pendingKey, request, mounted.current ? undefined : err.data.error);
+      if (rejected) {
+        setSubmissionPending(submission, false);
+        settlePendingFollowup(pendingKey, request, mounted.current ? undefined : err.data.error);
+      }
       if (!mounted.current) return;
       if (rejected) retry.current = null;
       else setChecking(true);
       setError(describe(err));
     } finally {
+      submissionController.current = null;
       lock.current = false;
       if (mounted.current) setBusy(false);
     }
