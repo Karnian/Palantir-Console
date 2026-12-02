@@ -4,21 +4,36 @@ const { requireSessionHubCookie } = require('../middleware/sessionHubCookie');
 const { redactSecrets } = require('../services/memorySanitize');
 const clean = (value, limit) => redactSecrets(String(value ?? '').slice(0, limit)).text;
 const { error } = require('../services/managerWorkHost');
+// Cookie authentication identifies the installation's shared operator.
+const resolutionActor = 'cookie_operator';
+const eventStatus = new Map([['event_not_found', 404], ['event_too_large', 413]]);
+const sshTransportErrors = new Set([
+  'SSH_TRANSPORT', 'ETIMEDOUT', 'EPIPE', 'ECONNRESET', 'ECONNABORTED', 'ECONNREFUSED',
+  'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'ERR_STREAM_DESTROYED', 'EOF',
+  'MCP_WRAPPER_RUNTIME_UNAVAILABLE',
+]);
 
 function createManagerWorkRouter({ work, hub }) {
   const router = express.Router();
+  const resolutionConsent = (req) => ({
+    remoteStoppedConfirmed: req.body?.remote_stopped_confirmed === true,
+    localStoppedConfirmed: req.body?.local_stopped_confirmed === true,
+  });
   const human = (row) => ({
     id: row.id,
     turn: row.turn_id,
     node: row.node_id,
     machine: row.node_name,
     project: row.project_name,
+    project_id: row.project_id,
     provider: row.provider,
     directory: row.directory,
     session: row.session_id,
+    incarnation_id: row.incarnation_id,
     instruction: row.instruction,
     stage: row.stage,
     outcome: row.outcome,
+    outcome_unknown_age_ms: row.outcome_unknown_age_ms,
     summary: row.summary,
   });
   const handle = (fn) => async (req, res, next) => {
@@ -56,7 +71,8 @@ function createManagerWorkRouter({ work, hub }) {
       next(err);
     }
   });
-  router.use(express.json({ limit: 16384 }));
+  // An 8000-byte instruction can occupy up to 48000 bytes after JSON escaping.
+  router.use(express.json({ limit: 65536 }));
   router.get(
     '/targets',
     handle(async (req) => {
@@ -163,9 +179,25 @@ function createManagerWorkRouter({ work, hub }) {
       throw error('invalid_request', 400);
     return before;
   }
+  function eventSeq(req) {
+    const seq = Number(req.params.seq);
+    if (!Number.isSafeInteger(seq) || seq < 1 || seq === Number.MAX_SAFE_INTEGER)
+      throw error('invalid_request', 400);
+    return seq;
+  }
   router.get(
     '/projects/:project/sessions/:session/conversation',
     handle((req) => work.directConversation(req.params.project, selection(req), cursor(req)))
+  );
+  router.get(
+    '/projects/:project/sessions/:session/conversation/events/:seq',
+    handle((req) => work.directEventText(req.params.project, selection(req), eventSeq(req)))
+  );
+  router.post(
+    '/projects/:project/sessions/:session/resolve',
+    handle((req) => work.resolveDirectTurn(
+      req.params.project, selection(req), req.body?.seq, resolutionActor, resolutionConsent(req)
+    ))
   );
   router.post(
     '/projects/:project/sessions/:session/followup',
@@ -198,9 +230,19 @@ function createManagerWorkRouter({ work, hub }) {
   );
   router.get(
     '/threads/:thread/:id/conversation',
-    handle((req) => {
-      return work.conversation(req.params.thread, req.params.id, cursor(req));
-    })
+    handle((req) => work.conversation(req.params.thread, req.params.id, cursor(req)))
+  );
+  router.get(
+    '/threads/:thread/:id/conversation/events/:seq',
+    handle((req) => work.eventText(req.params.thread, req.params.id, eventSeq(req)))
+  );
+  router.post(
+    '/threads/:thread/:id/resolve',
+    handle(async (req) => ({
+      work: human(await work.resolveWorkTurn(
+        req.params.thread, req.params.id, resolutionActor, resolutionConsent(req)
+      )),
+    }))
   );
   router.post(
     '/threads/:thread/:id/followup',
@@ -215,10 +257,14 @@ function createManagerWorkRouter({ work, hub }) {
   router.use((req, res) => res.status(404).json({ error: 'not_found' }));
   router.use((err, req, res, next) => {
     if (res.headersSent) return next(err);
-    const status = err.status >= 400 && err.status < 600 ? err.status : 503;
+    if (sshTransportErrors.has(err.code))
+      return res.status(503).json({ error: 'host_unreachable', reason: 'host_unreachable' });
     const code =
       typeof err.code === 'string' && /^[a-z_]{1,64}$/.test(err.code) ? err.code : 'work_unavailable';
-    res.status(status).json({ error: code, reason: code });
+    const status = err.status >= 400 && err.status < 600 ? err.status : eventStatus.get(code) ?? 503;
+    res.status(status).json({
+      error: code, reason: code, ...(err.localConfirmationRequired ? { local_confirmation_required: true } : {}),
+    });
   });
   return router;
 }

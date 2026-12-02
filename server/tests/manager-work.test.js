@@ -6,6 +6,9 @@ const { createDatabase } = require('../db/database');
 const { fixture } = require('./helpers/session-host-fixture');
 const { createManagerWork } = require('../services/managerWork');
 const { managerHostCall } = require('../services/managerWorkHost');
+const { createManagerWorkRouter } = require('../routes/managerWork');
+const { redactSecrets } = require('../services/memorySanitize');
+const { createAuthMiddleware } = require('../middleware/auth');
 const { fixture: appFixture, request, COOKIE, TOKEN } = require('./helpers/session-hub-fixture.cjs');
 const { serviceFixture } = require('./helpers/session-hub-service-fixture.cjs');
 const cwd = require('node:fs').realpathSync(process.cwd());
@@ -17,6 +20,7 @@ function host(t) {
     lookup: async (key) => ({ host: 'running', result: f.core.lookup(key) }),
     snapshot: async (id) => ({ host: 'running', ...f.core.snapshot(id) }),
     transcript: async (...args) => ({ host: 'running', ...f.core.transcript(...args) }),
+    chunk: async (...args) => ({ host: 'running', ...f.core.chunk(...args) }),
     settingsPreview: (dir) => f.core.settingsPreview(dir),
     submit: async (command) => {
       const receipt = f.core.submitWithReceipt(command);
@@ -47,9 +51,9 @@ function setup(t, options = {}) {
     remote = host(t);
   const peer = {
     assertWithinRoots: async (dir) => dir,
-    managerWork: (script, data) => managerHostCall(remote.service, data),
+    managerWork: (script, data) => managerHostCall(remote.service, data, { clock: () => remote.f.time }),
   };
-  const work = createManagerWork({
+  const openWork = () => createManagerWork({
     db,
     owned: local.service,
     nodeService: { pickExecutor: () => peer },
@@ -57,6 +61,7 @@ function setup(t, options = {}) {
     ...options,
     clock: () => local.f.time,
   });
+  const work = openWork();
   const turn = { thread_id: 'thread', turn_id: 'turn-1' };
   async function propose(project, extra = {}) {
     const { binding } = await work.sessions(project);
@@ -67,7 +72,7 @@ function setup(t, options = {}) {
       preview = await work.preview('thread', row.id);
     return (await work.execute('thread', row.id, preview.confirmation)).work;
   }
-  return { db, local, remote, work, propose, start, peer, turn };
+  return { db, local, remote, work, openWork, propose, start, peer, turn };
 }
 test('same folder on two devices starts and sends separate work, reports only the corresponding result', async (t) => {
   const { start, work, local, remote } = setup(t);
@@ -99,7 +104,48 @@ test('same folder on two devices starts and sends separate work, reports only th
   assert.equal((await work.inspect('thread', a.id)).work.summary, null);
   const history = await work.conversation('thread', b.id);
   assert.equal(JSON.parse(history.prompts[0].text), '독립 작업');
+  assert.equal(history.prompts[0].message_uuid, delivery.message_uuid);
 });
+test('round 4.6 Claude unknown receipts expose age computed by the peer and reconcile a late result', async (t) => {
+  const { start, work, remote } = setup(t);
+  const row = await start('p2');
+  const [delivery] = remote.f.core.snapshot(row.session_id).state.deliveries;
+  remote.f.core.onEvent({
+    incarnation_id: row.incarnation_id, type: 'lifecycle', command_uuid: delivery.message_uuid, state: 'completed',
+  });
+  const address = workBase + '/threads/thread/' + row.id;
+  const api = workApi(work);
+  remote.f.advance(5000);
+  const unknown = (await human(api.get(address))).body.work;
+  assert.equal(unknown.outcome, 'outcome_unknown');
+  assert.equal(unknown.outcome_unknown_age_ms, 5000);
+  assert.equal(unknown.outcome_unknown_at, undefined);
+  remote.f.advance(5000);
+  remote.f.core.onEvent({
+    incarnation_id: row.incarnation_id, type: 'result', user_message_uuids: [delivery.message_uuid],
+    subtype: 'success', is_error: false, result_preview: '결과 도착',
+  });
+  const late = (await human(api.get(address))).body.work;
+  assert.equal(late.outcome, 'completed');
+  assert.equal(late.summary, '결과 도착');
+});
+
+test('round 4.3 late results reconcile a Claude delivery left unknown by child exit', async () => {
+  const request = { directory: cwd, op: 'lookup', key: 'prompt-key' };
+  for (const isError of [false, true]) {
+    const delivery = {
+      state: 'unknown', outcome: 'outcome_unknown', reason: 'child_exit',
+      result_json: JSON.stringify({ is_error: isError, result_preview: 'done' }),
+    };
+    const lookup = async () => ({ host: 'running', result: delivery });
+    const receipt = await managerHostCall({ lookup }, request);
+    assert.equal(receipt.outcome, isError ? 'errored' : 'completed');
+    assert.equal(receipt.summary, 'done');
+    delivery.tainted = true;
+    assert.equal((await managerHostCall({ lookup }, request)).outcome, 'outcome_unknown');
+  }
+});
+
 test('unknown transport acceptance reconciles by key even after a retry, never submits on read', async (t) => {
   const { peer, work, remote, propose, start } = setup(t);
   const parent = await start('p2');
@@ -336,6 +382,11 @@ function syntheticCodex(t) {
   const { PassThrough } = require('node:stream');
   const { randomUUID } = require('node:crypto');
   const calls = [];
+  const identities = new Map();
+  const identityProbe = {
+    readStartTime: (pid) => ({ status: 'ok', startedAt: identities.get(pid) }),
+    check: (pid, startedAt) => identities.get(pid) === startedAt ? 'match' : 'mismatch_confirmed',
+  };
   function launch({ args, node, directory }) {
     const child = new EventEmitter();
     for (const name of ['stdin', 'stdout', 'stderr']) child[name] = new PassThrough();
@@ -347,6 +398,12 @@ function syntheticCodex(t) {
         child.emit('close', 0);
       });
     } else {
+      child.pid = 80000 + calls.length;
+      const pid = child.pid;
+      identities.set(pid, randomUUID());
+      const exited = () => identities.delete(pid);
+      child.once('exit', exited);
+      child.once('close', exited);
       const input = [];
       child.stdin.on('data', (chunk) => input.push(chunk));
       const thread = args.includes('resume') ? args[args.indexOf('resume') + 1] : randomUUID();
@@ -373,12 +430,12 @@ function syntheticCodex(t) {
     return child;
   }
   t.after(() => calls.forEach((c) => c.child.removeAllListeners()));
-  return { launch, calls };
+  return { launch, calls, identityProbe };
 }
 
 test('Claude and Codex proposals in the same folder stay distinct and Codex follow-ups resume only the recorded thread', async (t) => {
   const cli = syntheticCodex(t);
-  const { work, local, propose } = setup(t, { codexLaunch: cli.launch });
+  const { work, local, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const a = await propose('p2'),
     b = await propose('p2', { provider: 'codex' });
   assert.notEqual(a.id, b.id);
@@ -431,7 +488,7 @@ test('Claude and Codex proposals in the same folder stay distinct and Codex foll
 
 test('Codex stream loss preserves unknown receipt, blocks overlapping follow-up and never repeats execution', async (t) => {
   const cli = syntheticCodex(t),
-    { work, propose } = setup(t, { codexLaunch: cli.launch });
+    { work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const row = await propose('p1', { provider: 'codex' }),
     preview = await work.preview('thread', row.id);
   await work.execute('thread', row.id, preview.confirmation);
@@ -484,7 +541,7 @@ test('closed owned sessions appear in the project inventory and open read-only',
 
 test('Codex-only SSH projects work without a Claude bridge', async (t) => {
   const cli = syntheticCodex(t);
-  const { work, propose } = setup(t, { peers: {}, codexLaunch: cli.launch });
+  const { work, propose } = setup(t, { peers: {}, codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   assert.deepEqual(work.targets().find((p) => p.project === 'p2').providers, ['codex']);
   assert.deepEqual((await work.sessions('p2')).sessions, []);
   await assert.rejects(propose('p2', { provider: 'claude' }), {
@@ -499,7 +556,7 @@ test('Codex-only SSH projects work without a Claude bridge', async (t) => {
 
 test('an unexpected Codex resume thread never supplies a result for the original session', async (t) => {
   const cli = syntheticCodex(t);
-  const { work, propose } = setup(t, { codexLaunch: cli.launch });
+  const { work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
   const row = await propose('p1', { provider: 'codex' });
   const preview = await work.preview('thread', row.id);
   await work.execute('thread', row.id, preview.confirmation);
@@ -515,4 +572,484 @@ test('an unexpected Codex resume thread never supplies a result for the original
   assert.equal(history.can_send, false);
   assert.ok(history.events.some((event) => event.text === '원래 대화'));
   assert.ok(!history.events.some((event) => event.text === '다른 대화의 응답'));
+});
+
+const workBase = '/api/session-hub/work';
+function workApi(work) {
+  const app = require('express')();
+  app.use(createAuthMiddleware({ token: TOKEN }));
+  app.use(workBase, createManagerWorkRouter({ work }));
+  return request(app);
+}
+const human = (call) => call.set('Cookie', COOKIE).set('Origin', 'http://localhost');
+
+test('B1 work resolution after shutdown unblocks the recorded Codex thread and persists without replay', async (t) => {
+  const cli = syntheticCodex(t);
+  const { work, openWork, db, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
+  const row = await propose('p2', { provider: 'codex' });
+  const preview = await work.preview('thread', row.id);
+  const { work: started } = await work.execute('thread', row.id, preview.confirmation);
+  const first = cli.calls[0];
+  first.child.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: first.thread }) + '\n');
+  work.shutdown();
+
+  const recovered = openWork();
+  const api = workApi(recovered);
+  const address = workBase + '/threads/thread/' + row.id;
+  assert.equal((await human(api.get(address))).body.work.outcome, 'outcome_unknown');
+  const history = await human(api.get(address + '/conversation'));
+  assert.equal(history.body.can_send, false);
+  assert.equal((await api.post(address + '/resolve').set('Authorization', 'Bearer ' + TOKEN).send({})).status, 403);
+  assert.equal((await api.post(address + '/resolve').set('Cookie', COOKIE).set('Origin', 'http://other').send({})).status, 403);
+  const resolved = await human(api.post(address + '/resolve')).send({
+    actor: 'forged', resolved_by: 'forged', remote_stopped_confirmed: true,
+  });
+  assert.equal(resolved.status, 200);
+  assert.equal(resolved.body.work.outcome, 'outcome_resolved');
+  const audit = db.prepare('SELECT state, resolved_at, resolved_by, owner_pid, owner_boot_id FROM manager_codex_turns').get();
+  assert.equal(audit.state, 'uncertain');
+  assert.ok(audit.resolved_at > 0);
+  assert.ok(audit.resolved_by && audit.resolved_by !== 'forged');
+  assert.equal(audit.owner_pid, process.pid);
+  assert.match(audit.owner_boot_id, /^[a-f\d-]{36}$/);
+  assert.equal(cli.calls.length, 1);
+
+  recovered.shutdown();
+  const reopened = openWork();
+  assert.equal(reopened.list('thread').find((item) => item.id === row.id).outcome, 'outcome_resolved');
+  const conversation = await reopened.conversation('thread', row.id);
+  assert.equal(conversation.can_send, true);
+  assert.ok(conversation.events.some((event) => event.text === '결과 불명 — 사람이 종료 처리'));
+  await reopened.followup('thread', started.id, { instruction: '다음 지시', request_id: 'after-resolve-001' });
+  assert.equal(cli.calls.length, 2);
+  assert.equal(cli.calls[1].thread, first.thread);
+  assert.ok(cli.calls[1].args.includes('resume'));
+  reopened.shutdown();
+});
+
+test('B1 direct resolution rejects running and stale scopes, and ends a Codex session without a vendor thread', async (t) => {
+  const cli = syntheticCodex(t);
+  const { db, work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
+  const row = await propose('p1', { provider: 'codex' });
+  const preview = await work.preview('thread', row.id);
+  const { work: started } = await work.execute('thread', row.id, preview.confirmation);
+  const api = workApi(work);
+  const id = started.session_id;
+  const address = workBase + '/projects/p1/sessions/' + id;
+  const workAddress = workBase + '/threads/thread/' + row.id;
+  const query = new URLSearchParams({ binding: row.binding, incarnation: started.incarnation_id });
+  const running = await human(api.post(workAddress + '/resolve')).send({});
+  assert.equal(running.status, 409);
+  assert.equal(running.body.error, 'turn_running');
+  const { seq } = db.prepare('SELECT seq FROM manager_codex_turns WHERE session_id=?').get(id);
+  const runningDirect = await human(api.post(address + '/resolve?' + query)).send({ seq });
+  assert.equal(runningDirect.status, 409);
+  assert.equal(runningDirect.body.error, 'turn_running');
+
+  cli.calls[0].child.emit('close', 255);
+  const conversation = await human(api.get(address + '/conversation?' + query));
+  assert.ok(Number.isSafeInteger(conversation.body.resolvable_turn));
+  const resolve = (scope, seq) => human(api.post(address + '/resolve?' + scope)).send({ seq });
+  assert.equal((await resolve(new URLSearchParams({ ...Object.fromEntries(query), binding: 'stale' }), conversation.body.resolvable_turn)).body.error, 'project_binding_changed');
+  assert.equal((await resolve(new URLSearchParams({ ...Object.fromEntries(query), incarnation: 'stale' }), conversation.body.resolvable_turn)).body.error, 'target_changed');
+  assert.equal((await resolve(query, conversation.body.resolvable_turn + 1)).status, 409);
+  assert.equal((await resolve(query, conversation.body.resolvable_turn)).status, 200);
+  assert.equal((await resolve(query, conversation.body.resolvable_turn)).status, 409);
+  assert.equal((await work.sessions('p1', 'codex')).sessions[0].state, 'closed');
+  const ended = (await human(api.get(address + '/conversation?' + query))).body;
+  assert.equal(ended.can_send, false);
+  assert.equal(ended.send_reason, 'codex_thread_unavailable');
+  assert.equal(ended.resolvable_turn, null);
+  assert.equal(work.list('thread')[0].outcome, 'outcome_resolved');
+  assert.equal(cli.calls.length, 1);
+});
+
+test('round 4.1 local resolution refuses a live identity and requires confirmation when the probe fails', async (t) => {
+  const cli = syntheticCodex(t);
+  const pid = 81234;
+  const startedAt = 'test-start-identity';
+  let identityStatus = 'match';
+  const codexIdentityProbe = {
+    readStartTime: (actualPid) => {
+      assert.equal(actualPid, pid);
+      return { status: 'ok', startedAt };
+    },
+    check: (actualPid, actualStart) => {
+      assert.deepEqual([actualPid, actualStart], [pid, startedAt]);
+      return identityStatus;
+    },
+  };
+  const { db, work, openWork, propose } = setup(t, {
+    codexIdentityProbe,
+    codexLaunch: (input) => Object.assign(cli.launch(input), { pid }),
+  });
+  const row = await propose('p1', { provider: 'codex' });
+  const preview = await work.preview('thread', row.id);
+  const { work: started } = await work.execute('thread', row.id, preview.confirmation);
+  await work.shutdown();
+  const recovered = openWork();
+  const api = workApi(recovered);
+  const query = new URLSearchParams({ binding: row.binding, incarnation: started.incarnation_id });
+  const seq = (await recovered.conversation('thread', row.id)).resolvable_turn;
+  const direct = (confirmed) => human(api.post(workBase + '/projects/p1/sessions/' + started.session_id + '/resolve?' + query))
+    .send({ seq, local_stopped_confirmed: confirmed });
+  const card = (confirmed) => human(api.post(workBase + '/threads/thread/' + row.id + '/resolve'))
+    .send({ local_stopped_confirmed: confirmed });
+  for (const resolve of [direct, card]) {
+    const denied = await resolve(true);
+    assert.equal(denied.status, 409);
+    assert.equal(denied.body.error, 'turn_maybe_running');
+    assert.equal(denied.body.local_confirmation_required, undefined);
+  }
+  assert.deepEqual(db.prepare('SELECT child_pid, child_started_at FROM manager_codex_turns').get(), {
+    child_pid: pid, child_started_at: startedAt,
+  });
+  identityStatus = 'query_failed';
+  for (const resolve of [direct, card]) {
+    const denied = await resolve('true');
+    assert.equal(denied.status, 409);
+    assert.equal(denied.body.error, 'turn_maybe_running');
+    assert.equal(denied.body.local_confirmation_required, true);
+  }
+  assert.equal((await direct(true)).status, 200);
+});
+
+test('round 4.1 shutdown waits for a killed local Codex child to exit', async (t) => {
+  const cli = syntheticCodex(t);
+  const { work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
+  const row = await propose('p1', { provider: 'codex' });
+  const preview = await work.preview('thread', row.id);
+  await work.execute('thread', row.id, preview.confirmation);
+  const { child } = cli.calls[0];
+  let killed = false, settled = false;
+  child.kill = () => { killed = true; };
+  const stopped = Promise.resolve(work.shutdown()).then(() => { settled = true; });
+  await new Promise(setImmediate);
+  assert.equal(killed, true);
+  assert.equal(settled, false);
+  child.emit('exit', null, 'SIGTERM');
+  await stopped;
+  assert.equal(settled, true);
+});
+
+test('round 4.1 shutdown stops waiting after five seconds when a local child does not exit', async (t) => {
+  const cli = syntheticCodex(t);
+  const { work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
+  const row = await propose('p1', { provider: 'codex' });
+  const preview = await work.preview('thread', row.id);
+  await work.execute('thread', row.id, preview.confirmation);
+  cli.calls[0].child.kill = () => {};
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let settled = false;
+  const stopped = work.shutdown().then(() => { settled = true; });
+  t.mock.timers.tick(4999);
+  await Promise.resolve();
+  assert.equal(settled, false);
+  t.mock.timers.tick(1);
+  await stopped;
+  assert.equal(settled, true);
+});
+
+test('round 4.1 migration 101 adds nullable child identity to a database at migration 100', (t) => {
+  const fs = require('node:fs');
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'manager-migrations-'));
+  const migrations = path.join(__dirname, '../db/migrations');
+  const database = createDatabase(':memory:');
+  t.after(() => { database.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  for (const file of fs.readdirSync(migrations).filter((name) => /^\d+_.+\.sql$/.test(name) && Number(name.split('_')[0]) <= 100)) {
+    fs.symlinkSync(path.join(migrations, file), path.join(dir, file));
+  }
+  database.migrate(dir);
+  const { db } = database;
+  assert.equal(db.prepare('SELECT max(version) AS version FROM schema_version').get().version, 100);
+  db.prepare(`INSERT INTO manager_codex_sessions
+    (id,incarnation,binding,directory,start_key,created_at) VALUES('cx_old','old','binding',?,'start-old',1)`).run(cwd);
+  db.prepare(`INSERT INTO manager_codex_turns(request_key,session_id,instruction,state,owner_pid,created_at)
+    VALUES('old-turn','cx_old','work','uncertain',1,1)`).run();
+  database.migrate();
+  assert.deepEqual(db.prepare('SELECT state, child_pid, child_started_at FROM manager_codex_turns').get(),
+    { state: 'uncertain', child_pid: null, child_started_at: null });
+});
+
+test('review 3 both SSH Codex resolution routes require a boolean remote stop confirmation', async (t) => {
+  const cli = syntheticCodex(t);
+  const { work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
+  const api = workApi(work);
+  for (const direct of [false, true]) {
+    const row = await propose('p2', { provider: 'codex', instruction: direct ? 'direct' : 'card' });
+    const preview = await work.preview('thread', row.id);
+    const { work: started } = await work.execute('thread', row.id, preview.confirmation);
+    cli.calls.at(-1).child.emit('close', 255);
+    const scope = new URLSearchParams({ binding: row.binding, incarnation: started.incarnation_id });
+    const address = direct ? workBase + '/projects/p2/sessions/' + started.session_id
+      : workBase + '/threads/thread/' + row.id;
+    const path = address + '/resolve' + (direct ? '?' + scope : '');
+    const result = await work.conversation('thread', row.id);
+    const body = direct ? { seq: result.resolvable_turn } : {};
+    for (const flag of [undefined, false, 'true']) {
+      const denied = await human(api.post(path)).send({ ...body, remote_stopped_confirmed: flag });
+      assert.equal(denied.status, 409);
+      assert.equal(denied.body.error, 'remote_confirmation_required');
+    }
+    assert.equal((await human(api.post(path)).send({ ...body, remote_stopped_confirmed: true })).status, 200);
+  }
+});
+
+test('review 4 an archived work card can resolve its uncertain Codex turn', async (t) => {
+  const cli = syntheticCodex(t);
+  const { db, work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
+  const row = await propose('p1', { provider: 'codex' });
+  const preview = await work.preview('thread', row.id);
+  await work.execute('thread', row.id, preview.confirmation);
+  cli.calls[0].child.emit('close', 255);
+  db.prepare("UPDATE assistant_threads SET archived_at='now' WHERE id='thread'").run();
+
+  const api = workApi(work);
+  const path = workBase + '/threads/thread/' + row.id;
+  assert.equal((await human(api.post(path + '/send')).send({})).body.error, 'thread_not_active');
+  const resolved = await human(api.post(path + '/resolve')).send({});
+  assert.equal(resolved.status, 200);
+  assert.equal(resolved.body.work.outcome, 'outcome_resolved');
+});
+
+test('review 4 direct resolution and follow-up find an older Codex session outside the recent 50', async (t) => {
+  const cli = syntheticCodex(t);
+  const { db, work, propose } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
+  const row = await propose('p1', { provider: 'codex' });
+  const preview = await work.preview('thread', row.id);
+  const { work: started } = await work.execute('thread', row.id, preview.confirmation);
+  cli.calls[0].child.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: cli.calls[0].thread }) + '\n');
+  cli.calls[0].child.emit('close', 255);
+  const seq = (await work.conversation('thread', row.id)).resolvable_turn;
+  const addSession = db.prepare(`INSERT INTO manager_codex_sessions
+    (id,incarnation,binding,directory,start_key,created_at) VALUES(?,?,?,?,?,?)`);
+  for (let i = 0; i < 50; i++) {
+    addSession.run('cx_new-' + i, 'inc-' + i, row.binding, cwd, 'start-' + i, row.created_at + i + 1);
+  }
+  assert.ok(!(await work.sessions('p1', 'codex')).sessions.some((s) => s.session === started.session_id));
+  const api = workApi(work);
+  const query = new URLSearchParams({ binding: row.binding, incarnation: started.incarnation_id });
+  const address = workBase + '/projects/p1/sessions/' + started.session_id;
+  const result = await human(api.post(address + '/resolve?' + query)).send({ seq });
+  assert.equal(result.status, 200);
+  assert.equal((await human(api.get(address + '/conversation?' + query))).body.can_send, true);
+  const next = await human(api.post(address + '/followup?' + query)).send({
+    thread: 'thread', request_id: 'older-session-followup', instruction: '이어서 작업',
+  });
+  assert.equal(next.status, 200);
+  assert.equal(next.body.work.stage, 'delivered');
+  assert.equal(cli.calls.length, 2);
+  assert.ok(cli.calls[1].args.includes('resume'));
+  assert.equal(cli.calls[1].thread, cli.calls[0].thread);
+  work.shutdown();
+});
+
+test('B1 startup recovers a legacy running turn even when its PID belongs to this process', async (t) => {
+  const cli = syntheticCodex(t);
+  const { db, openWork, work } = setup(t, { codexLaunch: cli.launch, codexIdentityProbe: cli.identityProbe });
+  const { binding } = await work.sessions('p1', 'codex');
+  db.prepare('INSERT INTO manager_codex_sessions(id,incarnation,binding,directory,start_key,created_at) VALUES(?,?,?,?,?,?)')
+    .run('cx_legacy', 'legacy-inc', binding, cwd, 'legacy-start', 1);
+  db.prepare("INSERT INTO manager_codex_turns(request_key,session_id,instruction,state,owner_pid,created_at) VALUES(?,?,?,'running',?,?)")
+    .run('legacy-turn', 'cx_legacy', 'interrupted', process.pid, 1);
+  const restarted = openWork();
+  assert.equal((await restarted.sessions('p1', 'codex')).sessions[0].state, 'unknown');
+  assert.equal(db.prepare("SELECT state FROM manager_codex_turns WHERE request_key='legacy-turn'").get().state, 'uncertain');
+  db.prepare('INSERT INTO manager_codex_sessions(id,incarnation,binding,directory,start_key,created_at) VALUES(?,?,?,?,?,?)')
+    .run('cx_other_boot', 'other-inc', binding, cwd, 'other-start', 2);
+  db.prepare("INSERT INTO manager_codex_turns(request_key,session_id,instruction,state,owner_pid,owner_boot_id,created_at) VALUES(?,?,?,'running',?,?,?)")
+    .run('other-turn', 'cx_other_boot', 'interrupted', process.pid, 'another-boot', 2);
+  assert.equal((await openWork().sessions('p1', 'codex')).sessions[0].state, 'unknown');
+  assert.equal(cli.calls.length, 0);
+});
+
+test('B2 reads bounded, redacted Claude event text locally and through the peer with conversation scope checks', async (t) => {
+  const { work, local, remote, start, peer } = setup(t);
+  const api = workApi(work);
+  const chunks = [];
+  const call = peer.managerWork;
+  peer.managerWork = async (script, data) => {
+    const result = await call(script, data);
+    if (data.op === 'chunk') {
+      assert.ok(Buffer.byteLength(JSON.stringify({ value: result })) < 256 * 1024);
+      chunks.push(data.offset);
+    }
+    return result;
+  };
+  for (const [project, host] of [['p1', local], ['p2', remote]]) {
+    const row = await start(project);
+    const saved = (text, type = 'assistant') => {
+      host.f.core.onEvent({ type: 'sdk_message', incarnation_id: row.incarnation_id, message: {
+        type, message: { content: [{ type: 'text', text }] },
+      } });
+      return host.f.core.transcript(row.session_id).events[0].seq;
+    };
+    const content = '한' + '\n'.repeat(100000) + ' password="secret phrase with spaces" ' + '문자'.repeat(1000) + ' tail';
+    const seq = saved(content);
+    const large = saved('한'.repeat(90000));
+    const short = saved('short');
+    const address = workBase + '/threads/thread/' + row.id + '/conversation/events/';
+    const result = await human(api.get(address + seq));
+    assert.equal(result.status, 200);
+    assert.equal(JSON.parse(result.body.text).message.message.content[0].text,
+      content.replace('password="secret phrase with spaces"', '[REDACTED]'));
+    assert.ok(Buffer.byteLength(result.body.text) <= 256 * 1024);
+    assert.equal((await human(api.get(address + large))).body.error, 'event_too_large');
+    assert.equal((await human(api.get(address + short))).body.error, 'event_not_found');
+    assert.equal((await human(api.get(address + 'invalid'))).status, 400);
+    assert.equal((await api.get(address + seq).set('Authorization', 'Bearer ' + TOKEN)).status, 403);
+    assert.equal((await human(api.get(address + seq)).set('Sec-Fetch-Site', 'cross-site')).status, 403);
+    const direct = workBase + '/projects/' + project + '/sessions/' + row.session_id + '/conversation/events/' + seq;
+    const scope = new URLSearchParams({ binding: row.binding, incarnation: row.incarnation_id });
+    assert.equal((await human(api.get(direct + '?' + scope))).body.text, result.body.text);
+    scope.set('incarnation', 'wrong');
+    assert.equal((await human(api.get(direct + '?' + scope))).body.error, 'target_changed');
+  }
+  assert.ok(chunks.some((offset) => offset > 0));
+});
+
+test('review 1 redacts structured credentials in long tool inputs locally and through the peer', async (t) => {
+  const { work, local, remote, start } = setup(t);
+  const api = workApi(work);
+  const note = '작업 기록'.repeat(1000);
+  for (const [project, host] of [['p1', local], ['p2', remote]]) {
+    const row = await start(project);
+    host.f.core.onEvent({
+      type: 'sdk_message', incarnation_id: row.incarnation_id, message: {
+        type: 'assistant', message: { content: [{
+          type: 'tool_use', name: 'tool', input: {
+            password: 'hunter2-plain', pwd: 'green-cloud-79', API_key: 123, credentials: { account: 'plain' }, cookie: null,
+            note, nested: [{ authorization: ['plain'], comment: 'password="secret words"' }],
+          },
+        }] },
+      },
+    });
+    const [event] = host.f.core.transcript(row.session_id).events;
+    assert.equal(event.truncated, true);
+    const answer = await human(api.get(workBase + '/threads/thread/' + row.id + '/conversation/events/' + event.seq));
+    assert.equal(answer.status, 200);
+    assert.deepEqual(JSON.parse(answer.body.text).message.message.content[0].input, {
+      password: '[REDACTED]', pwd: '[REDACTED]', API_key: '[REDACTED]', credentials: '[REDACTED]', cookie: '[REDACTED]',
+      note, nested: [{ authorization: '[REDACTED]', comment: '[REDACTED]' }],
+    }, project);
+  }
+});
+
+test('B2 full event strings use exactly shared redaction locally and through the peer', async (t) => {
+  const { work, local, remote, start } = setup(t);
+  const api = workApi(work);
+  const strings = [
+    '설정 파일 기록\n'.repeat(600),
+    'password=[demo-secret]',
+    'credential:\n  demo-yaml-value',
+    'Authorization: Bearer x',
+  ];
+  for (const [project, host] of [['p1', local], ['p2', remote]]) {
+    const row = await start(project);
+    host.f.core.onEvent({ type: 'sdk_message', incarnation_id: row.incarnation_id, message: {
+      type: 'user', message: { content: [{
+        type: 'tool_result',
+        content: strings.map((text) => ({ type: 'text', text })),
+      }] },
+    } });
+    const [event] = host.f.core.transcript(row.session_id).events;
+    assert.equal(event.truncated, true);
+    const result = await human(api.get(workBase + '/threads/thread/' + row.id + '/conversation/events/' + event.seq));
+    assert.equal(result.status, 200);
+    const { content } = JSON.parse(result.body.text).message.message.content[0];
+    for (const [index, text] of strings.entries()) {
+      assert.equal(content[index].text, redactSecrets(text).text, project);
+    }
+  }
+});
+
+test('B2 rejects a truncated event from another incarnation in the same Claude session', async () => {
+  const { managerHostCall } = require('../services/managerWorkHost');
+  const service = {
+    snapshot: async () => ({ host: 'running', state: {
+      session: { id: 'session', cwd, state: 'active' },
+      incarnations: [{ id: 'current' }, { id: 'old' }],
+      current_incarnation_id: 'current',
+    } }),
+    transcript: async () => ({ host: 'running', events: [{ seq: 13, incarnation_id: 'current', truncated: true }] }),
+    chunk: async () => assert.fail('must not read the other incarnation'),
+  };
+  await assert.rejects(managerHostCall(service, { op: 'chunk', directory: cwd, session: 'session', incarnation: 'old', seq: 13, offset: 0 }), {
+    code: 'event_not_found',
+  });
+});
+
+test('F1 retry after transport loss before acceptance delivers once with the original key', async (t) => {
+  const { work, peer, remote, start } = setup(t);
+  const parent = await start('p2');
+  const { body: { work: card } } = await human(workApi(work).get(workBase + '/threads/thread/' + parent.id));
+  assert.equal(card.project_id, parent.project_id);
+  assert.equal(card.incarnation_id, parent.incarnation_id);
+  const call = peer.managerWork;
+  const submissions = [];
+  const accepted = new Map();
+  peer.managerWork = async (script, data) => {
+    if (data.op !== 'prompt') return call(script, data);
+    submissions.push({ key: data.key, instruction: data.instruction });
+    if (submissions.length === 1) throw Error('SSH failed before the prompt reached the host');
+    const result = await call(script, data);
+    if (result.acceptance === 'accepted') {
+      accepted.set(data.key, (accepted.get(data.key) || 0) + 1);
+    }
+    return result;
+  };
+  const body = { request_id: 'pending-retry-123', instruction: '한 번만 실행' };
+  const first = await work.followup('thread', parent.id, body);
+  assert.equal(first.work.stage, 'sending');
+  assert.equal(accepted.size, 0);
+  assert.equal((await work.inspect('thread', first.work.id)).work.stage, 'sending');
+  assert.equal(submissions.length, 1);
+  await assert.rejects(work.followup('thread', parent.id, { ...body, instruction: '다른 지시' }), {
+    code: 'request_conflict',
+  });
+
+  const retry = await work.followup('thread', parent.id, body);
+  assert.equal(retry.work.id, first.work.id);
+  assert.equal(retry.work.stage, 'delivered');
+  const scope = { binding: parent.binding, session: parent.session_id, incarnation: parent.incarnation_id };
+  assert.equal((await work.directFollowup('thread', 'p2', scope, body)).work.stage, 'delivered');
+  assert.equal(submissions.length, 2);
+  assert.equal(submissions[1].key, submissions[0].key);
+  assert.ok(submissions.every(({ instruction }) => instruction === body.instruction));
+  assert.deepEqual([...accepted], [[submissions[0].key, 1]]);
+  const deliveries = remote.f.core.snapshot(parent.session_id).state.deliveries;
+  assert.equal(deliveries.filter((delivery) => delivery.request_key === submissions[0].key).length, 1);
+});
+
+test('review 8 manager routes normalize SSH channel and timeout errors to host_unreachable', async (t) => {
+  const { start, work, peer } = setup(t);
+  const row = await start('p2');
+  const api = workApi(work);
+  const address = workBase + '/threads/thread/' + row.id;
+  for (const code of ['SSH_TRANSPORT', 'ETIMEDOUT', 'ECONNRESET', 'MCP_WRAPPER_RUNTIME_UNAVAILABLE']) {
+    peer.managerWork = async () => { throw Object.assign(new Error('peer failure'), { code, status: 504 }); };
+    const response = await human(api.get(address));
+    assert.equal(response.status, 503, code);
+    assert.deepEqual(response.body, { error: 'host_unreachable', reason: 'host_unreachable' }, code);
+  }
+  peer.managerWork = async () => { throw Object.assign(new Error('invalid path'), { code: 'EXPOSED_ROOTS' }); };
+  assert.equal((await human(api.get(address))).body.error, 'work_unavailable');
+});
+
+test('F4 accepts 8000 UTF-8 bytes even if escaping the instruction makes the JSON body larger', async (t) => {
+  const { work, start } = setup(t);
+  const parent = await start('p1');
+  const address = workBase + '/threads/thread/' + parent.id + '/followup';
+  const response = await human(workApi(work).post(address)).send({
+    instruction: '\\'.repeat(2000) + '\u0001'.repeat(6000), request_id: 'byte-limit-12345',
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.body.work.instruction.length, 8000);
+});
+
+test('F7 a cordoned project cannot accept a new work proposal', async (t) => {
+  const { db, work, propose } = setup(t);
+  db.prepare("UPDATE nodes SET cordoned=1 WHERE id='remote'").run();
+  assert.equal(work.targets().find((target) => target.project === 'p2').cordoned, true);
+  await assert.rejects(propose('p2'), { code: 'node_cordoned' });
 });

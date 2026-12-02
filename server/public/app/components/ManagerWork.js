@@ -3,6 +3,8 @@ import { useEffect, useRef, useState } from '../../vendor/hooks.module.js';
 import htm from '../../vendor/htm.module.js';
 import { apiFetch } from '../lib/api.js';
 import { createClientMessageKey } from '../lib/clientMessageKey.js';
+import { OWNED_COPY } from '../lib/copy.js';
+import { Modal } from './Modal.js';
 import { OwnedQuestion } from './owned/OwnedQuestion.js';
 import { ownedLabel, parseOwnedJson } from './owned/format.js';
 
@@ -11,6 +13,13 @@ const providerName = (value) => (value === 'codex' ? 'Codex' : 'Claude');
 const base = (thread) => '/api/session-hub/work/threads/' + encodeURIComponent(thread);
 const url = (thread, id) => base(thread) + '/' + encodeURIComponent(id);
 const post = (address, body) => apiFetch(address, { method: 'POST', body: JSON.stringify(body) });
+const instructionLimit = 8000;
+const resolveWarning = '작업이 일부 실행됐거나 원격 기기에서 아직 실행 중일 수 있습니다. 이 지시는 다시 보내지 않습니다. 종료된 것으로 처리할까요?';
+const checkingReceipt = '전달 확인 중 — 다시 보내도 같은 요청으로 처리합니다';
+const collapsedEventText = '긴 세션 기록 · 일부 생략';
+const connectionError = '기기에서 상태를 확인하지 못했습니다. 연결 후 다시 확인하세요.';
+const transportCodes = new Set(['host_unreachable', 'peer_unavailable', 'node_unreachable', 'connection_lost',
+  'transport_error', 'MCP_WRAPPER_RUNTIME_UNAVAILABLE']);
 const stageLabel = {
   proposed: '전달 전',
   starting: '시작 접수 확인 중',
@@ -20,32 +29,184 @@ const stageLabel = {
   finished: '처리 종료',
   failed: '실패',
 };
+const stageOrder = Object.keys(stageLabel);
+const pollsStage = (stage) => ['starting', 'sending', 'delivered'].includes(stage);
+const lateResultWindow = 10 * 60_000;
+const waitingForClaudeResult = (row) => row?.provider === 'claude' && row.stage === 'finished' &&
+  row.outcome === 'outcome_unknown' && !row.summary;
 const errorLabel = {
+  invalid_request: '요청을 확인해 주세요. 지시는 UTF-8 기준 8000바이트까지 보낼 수 있습니다.',
+  invalid_stage: '현재 작업 상태에서는 이 조작을 할 수 없습니다.',
+  invalid_answer: '답변 내용과 선택지를 확인해 주세요.',
+  proposal_limit: '이 대화 차례의 작업안 개수 한도에 도달했습니다.',
+  work_not_found: '이 대화에서 작업을 찾을 수 없습니다.',
+  work_changed: '작업 상태가 바뀌었습니다. 새로 확인해 주세요.',
+  project_unavailable: '이 프로젝트를 작업 위임에 사용할 수 없습니다.',
+  answer_rejected: '세션 호스트가 답변을 거부했습니다.',
   codex_unavailable: '이 기기에서 Codex CLI를 확인할 수 없습니다.',
   session_busy: '이 세션의 앞선 작업이 진행 중입니다.',
+  codex_thread_unavailable: '이 Codex 세션을 이어서 실행할 수 없습니다.',
   project_binding_changed: '프로젝트의 기기 또는 경로가 바뀌었습니다.',
   target_changed: '세션 실행이 바뀌었습니다.',
   settings_confirmation_required: '프로젝트 설정을 다시 확인해 주세요.',
   node_offline: '기기가 오프라인입니다.',
   request_conflict: '이 요청은 다른 지시로 이미 접수됐습니다.',
+  turn_running: '이 작업은 아직 이 서버에서 실행 중입니다.',
+  turn_maybe_running: '이전 Codex 실행이 아직 이 기기에서 돌고 있습니다',
+  remote_confirmation_required: '원격 기기에서 Codex 작업이 끝났는지 확인해 주세요.',
   node_cordoned: '이 기기는 새 작업을 받지 않습니다.',
   question_changed: '이 질문은 이미 처리됐거나 바뀌었습니다.',
   thread_not_active: '현재 대화에서만 전달할 수 있습니다.',
+  event_not_found: '이 실행에서 해당 기록을 찾을 수 없습니다.',
+  event_too_large: '기록이 256 KiB를 초과해 전문을 표시할 수 없습니다.',
+  invalid_chunk: '기록 전문을 읽을 수 없습니다.',
+  receipt_unavailable: '이 작업의 접수 기록을 찾을 수 없습니다.',
+  invalid_request_key: '작업 요청 키를 확인할 수 없습니다.',
+  abandoned: '요청이 폐기됐습니다.',
+  incarnation_ended: '지시를 보낸 세션 실행이 종료됐습니다.',
+  effect_invalidated: '작업 실행 조건이 바뀌었습니다.',
+  effect_failed: '세션 호스트가 작업을 실행하지 못했습니다.',
+  outcome_unknown: '결과 불명',
+  outcome_resolved: '결과 불명 — 사람이 종료 처리',
 };
+const errorCode = (err) => err.data?.error || err.reason || err.code;
+const isTransport = (err) => transportCodes.has(errorCode(err)) ||
+  (err instanceof TypeError && !err.status);
+function workLabel(code) {
+  if (transportCodes.has(code)) return connectionError;
+  if (Object.hasOwn(errorLabel, code)) return errorLabel[code];
+  return Object.hasOwn(OWNED_COPY, code) && code !== 'unknown' ? ownedLabel(code) : OWNED_COPY.error;
+}
 function describe(err) {
-  return errorLabel[err.data?.error] || '기기에서 상태를 확인하지 못했습니다. 연결 후 다시 확인하세요.';
+  return isTransport(err) ? connectionError : workLabel(errorCode(err));
+}
+
+function readPendingFollowup(key) {
+  try {
+    const request = JSON.parse(window.sessionStorage.getItem(key));
+    if (typeof request?.instruction === 'string' && request.instruction.trim() &&
+        new TextEncoder().encode(request.instruction).length <= instructionLimit &&
+        typeof request.request_id === 'string' && /^[a-zA-Z0-9_-]{12,100}$/.test(request.request_id))
+      return request;
+  } catch {
+    // In-memory retry remains available while the panel is open.
+  }
+  return null;
+}
+
+function savePendingFollowup(key, request) {
+  try {
+    window.sessionStorage.setItem(key, JSON.stringify(request));
+  } catch {
+    // Storage can be unavailable or blocked.
+  }
+}
+
+function settlePendingFollowup(key, request, failedOutcome) {
+  try {
+    if (readPendingFollowup(key)?.request_id !== request.request_id) return;
+    if (failedOutcome === undefined) window.sessionStorage.removeItem(key);
+    else savePendingFollowup(key, { ...request, failed: true, outcome: failedOutcome });
+  } catch {
+    // Storage can be unavailable or blocked.
+  }
+}
+
+function pollBackoff() {
+  let previous, interval = 5000;
+  return (err) => {
+    const key = err && (errorCode(err) || err.message);
+    interval = key && key === previous ? Math.min(interval * 2, 60000) : 5000;
+    previous = key;
+    return interval;
+  };
+}
+
+function StartPreview({ preview, confirmed, setConfirmed, busy, onStart }) {
+  const { settings, confirmation } = preview;
+  const canConfirm = settings.ok && !!confirmation && !busy;
+  return html`<section>
+    ${settings.provider === 'codex'
+      ? html`<dl>
+          <dt>${OWNED_COPY.cli}</dt><dd>${settings.version}</dd>
+          <dt>${OWNED_COPY.cwd}</dt><dd><code>${settings.cwd}</code></dd>
+          <dt>승인 정책</dt><dd><code>${settings.approval_policy}</code> · 명령을 묻지 않고 실행</dd>
+          <dt>샌드박스</dt><dd><code>${settings.sandbox}</code> · 프로젝트 폴더와 임시 폴더에만 쓰기</dd>
+        </dl>`
+      : html`<p>${OWNED_COPY.projectWarning}</p><p>${OWNED_COPY.userWarning}</p>
+        <h3>${OWNED_COPY.hooks}</h3>
+        ${(settings.hooks || []).map((hook) => html`<p key=${hook.event}>${hook.event} · ${hook.paths.join(' · ')}</p>`)}
+        <h3>${OWNED_COPY.mcp}</h3>
+        ${(settings.mcp_servers || []).map((server) => html`<p key=${server.name}>${server.name} · ${server.paths.join(' · ')}</p>`)}
+        <h3>${OWNED_COPY.sources}</h3>
+        ${(settings.source_paths || []).map((path) => html`<p key=${path}>${path}</p>`)}
+        ${settings.warnings?.includes('permission_request_hook') &&
+          html`<p class="owned-unknown" role="alert">${OWNED_COPY.permissionWarning}</p>`}`}
+    ${!settings.ok && html`<p role="alert">${ownedLabel(settings.reason)} ${settings.detail || ''}</p>`}
+    <label><input type="checkbox" checked=${confirmed} disabled=${!canConfirm}
+      onChange=${(event) => setConfirmed(event.target.checked)} /> ${OWNED_COPY.confirm}</label>
+    <button class="primary" disabled=${!canConfirm || !confirmed}
+      onClick=${onStart}>설정 확인 후 시작</button>
+  </section>`;
+}
+
+function ResolveTurnButton({ remote, disabled, onResolve }) {
+  const [open, setOpen] = useState(false);
+  const [acknowledged, setAcknowledged] = useState(false);
+  const [stopped, setStopped] = useState(false);
+  function showConfirmation() {
+    setAcknowledged(false);
+    setStopped(false);
+    setOpen(true);
+  }
+  async function confirm() {
+    if (disabled) return;
+    if (remote) showConfirmation();
+    else if (window.confirm(resolveWarning) && await onResolve({})) showConfirmation();
+  }
+  return html`
+    <button type="button" class="ghost" disabled=${disabled} onClick=${confirm}>종료된 것으로 처리</button>
+    ${open && html`<${Modal} open=${true} ariaLabel="Codex 작업 종료 처리" onClose=${() => setOpen(false)}>
+      <div class="modal-header"><h2>Codex 작업 종료 처리</h2></div>
+      <div class="modal-body">
+        <p>${resolveWarning}</p>
+        <p>이전 작업이 끝나기 전에 이어서 지시하면 두 실행이 같은 대화를 동시에 사용할 수 있습니다.</p>
+        <p><label><input type="checkbox" checked=${acknowledged}
+          onChange=${(e) => setAcknowledged(e.target.checked)} /> 결과를 확인할 수 없는 작업으로 남기는 데 동의합니다.</label></p>
+        <p><label><input type="checkbox" checked=${stopped}
+          onChange=${(e) => setStopped(e.target.checked)} />
+          ${remote ? '원격 기기에서 codex 작업이 끝난 것을 확인했습니다' : '이 기기에서 Codex 작업이 끝난 것을 확인했습니다'}</label></p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="ghost" onClick=${() => setOpen(false)}>취소</button>
+        <button type="button" class="primary" disabled=${disabled || !acknowledged || !stopped} onClick=${() => {
+          if (disabled || !acknowledged || !stopped) return;
+          setOpen(false);
+          onResolve(remote ? { remote_stopped_confirmed: true } : { local_stopped_confirmed: true });
+        }}>확인하고 종료 처리</button>
+      </div>
+    </${Modal}>`}
+  `;
 }
 
 function WorkCard({ thread, work, readOnly, onOpen }) {
   const [live, setLive] = useState(null),
     [busy, setBusy] = useState(false),
-    [error, setError] = useState('');
-  const [preview, setPreview] = useState(null);
+    [error, setError] = useState(''),
+    [pollError, setPollError] = useState('');
+  const [preview, setPreview] = useState(null),
+    [confirmed, setConfirmed] = useState(false);
   const pending = useRef(false),
     mounted = useRef(true),
-    epoch = useRef(0);
-  const address = url(thread, work.id),
-    row = live?.work || work;
+    epoch = useRef(0),
+    lateDeadline = useRef(null);
+  const address = url(thread, work.id);
+  const resultUpdated = waitingForClaudeResult(live?.work) && work.stage === 'finished' && !waitingForClaudeResult(work);
+  const row = live && work.outcome !== 'outcome_resolved' && !resultUpdated &&
+    stageOrder.indexOf(live.work.stage) >= stageOrder.indexOf(work.stage) ? live.work : work;
+  const canPreview = !row.session && ['proposed', 'starting'].includes(row.stage);
+  const lateResult = waitingForClaudeResult(row);
+  const pollable = pollsStage(row.stage) || lateResult;
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -54,63 +215,97 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
     };
   }, []);
   useEffect(() => {
-    if (!['starting', 'sending', 'delivered'].includes(row.stage) && row.outcome !== 'outcome_unknown')
-      return;
+    if (!pollable) return;
     let closed = false,
       timer;
+    const backoff = pollBackoff();
+    let lateDelay = 5000;
+    function rememberDeadline(age) {
+      const elapsed = Number.isFinite(age) ? Math.max(0, age) : 0;
+      const deadline = performance.now() + Math.max(0, lateResultWindow - elapsed);
+      lateDeadline.current = Math.min(lateDeadline.current ?? deadline, deadline);
+    }
+    if (lateResult) rememberDeadline(row.outcome_unknown_age_ms);
     const refresh = async () => {
+      if (lateResult && performance.now() >= lateDeadline.current) return;
       const version = epoch.current;
+      let failure;
       try {
         if (!pending.current) {
           const next = await apiFetch(address);
           if (!closed && version === epoch.current) {
             setLive(next);
-            setError('');
+            setPollError('');
+            if (waitingForClaudeResult(next.work)) rememberDeadline(next.work.outcome_unknown_age_ms);
+            if (lateResult ? !waitingForClaudeResult(next.work) : !pollsStage(next.work.stage)) return;
           }
         }
       } catch (err) {
-        if (!closed && version === epoch.current) setError(describe(err));
+        if (!closed && version === epoch.current) {
+          failure = err;
+          setPollError(describe(err));
+        }
       }
-      if (!closed) timer = setTimeout(refresh, 5000);
+      if (closed) return;
+      const delay = lateResult ? lateDelay : backoff(failure);
+      if (!lateResult || performance.now() + delay < lateDeadline.current) timer = setTimeout(refresh, delay);
+      lateDelay = Math.min(lateDelay * 2, 60_000);
     };
     void refresh();
     return () => {
       closed = true;
       clearTimeout(timer);
     };
-  }, [address, row.stage, row.outcome]);
+  }, [address, pollable, lateResult]);
   async function act(name, body = {}) {
-    if (pending.current || readOnly) return;
+    if (pending.current || (readOnly && name !== 'resolve')) return;
     pending.current = true;
-    epoch.current++;
+    const version = ++epoch.current;
     setBusy(true);
     setError('');
+    if (name === 'preview') {
+      setPreview(null);
+      setConfirmed(false);
+    }
     try {
-      const result = await post(address + '/' + name, body);
-      if (!mounted.current) return;
+      let result = await post(address + '/' + name, body);
+      if (name === 'answer' && mounted.current && version === epoch.current)
+        result = await apiFetch(address);
+      if (!mounted.current || version !== epoch.current) return;
+      setPollError('');
       if (name === 'preview') setPreview(result);
-      else if (name === 'answer') setLive(await apiFetch(address));
       else {
         setLive(result);
         setPreview(null);
+        setConfirmed(false);
       }
     } catch (err) {
-      if (mounted.current) setError(describe(err));
+      if (mounted.current && version === epoch.current) {
+        if (errorCode(err) === 'settings_confirmation_required') {
+          setPreview(null);
+          setConfirmed(false);
+        }
+        setError(describe(err));
+        if (name === 'resolve') return err.data?.local_confirmation_required === true;
+      }
     } finally {
       pending.current = false;
       if (mounted.current) setBusy(false);
     }
   }
   const canSend = ['proposed', 'ready', 'starting', 'sending'].includes(row.stage);
-  const status = row.outcome === 'outcome_unknown' ? '실행 결과 미확인' : stageLabel[row.stage] || row.stage;
+  const uncertain = ['outcome_unknown', 'outcome_resolved'].includes(row.outcome);
+  const status = uncertain ? workLabel(row.outcome) : stageLabel[row.stage] || row.stage;
+  const questions = row.stage === 'delivered' ? live?.questions || [] : [];
+  const notice = error || (pollable && pollError);
   return html`<article class="session-hub-proposal manager-work-card">
     <strong>${row.machine} / ${row.project}</strong><span> · ${providerName(row.provider)} · ${status}</span>
     <div class="manager-work-target">
       <code>${row.directory}</code>${row.session && html`<span> · 세션 ${row.session.slice(0, 8)}</span>`}
     </div>
     <p>${row.instruction}</p>
-    ${row.outcome && html`<small>${ownedLabel(row.outcome)}</small>`}
-    ${row.summary && html`<p>${row.summary}</p>`} ${error && html`<p role="status">${error}</p>`}
+    ${row.outcome && !uncertain && html`<small>${workLabel(row.outcome)}</small>`}
+    ${row.summary && html`<p>${row.summary}</p>`} ${notice && html`<p role="status">${notice}</p>`}
     <footer>
       ${row.session && html`<button class="ghost" onClick=${() => onOpen({ thread, work: row, readOnly })}>세션 열기</button>`}
       ${
@@ -120,28 +315,25 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
           ? html`<button class="ghost" disabled=${busy} onClick=${() => act('send')}>
               ${row.stage === 'sending' ? '같은 요청 다시 확인' : '이 세션에 전달'}
             </button>`
-          : html`<button class="ghost" disabled=${busy} onClick=${() => act('preview')}>
+          : canPreview && html`<button class="ghost" disabled=${busy} onClick=${() => act('preview')}>
               새 세션 설정 확인
             </button>`)
       }
+      ${row.provider === 'codex' && row.outcome === 'outcome_unknown' &&
+        html`<${ResolveTurnButton} remote=${row.node !== 'local'} disabled=${busy}
+          onResolve=${(body) => act('resolve', body)} />`}
     </footer>
     ${
-      preview &&
-      html`<div>
-        <pre>${JSON.stringify(preview.settings, null, 2)}</pre>
-        ${
-          preview.confirmation &&
-          html`<button
-            class="primary"
-            disabled=${busy || readOnly}
-            onClick=${() => act('send', { confirmation: preview.confirmation })}
-          >
-            설정 확인 후 시작
-          </button>`
-        }
-      </div>`
+      preview && canPreview && !readOnly &&
+      html`<${StartPreview} preview=${preview} confirmed=${confirmed} setConfirmed=${setConfirmed} busy=${busy}
+        onStart=${() => {
+          if (confirmed && preview.settings.ok && preview.confirmation)
+            void act('send', { confirmation: preview.confirmation });
+        }} />`
     }
-    ${(live?.questions || []).map(
+    ${questions.length > 0 && html`<section>
+    <h3>${OWNED_COPY.approvals}</h3>
+    ${questions.map(
       (q) =>
         html`<section key=${q.id}>
           <strong>${q.tool}</strong>
@@ -162,12 +354,12 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
                           disabled=${busy || readOnly}
                           onClick=${() => act('answer', { question: q.id, behavior: v })}
                         >
-                          ${v === 'allow' ? '허용' : '거절'}
+                          ${ownedLabel(v)}
                         </button>`
                     )}`
           }
         </section>`
-    )}
+    )}</section>`}
   </article>`;
 }
 
@@ -195,7 +387,7 @@ export function ManagerWorkCards({ thread, readOnly, onOpen, version }) {
       clearTimeout(timer);
     };
   }, [thread, readOnly, version]);
-  return html`<div aria-label="이 대화에서 맡긴 작업">
+  return html`<div role="group" aria-label="이 대화에서 맡긴 작업">
     ${error && html`<p role="status">${error}</p>`}
     ${rows.map((row) => html`<${WorkCard} key=${row.id} work=${row} thread=${thread} readOnly=${readOnly} onOpen=${onOpen} />`)}
   </div>`;
@@ -278,12 +470,12 @@ export function ManagerInventory({ context, onOpen, onPrepare }) {
                 setChosen(chosen?.project === p.project ? null : p);
               }}
             >
-              ${p.machine} / ${p.name}<small>${p.directory}</small>
+              ${p.machine} / ${p.name}${p.cordoned && ' · 중지됨'}<small>${p.directory}</small>
             </button>`
         )}
         ${
           chosen &&
-          html`<label>도구
+          html`<label>CLI
             <select
               value=${filter}
               onChange=${(e) => {
@@ -296,7 +488,7 @@ export function ManagerInventory({ context, onOpen, onPrepare }) {
             </select></label>`
         }
         ${chosen && !context.readOnly && onPrepare && providers.filter((p) => !filter || filter === p).map((p) =>
-          html`<button key=${p} type="button" class="ghost" onClick=${() => onPrepare(chosen, p)}>
+          html`<button key=${p} type="button" class="ghost" disabled=${chosen.cordoned} onClick=${() => onPrepare(chosen, p)}>
             ${providerName(p)}로 새 작업</button>`)}
         ${data?.unavailable?.includes('claude') && html`<p role="status">Claude 세션 호스트 연결을 확인할 수 없습니다.</p>`}
         ${data && !data.sessions.length && html`<p>이 폴더의 관리 세션 기록이 없습니다.</p>`}
@@ -319,20 +511,78 @@ export function ManagerInventory({ context, onOpen, onPrepare }) {
     }
   </section>`;
 }
-function recordText(event) {
-  if (event.provider === 'codex') return event.text;
-  if (event.truncated) return '긴 세션 기록 · 일부 생략';
-  const msg = parseOwnedJson(event.preview)?.message;
-  if (msg?.type === 'result') return msg.result;
-  if (msg?.type === 'assistant')
-    return msg.message?.content
-      ?.filter((x) => x.type === 'text')
-      .map((x) => x.text)
-      .join('\n');
-  return null;
+function conversationRecords(data, older, fullText) {
+  const prompts = (data?.prompts || []).map((prompt) => ({
+    key: prompt.id == null ? undefined : 'prompt:' + prompt.id,
+    at: prompt.at,
+    role: 'user',
+    text: parseOwnedJson(prompt.text) || prompt.text,
+    state: prompt.state,
+    messageUuid: prompt.message_uuid,
+  })).sort((a, b) => a.at - b.at);
+  const records = [...prompts];
+  const events = [...older, ...(data?.events || [])];
+  events.sort((a, b) => a.seq == null || b.seq == null ? a.created_at - b.created_at : a.seq - b.seq);
+  const messages = events.map((event) => {
+    const full = fullText[event.seq];
+    const displayed = event.truncated ? (full?.expanded ? full.text : undefined) : event.preview;
+    const msg = parseOwnedJson(displayed)?.message;
+    return { event, full, msg, started: msg?.type === 'command_lifecycle' && msg.state === 'started' };
+  });
+  const seenStarts = new Set(messages.filter((message) => message.started).map(({ msg }) => msg.command_uuid));
+  const turnStarts = prompts.filter((prompt) =>
+    ['provider_observed', 'completed'].includes(prompt.state) && !seenStarts.has(prompt.messageUuid));
+  let lastAssistant, promptIndex = 0;
+  for (const { event, full, msg, started } of messages) {
+    while (promptIndex < turnStarts.length && turnStarts[promptIndex].at <= event.created_at) {
+      lastAssistant = undefined;
+      promptIndex++;
+    }
+    const record = {
+      key: event.seq == null ? undefined : 'event:' + event.seq,
+      at: event.created_at,
+      role: event.role || 'assistant',
+      ...(event.truncated ? { seq: event.seq, full } : {}),
+    };
+    if (event.provider === 'codex') {
+      records.push({ ...record, text: event.text });
+      continue;
+    }
+    if (event.truncated && !full?.expanded) {
+      records.push({ ...record, text: collapsedEventText });
+      continue;
+    }
+    const content = msg?.message?.content;
+    if (started || (msg?.type === 'user' && !msg.parent_tool_use_id &&
+        (typeof content === 'string' || content?.some?.((block) => block.type === 'text'))))
+      lastAssistant = undefined;
+    const assistant = msg?.type === 'assistant' && Array.isArray(content)
+      ? content.filter((block) => block.type === 'text').map((block) => block.text).join('\n')
+      : '';
+    if (msg?.type === 'result') {
+      const duplicate = msg.result === lastAssistant;
+      lastAssistant = undefined;
+      if (duplicate) {
+        if (event.truncated) records.push({ ...record, text: '앞선 답변과 같은 결과입니다.' });
+        continue;
+      }
+    }
+    const text = assistant || (msg?.type === 'result' ? msg.result : '');
+    const structured = full?.text !== undefined &&
+      (!text || (Array.isArray(content) && content.some((block) => block.type !== 'text')));
+    if (event.truncated) records.push({ ...record, text: text || '긴 세션 기록', structured });
+    else if (text) records.push({ ...record, text });
+    if (assistant) lastAssistant = assistant;
+  }
+  return records.filter((record) => typeof record.text === 'string' && record.text)
+    .sort((a, b) => a.at - b.at);
 }
+
 export function ManagerWorkDetail({ selection }) {
   const { thread, work, readOnly, projectId, binding, incarnation } = selection;
+  const pendingKey = 'palantir.manager-work.followup:' +
+    JSON.stringify([thread, projectId ?? work.project_id, work.session, incarnation ?? work.incarnation_id]);
+  const [restored] = useState(() => readPendingFollowup(pendingKey));
   const address = projectId
     ? '/api/session-hub/work/projects/' +
       encodeURIComponent(projectId) +
@@ -349,14 +599,25 @@ export function ManagerWorkDetail({ selection }) {
     return address + '/' + op + (query.size ? '?' + query : '');
   }
   const [data, setData] = useState(null),
-    [error, setError] = useState(''),
-    [text, setText] = useState(''),
-    [busy, setBusy] = useState(false);
+    [error, setError] = useState(() => restored?.failed ? workLabel(restored.outcome) : ''),
+    [pollError, setPollError] = useState(''),
+    [text, setText] = useState(restored?.instruction || ''),
+    [busy, setBusy] = useState(false),
+    [checking, setChecking] = useState(!!restored && !restored.failed);
   const [page, setPage] = useState(undefined),
-    [older, setOlder] = useState([]);
-  const retry = useRef(null),
+    [older, setOlder] = useState([]),
+    [reload, setReload] = useState(0),
+    [fullText, setFullText] = useState({});
+  const retry = useRef(restored?.failed ? null : restored),
     lock = useRef(false),
+    readEpoch = useRef(0),
+    pendingEvents = useRef(new Set()),
     mounted = useRef(true);
+  const bytes = new TextEncoder().encode(text).length;
+  const overLimit = bytes > instructionLimit;
+  const canSend = !readOnly && (data?.can_send || checking);
+  const showComposer = !readOnly && (canSend || text.length > 0);
+  const canResolve = !page && projectId && data?.resolvable_turn != null;
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -366,96 +627,173 @@ export function ManagerWorkDetail({ selection }) {
   useEffect(() => {
     let closed = false,
       timer;
+    const backoff = pollBackoff();
+    const version = readEpoch.current;
     async function read() {
+      let failure;
       try {
         const result = await apiFetch(endpoint('conversation', page));
-        if (!closed) {
+        if (!closed && version === readEpoch.current) {
           setData(result);
-          setError('');
+          setPollError('');
         }
       } catch (err) {
-        if (!closed) setError(describe(err));
+        if (!closed && version === readEpoch.current) {
+          failure = err;
+          setPollError(describe(err));
+        }
       }
-      if (!closed && !page) timer = setTimeout(read, 5000);
+      if (!closed && !page && version === readEpoch.current) timer = setTimeout(read, backoff(failure));
     }
     void read();
     return () => {
       closed = true;
       clearTimeout(timer);
     };
-  }, [address, page]);
+  }, [address, binding, incarnation, page, reload]);
+  function refresh() {
+    readEpoch.current++;
+    setReload((value) => value + 1);
+  }
+  function latest() {
+    setOlder([]);
+    setPage(undefined);
+    refresh();
+  }
   async function send(e) {
     e.preventDefault();
-    if (readOnly || !data?.can_send || lock.current || !text.trim()) return;
+    if (!canSend || lock.current || !text.trim() || overLimit) return;
     lock.current = true;
     setBusy(true);
-    if (retry.current?.instruction !== text)
-      retry.current = {
-        instruction: text,
-        request_id: createClientMessageKey(),
-      };
+    setError('');
+    const request = retry.current ??= { instruction: text, request_id: createClientMessageKey() };
+    savePendingFollowup(pendingKey, request);
     try {
-      await post(endpoint('followup'), { ...retry.current, thread });
+      const { work: receipt } = await post(endpoint('followup'), { ...request, thread });
+      const settled = ['failed', 'delivered', 'finished'].includes(receipt.stage);
+      if (settled) {
+        const failedOutcome = receipt.stage === 'failed' && !mounted.current ? (receipt.outcome ?? null) : undefined;
+        settlePendingFollowup(pendingKey, request, failedOutcome);
+      }
       if (!mounted.current) return;
-      retry.current = null;
-      setText('');
-      setOlder([]);
-      setPage(undefined);
-      setData(await apiFetch(endpoint('conversation')));
-      setError('');
+      if (receipt.stage === 'failed') {
+        retry.current = null;
+        setChecking(false);
+        setError(workLabel(receipt.outcome));
+        refresh();
+      } else if (receipt.stage === 'delivered' || receipt.stage === 'finished') {
+        retry.current = null;
+        setChecking(false);
+        setText('');
+        latest();
+      } else {
+        setChecking(true);
+        refresh();
+      }
     } catch (err) {
-      if (mounted.current) setError(describe(err));
+      // A rejection of a retry may have happened before lookup of the original request.
+      const rejected = !checking && err.status >= 400 && err.status < 500 &&
+        typeof err.data?.error === 'string' && !isTransport(err);
+      if (rejected) settlePendingFollowup(pendingKey, request, mounted.current ? undefined : err.data.error);
+      if (!mounted.current) return;
+      if (rejected) retry.current = null;
+      else setChecking(true);
+      setError(describe(err));
     } finally {
       lock.current = false;
       if (mounted.current) setBusy(false);
     }
   }
-  const records = [
-    ...(data?.prompts || []).map((d) => ({
-      at: d.at,
-      role: 'user',
-      text: parseOwnedJson(d.text) || d.text,
-    })),
-    ...[...older, ...(data?.events || [])].map((e) => ({
-      at: e.created_at,
-      role: e.role || 'assistant',
-      text: recordText(e),
-    })),
-  ]
-    .filter((x) => typeof x.text === 'string' && x.text)
-    .sort((a, b) => a.at - b.at);
+  async function resolve(body) {
+    if (!canResolve || lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      await post(endpoint('resolve'), { ...body, seq: data.resolvable_turn });
+      if (mounted.current) {
+        setData((value) => ({ ...value, resolvable_turn: null }));
+        refresh();
+      }
+    } catch (err) {
+      if (mounted.current) {
+        setError(describe(err));
+        return err.data?.local_confirmation_required === true;
+      }
+    } finally {
+      lock.current = false;
+      if (mounted.current) setBusy(false);
+    }
+  }
+  async function openEvent(seq) {
+    if (fullText[seq]?.text !== undefined) {
+      setFullText((state) => ({ ...state, [seq]: { ...state[seq], expanded: !state[seq].expanded } }));
+      return;
+    }
+    if (pendingEvents.current.has(seq)) return;
+    pendingEvents.current.add(seq);
+    const save = (value) => {
+      if (mounted.current) setFullText((state) => ({ ...state, [seq]: value }));
+    };
+    save({ loading: true });
+    try {
+      const result = await apiFetch(endpoint('conversation/events/' + seq));
+      save({ text: result.text, expanded: true });
+    } catch (err) {
+      save({ error: describe(err) });
+    } finally {
+      pendingEvents.current.delete(seq);
+    }
+  }
+  const records = conversationRecords(data, older, fullText);
   return html`<section class="owned-view manager-work-detail">
     <h2>${work.machine} / ${work.project} · ${providerName(work.provider)}</h2>
     <code>${work.directory}</code>
     <p>${work.session}</p>
     ${work.provider !== 'codex' && work.node === 'local' && html`<a href=${'#owned/' + encodeURIComponent(work.session)}>내 세션에서 열기</a>`}
-    ${
-      data?.before &&
-      html`<button
-        class="ghost"
-        onClick=${() => {
-          setOlder([...older, ...data.events]);
-          setPage(data.before);
-          setData(null);
-        }}
-      >
-        이전 기록
-      </button>`
-    }
-    ${records.map((r) => html`<div class="owned-message"><small>${r.role === 'user' ? '사용자' : providerName(work.provider)}</small><p>${r.text}</p></div>`)}
-    ${error && html`<p role="status">${error}</p>`}
-    ${
-      !readOnly &&
-      data?.can_send &&
-      html`<form class="session-hub-input" onSubmit=${send}>
-        <textarea
-          aria-label="선택한 세션에 보낼 지시"
-          value=${text}
-          disabled=${busy}
-          onInput=${(e) => setText(e.target.value)}
-        />
-        <button class="primary" disabled=${busy || !text.trim()}>세션에 전달</button>
-      </form>`
-    }
+    ${page && html`<p>실시간 업데이트가 일시 중지되었습니다.</p>
+      <button class="ghost" disabled=${busy} onClick=${() => { setData(null); latest(); }}>최신으로</button>`}
+    ${data?.before && html`<button
+      class="ghost"
+      disabled=${busy}
+      onClick=${() => {
+        readEpoch.current++;
+        setOlder([...older, ...data.events]);
+        setPage(data.before);
+        setData(null);
+      }}
+    >이전 기록</button>`}
+    ${records.map((r) => html`<div key=${r.key} class="owned-message">
+      <small>${r.role === 'user' ? '사용자' : providerName(work.provider)}</small>
+      ${r.seq != null && html`<button type="button" class="ghost" aria-disabled=${!!r.full?.loading}
+        aria-expanded=${!!r.full?.expanded}
+        onClick=${() => openEvent(r.seq)}>${r.full?.loading ? OWNED_COPY.loading : r.full?.expanded ? '전문 닫기' : '전문 보기'}</button>`}
+      ${r.structured && r.full.expanded
+        ? html`<pre class="manager-work-event-text" tabindex="0">${r.full.text}</pre>`
+        : html`<p>${r.seq != null && !r.full?.expanded ? collapsedEventText : r.text}</p>`}
+      ${r.full?.error && html`<p role="status">${r.full.error}</p>`}
+    </div>`)}
+    ${data?.resolvable_turn != null && html`<div><p>결과 불명</p>
+      ${canResolve && html`<${ResolveTurnButton} key=${data.resolvable_turn} remote=${work.node !== 'local'}
+        disabled=${busy} onResolve=${resolve} />`}
+    </div>`}
+    ${data?.send_reason && html`<p>${workLabel(data.send_reason)}</p>`}
+    ${checking && html`<p role="status">${checkingReceipt}</p>`}
+    ${(error || pollError) && html`<p role="status">${error || pollError}</p>`}
+    ${showComposer && html`<form class="session-hub-input" onSubmit=${send}>
+      <textarea
+        aria-label="선택한 세션에 보낼 지시"
+        aria-describedby="manager-work-instruction-bytes"
+        aria-invalid=${overLimit ? 'true' : undefined}
+        value=${text}
+        disabled=${busy}
+        readOnly=${checking}
+        onInput=${(e) => { if (!checking) setText(e.target.value); }}
+      />
+      <small id="manager-work-instruction-bytes">${bytes} / ${instructionLimit}바이트</small>
+      <button class="primary" disabled=${!canSend || busy || !text.trim() || overLimit}>
+        ${checking ? '같은 요청 다시 확인' : '세션에 전달'}
+      </button>
+    </form>`}
   </section>`;
 }
