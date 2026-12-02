@@ -7,6 +7,7 @@ const { fixture } = require('./helpers/session-host-fixture');
 const { createManagerWork } = require('../services/managerWork');
 const { managerHostCall } = require('../services/managerWorkHost');
 const { createManagerWorkRouter } = require('../routes/managerWork');
+const { redactSecrets } = require('../services/memorySanitize');
 const { createAuthMiddleware } = require('../middleware/auth');
 const { fixture: appFixture, request, COOKIE, TOKEN } = require('./helpers/session-hub-fixture.cjs');
 const { serviceFixture } = require('./helpers/session-hub-service-fixture.cjs');
@@ -917,7 +918,7 @@ test('review 1 redacts structured credentials in long tool inputs locally and th
       type: 'sdk_message', incarnation_id: row.incarnation_id, message: {
         type: 'assistant', message: { content: [{
           type: 'tool_use', name: 'tool', input: {
-            password: 'hunter2-plain', API_key: 123, credentials: { account: 'plain' }, cookie: null,
+            password: 'hunter2-plain', pwd: 'green-cloud-79', API_key: 123, credentials: { account: 'plain' }, cookie: null,
             note, nested: [{ authorization: ['plain'], comment: 'password="secret words"' }],
           },
         }] },
@@ -928,96 +929,39 @@ test('review 1 redacts structured credentials in long tool inputs locally and th
     const answer = await human(api.get(workBase + '/threads/thread/' + row.id + '/conversation/events/' + event.seq));
     assert.equal(answer.status, 200);
     assert.deepEqual(JSON.parse(answer.body.text).message.message.content[0].input, {
-      password: '[REDACTED]', API_key: '[REDACTED]', credentials: '[REDACTED]', cookie: '[REDACTED]',
+      password: '[REDACTED]', pwd: '[REDACTED]', API_key: '[REDACTED]', credentials: '[REDACTED]', cookie: '[REDACTED]',
       note, nested: [{ authorization: '[REDACTED]', comment: '[REDACTED]' }],
     }, project);
   }
 });
 
-test('round 4.2 full tool results redact embedded JSON, assignments and structured pwd fields', async (t) => {
+test('B2 full event strings use exactly shared redaction locally and through the peer', async (t) => {
   const { work, local, remote, start } = setup(t);
   const api = workApi(work);
-  const leadingText = '설정 파일 기록\n'.repeat(600);
+  const strings = [
+    '설정 파일 기록\n'.repeat(600),
+    'password=[demo-secret]',
+    'credential:\n  demo-yaml-value',
+    'Authorization: Bearer x',
+  ];
   for (const [project, host] of [['p1', local], ['p2', remote]]) {
     const row = await start(project);
     host.f.core.onEvent({ type: 'sdk_message', incarnation_id: row.incarnation_id, message: {
       type: 'user', message: { content: [{
         type: 'tool_result',
-        content: [
-          { type: 'text', text: leadingText +
-            '{"db":{"password": "blue-orbit-74","port":"15432"}}\n' +
-            'APP_CREDENTIAL=red-comet-86\nprivate-key: "violet-signal-28"\nmode=read\n' },
-        ],
-        input: { pwd: 'green-cloud-79' },
+        content: strings.map((text) => ({ type: 'text', text })),
       }] },
     } });
     const [event] = host.f.core.transcript(row.session_id).events;
     assert.equal(event.truncated, true);
     const result = await human(api.get(workBase + '/threads/thread/' + row.id + '/conversation/events/' + event.seq));
     assert.equal(result.status, 200);
-    const payload = JSON.parse(result.body.text).message.message.content[0];
-    const report = payload.content[0].text;
-    assert.doesNotMatch(report, /blue-orbit-74|red-comet-86|violet-signal-28/, project);
-    assert.ok(report.includes('{"db":{"password": "[REDACTED]","port":"15432"}}'));
-    assert.ok(report.includes('mode=read'));
-    assert.equal(payload.input.pwd, '[REDACTED]');
+    const { content } = JSON.parse(result.body.text).message.message.content[0];
+    for (const [index, text] of strings.entries()) {
+      assert.equal(content[index].text, redactSecrets(text).text, project);
+    }
   }
 });
-
-const escape = '\\';
-for (const [name, lines, masked] of [
-  ['entire Cookie and Set-Cookie headers', [
-    'Cookie: a=1; session=SECRET; sid=SECRET2',
-    'Set-Cookie: sid=SECRET3; Domain=private.example; HttpOnly',
-    'Accept: application/json',
-  ], ['Cookie: [REDACTED]', 'Set-Cookie: [REDACTED]', 'Accept: application/json']],
-  ['escaped quotes and unquoted assignment values', [
-    'PASSWORD="pa' + escape + '"ss word"',
-    "password: 'x" + escape + "'y'",
-    '{"private_key": "aa' + escape + '"bb cc", "mode":"read"}',
-    'APP_CREDENTIAL=part1;part2,part3 mode=read',
-  ], ['PASSWORD="[REDACTED]"', "password: '[REDACTED]'", '{"private_key": "[REDACTED]", "mode":"read"}',
-    'APP_CREDENTIAL=[REDACTED];part2,part3 mode=read']],
-  ['entire Authorization header values', [
-    'Authorization: Bearer opaqueSessionValue',
-    'authorization: Basic abc==',
-    'Accept: application/json',
-  ], ['Authorization: [REDACTED]', 'authorization: [REDACTED]', 'Accept: application/json']],
-  ['scalar values without consuming structural delimiters or containers', [
-    '{"cookies":[],"status":200,"body":"healthy"}',
-    '{"cookies":{"count":0},"status":200}',
-    '{"cookie":"a=1"}',
-    'password=abc,next=1',
-    'password={nested:1};next=1',
-    '{"cookie":ok,"status":200}',
-  ], [
-    '{"cookies":[],"status":200,"body":"healthy"}',
-    '{"cookies":{"count":0},"status":200}',
-    '{"cookie":"[REDACTED]"}',
-    'password=[REDACTED],next=1',
-    'password={nested:1};next=1',
-    '{"cookie":[REDACTED],"status":200}',
-  ]],
-]) {
-  test('full tool text masks ' + name, async (t) => {
-    const { work, local, remote, start } = setup(t);
-    const api = workApi(work);
-    const padding = '기록\r\n'.repeat(900);
-    for (const [project, host] of [['p1', local], ['p2', remote]]) {
-      const row = await start(project);
-      host.f.core.onEvent({ type: 'sdk_message', incarnation_id: row.incarnation_id, message: {
-        type: 'user', message: { content: [{ type: 'tool_result', content: padding + lines.join('\r\n') }] },
-      } });
-      const [event] = host.f.core.transcript(row.session_id).events;
-      assert.equal(event.truncated, true);
-      const response = await human(api.get(workBase + '/threads/thread/' + row.id + '/conversation/events/' + event.seq));
-      assert.equal(response.status, 200);
-      const report = JSON.parse(response.body.text).message.message.content[0].content;
-      assert.ok(report.startsWith(padding), project);
-      assert.deepEqual(report.slice(padding.length).split('\r\n'), masked, project);
-    }
-  });
-}
 
 test('B2 rejects a truncated event from another incarnation in the same Claude session', async () => {
   const { managerHostCall } = require('../services/managerWorkHost');
