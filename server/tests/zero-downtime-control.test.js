@@ -281,6 +281,19 @@ test('held and draining gate work while an authenticated active C1 turn can cont
     const inspect = await request(app).get('/api/session-hub/work/threads/thread/id').set('Cookie', COOKIE);
     assert.equal(inspect.status, 503);
     assert.deepEqual(inspect.body, restartingBody);
+    for (const [method, url] of [
+      ['post', '/api/manager/start'], ['post', '/api/tasks/task/execute'],
+      ['post', '/api/operator-schedules/schedule/run-now'], ['delete', '/api/owned-sessions/session'],
+      ['patch', '/api/projects/project'], ['put', '/api/example'],
+      ['get', '/API/USAGE/CODEX-STATUS/'], ['get', '/api/usage/providers'],
+      ['get', '/api/owned-sessions/stream?since=0'], ['get', '/api/owned-sessions'],
+    ]) {
+      const response = await request(app)[method](url);
+      assert.equal(response.status, 503, `${method} ${url}`);
+      assert.deepEqual(response.body, restartingBody);
+    }
+    assert.equal((await request(app).get('/api/manager/summary').set('Cookie', COOKIE)).status, 200);
+    assert.equal((await request(app).post('/api/auth/logout')).status, 204);
   };
   await expectGated();
   assert.deepEqual(await control('admit', { deployId: 'test', bootId: status.bootId }), { ok: true });
@@ -294,6 +307,8 @@ test('held and draining gate work while an authenticated active C1 turn can cont
   assert.deepEqual(await control('drain', { ...id, deadlineMs: Date.now() }), { ok: false, error: 'invalid_deadline' });
   assert.deepEqual(await control('drain', { ...id, deadlineMs: Date.now() + 1000 }), { ok: true });
   await expectGated();
+  const excess = await mcp(request(app).post('/api/manager/start')).send({});
+  assert.deepEqual(excess.body, restartingBody);
   const targets = await mcp(request(app).get('/api/session-hub/work/targets?project=' + project.id));
   assert.equal(targets.status, 200);
   const proposal = await mcp(request(app).post('/api/session-hub/work/proposals'))

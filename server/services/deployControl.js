@@ -8,9 +8,32 @@ const { WORK_KINDS } = require('./inflight');
 const MAX_TIMER_MS = 2_147_483_647;
 const DEPLOY_ID = /^[a-zA-Z0-9-]{1,80}$/;
 const failure = error => ({ ok: false, error });
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+// These reads can start a CLI, a remote executor, or an owned-session host.
+const PROCESS_READS = [
+  /^\/api\/(?:usage|owned-sessions)(?:\/|$)/i,
+  /^\/api\/(?:agents(?:\/[^/]+(?:\/usage)?)?|fs|nodes\/[^/]+\/usage)$/i,
+  /^\/api\/(?:manager\/(?:status|output)|runs\/[^/]+\/(?:diff|output))$/i,
+  /^\/api\/(?:observe\/answers|session-hub\/answers(?:\/|$))/i,
+  /^\/api\/session-hub\/work\/(?:targets|projects\/[^/]+\/sessions(?:\/|$)|threads\/[^/]+\/[^/]+(?:\/|$))/i,
+];
 
 function restarting(res) {
   return res.status(503).json({ error: 'restarting', reason: 'restarting' });
+}
+
+function createRequestGate(control, isBrokerRequest, captureTurn) {
+  return (req, res, next) => {
+    if (control.currentState() === 'accepting') return next();
+    const route = req.path.replace(/\/$/, '');
+    if (/^\/api\/health$/i.test(route)
+      || req.method === 'POST' && /^\/api\/auth\/(?:login|logout)$/i.test(route)) return next();
+    const work = WRITE_METHODS.has(req.method)
+      || (['GET', 'HEAD'].includes(req.method) && PROCESS_READS.some(pattern => pattern.test(route)));
+    if (!work) return next();
+    if (isBrokerRequest(req) && control.acceptsWork(() => captureTurn(req))) return next();
+    return restarting(res);
+  };
 }
 
 async function prepareSocket(socketPath) {
@@ -185,4 +208,4 @@ function createDeployControl({ socketPath, inflight }) {
   return { listen, close, markReady, onAdmission, currentState, isReady: () => ready, acceptsWork, assertAccepting };
 }
 
-module.exports = { createDeployControl, restarting };
+module.exports = { createDeployControl, createRequestGate, restarting };

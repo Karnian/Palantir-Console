@@ -296,7 +296,7 @@ function createOwnedSessionService({ runtimeDir = resolveSessionHostRuntimeDir()
     }
   }
   async function poll() {
-    if (closed || !subscribers.size) return;
+    if (closed || !subscribers.size || (deployControl && !deployControl.acceptsWork())) return;
     try {
       await readable();
       for (const subscriber of [...subscribers]) {

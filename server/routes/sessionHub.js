@@ -24,7 +24,7 @@ function createSessionHubOffGate(active) {
   };
 }
 
-function brokerGet(req) {
+function isSessionHubBrokerRequest(req) {
   const raw = String(req.originalUrl || req.url).split('?')[0];
   // Express also accepts a trailing slash and case-insensitive route literals.
   if (req.method === 'POST' && ['/api/session-hub/memory/proposals','/api/session-hub/work/proposals'].includes(raw)) return true;
@@ -39,7 +39,7 @@ function createSessionHubTokenGate(provider = noToken, deployControl, hub) {
     const header = req.headers.authorization;
     const current = provider.current();
     if (!current || !header?.startsWith('Bearer ') || !timingSafeEqualStr(header.slice(7), current)) return next();
-    if (!brokerGet(req)) return fail(res, 'forbidden');
+    if (!isSessionHubBrokerRequest(req)) return fail(res, 'forbidden');
     if (deployControl && !deployControl.acceptsWork(() => hub.captureHubTurn(header.slice(7)))) return restarting(res);
     req.auth = { method: 'bearer', actor: 'session_hub' };
     return next();
@@ -141,4 +141,4 @@ function sessionHubErrorHandler(error, req, res, next) {
 }
 
 module.exports = { createSessionHubOffGate, createSessionHubTokenGate, createSessionHubRouter,
-  sessionHubErrorHandler, ERROR_STATUS };
+  isSessionHubBrokerRequest, sessionHubErrorHandler, ERROR_STATUS };

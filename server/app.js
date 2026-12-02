@@ -1,6 +1,6 @@
 const express = require('express');
 const { createInflight } = require('./services/inflight');
-const { createDeployControl, restarting } = require('./services/deployControl');
+const { createDeployControl, createRequestGate } = require('./services/deployControl');
 const path = require('path');
 const os = require('os');
 const { randomUUID } = require('node:crypto');
@@ -85,7 +85,7 @@ const { createAnswerQueryService } = require('./services/answerQueryService');
 const { createSnapshotRefreshService } = require('./services/snapshotRefreshService');
 const { createSnapshotRefreshRouter } = require('./routes/snapshotRefresh');
 const { createSessionHubOffGate, createSessionHubTokenGate, createSessionHubRouter,
-  sessionHubErrorHandler } = require('./routes/sessionHub');
+  isSessionHubBrokerRequest, sessionHubErrorHandler } = require('./routes/sessionHub');
 const { createObserveOffGate, createObserveRouter, observeErrorHandler } = require('./routes/observe');
 const { createSkillPackService } = require('./services/skillPackService');
 const { createRegistryService } = require('./services/registryService');
@@ -1860,6 +1860,12 @@ function createApp(options = {}) {
   });
 
   // Middleware
+  const deployGate = createRequestGate(control, isSessionHubBrokerRequest, req => {
+    const header = req.headers.authorization;
+    if (!header?.startsWith('Bearer ')) throw new Error('turn_not_active');
+    sessionHubService.captureHubTurn(header.slice(7));
+  });
+  if (options.controlSocket) app.use(deployGate);
   // Spec §5.2: gate before auth and body parsing, even for malformed POST bodies.
   const hubOffGate = createSessionHubOffGate(sessionHubActive);
   app.use('/api/session-hub', (req, res, next) => {
@@ -1982,18 +1988,13 @@ function createApp(options = {}) {
     },
   });
   app.use('/api', auth);
-  if (options.controlSocket) app.use('/api', (req, res, next) => {
-    const state = control.currentState();
-    if (state === 'committed' || state === 'held' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
-      return restarting(res);
-    }
-    next();
-  });
+  // A request body may have started arriving before drain began.
+  if (options.controlSocket) app.use(deployGate);
   const ownedSessionService = options.ownedSessionService || createOwnedSessionService({
     runtimeDir: resolveSessionHostRuntimeDir(), ...options.ownedSessionServiceOptions, inflight, deployControl: control,
   });
   app.ownedSessionService = ownedSessionService;
-  app.use('/api/owned-sessions', createOwnedSessionsRouter({ service: ownedSessionService, deployControl: control }));
+  app.use('/api/owned-sessions', createOwnedSessionsRouter({ service: ownedSessionService }));
   app.use('/api/session-hub/snapshots', createSnapshotRefreshRouter({ service: snapshotRefreshService }));
   let managerWork;
   if (sessionHubService) {
