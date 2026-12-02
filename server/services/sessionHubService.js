@@ -39,10 +39,20 @@ function sessionHubArgv(configPath, { answers = false, managerWork = false } = {
 
 function createSessionHubService(options = {}) {
   const inflight = options.inflight ?? createInflight();
-  const trackC1 = (operation) => inflight.run('c1', () => {
-    options.deployControl?.assertAccepting();
-    return operation();
-  });
+  function trackC1(operation) {
+    try { options.deployControl?.assertAccepting(); }
+    catch (err) { return Promise.reject(err); }
+    const release = inflight.track('c1');
+    try {
+      const result = operation();
+      // stop() and close() share the original cleanup promise.
+      void result.then(release, release);
+      return result;
+    } catch (err) {
+      release();
+      throw err;
+    }
+  }
   const answers = options.answers === true;
   const managerWork = options.managerWork === true;
   const io = options.fs || fsp;

@@ -56,7 +56,7 @@ if (!process.env.PALANTIR_SKIP_DOTENV) {
 }
 
 const { createApp } = require('./app');
-const { openOwnedDatabase } = require('./db/database');
+const { createDatabase, openOwnedDatabase } = require('./db/database');
 const { bootstrapClaudeAuthFromEnv } = require('./services/authResolver');
 const { cleanupStaleTmuxStartupArtifacts } = require('./services/executionEngine');
 
@@ -75,15 +75,18 @@ if (staleTmuxArtifacts.prompts || staleTmuxArtifacts.capabilities) {
 }
 
 const port = process.env.PORT || 4177;
+const dbPath = process.env.PALANTIR_DB || require('node:path').join(__dirname, 'palantir.db');
+const controlSocket = process.env.PALANTIR_CONTROL_SOCKET;
 let database;
 let app;
 try {
-  database = openOwnedDatabase(process.env.PALANTIR_DB || require('node:path').join(__dirname, 'palantir.db'));
+  if (dbPath === ':memory:' && controlSocket) throw new Error('invalid_database_path');
+  database = dbPath === ':memory:' ? createDatabase(dbPath) : openOwnedDatabase(dbPath);
   app = createApp({
     ...buildActorTokenAppOptions({ env: process.env, actorTokenBootstrap }),
     database,
     listenMode,
-    controlSocket: process.env.PALANTIR_CONTROL_SOCKET,
+    controlSocket,
   });
 } catch (err) {
   database?.close();

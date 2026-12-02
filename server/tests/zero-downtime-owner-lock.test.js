@@ -3,7 +3,19 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { openOwnedDatabase } = require('../db/database');
-const { startApp, testDirectory } = require('./fixtures/zero-downtime');
+const { startApp, testDirectory, health } = require('./fixtures/zero-downtime');
+
+test('direct boots can still use a private in-memory database', async t => {
+  const root = testDirectory(t);
+  const app = startApp(t, { root, env: { PALANTIR_DB: ':memory:' } });
+  const output = await app.waitFor(/Palantir Console running at http:\/\/127\.0\.0\.1:\d+/);
+  const port = Number(/Palantir Console running at http:\/\/127\.0\.0\.1:(\d+)/.exec(output)[1]);
+  const status = await health(port);
+  assert.equal(status.listenMode, 'direct');
+  assert.equal(status.control, 'accepting');
+  assert.equal(status.ready, true);
+  assert.equal(fs.existsSync(path.join(root, ':memory:')), false);
+});
 
 test('one process owns the canonical database until it shuts down', async t => {
   const root = testDirectory(t);
