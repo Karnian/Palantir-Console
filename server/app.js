@@ -1,4 +1,5 @@
 const express = require('express');
+const { createInflight } = require('./services/inflight');
 const path = require('path');
 const os = require('os');
 const { randomUUID } = require('node:crypto');
@@ -1089,6 +1090,9 @@ function normalizeAuthProbes(opts) {
 
 function createApp(options = {}) {
   const app = express();
+  const inflight = createInflight();
+  app.use(inflight.http);
+  app.inflight = inflight;
   app.bootInfo = BOOT_INFO;
   // supertest 7.2.2 calls app.listen(0) and then app.address() on the original
   // app object. Express apps do not expose server.address(), so keep a narrow
@@ -1202,7 +1206,7 @@ function createApp(options = {}) {
   const registry = require('./services/fleetSnapshotRegistry').createFleetSnapshotRegistry(db);
   const observeState = Object.freeze({ ...sealedObserve, hiddenMachines: registry.hidden, machineLabels: registry.labels });
   const snapshotRefreshService = createSnapshotRefreshService({
-    registry, ...options.snapshotRefreshServiceOptions, observeState,
+    registry, ...options.snapshotRefreshServiceOptions, observeState, inflight,
   });
   app.snapshotRefreshService = snapshotRefreshService;
   const sessionAnswers = options.sessionAnswers === undefined
@@ -1210,7 +1214,7 @@ function createApp(options = {}) {
   const sessionHubAnswers = sessionAnswers && (options.sessionHubAnswers === undefined
     ? process.env.PALANTIR_SESSION_HUB_ANSWERS !== '0' : options.sessionHubAnswers === true);
   const answerQueryService = sessionAnswers ? (options.answerQueryService || createAnswerQueryService({
-    registry, ...options.answerQueryServiceOptions, observeState, store: options.observeSnapshotStore,
+    registry, ...options.answerQueryServiceOptions, observeState, store: options.observeSnapshotStore, inflight,
   })) : null;
   app.answerQueryService = answerQueryService;
   const managerWorkEnabled = options.managerWorkEnabled ?? process.env.PALANTIR_MANAGER_WORK === '1';
@@ -1222,7 +1226,7 @@ function createApp(options = {}) {
       return `http://${host.includes(':') ? `[${host}]` : host}:${address.port}`;
     },
     ...options.sessionHubServiceOptions,
-    answers: sessionHubAnswers, managerWork: managerWorkEnabled,
+    answers: sessionHubAnswers, managerWork: managerWorkEnabled, inflight,
     store: options.sessionHubServiceOptions?.store || createAssistantStore(db),
     ...(options.sessionHubManagedPaths ? { managedPaths: options.sessionHubManagedPaths } : {}),
     ...(options.sessionHubResolveClaudeBinary ? { resolveBinary: options.sessionHubResolveClaudeBinary } : {}),
@@ -1964,7 +1968,7 @@ function createApp(options = {}) {
   });
   app.use('/api', auth);
   const ownedSessionService = options.ownedSessionService || createOwnedSessionService({
-    runtimeDir: resolveSessionHostRuntimeDir(), ...options.ownedSessionServiceOptions,
+    runtimeDir: resolveSessionHostRuntimeDir(), ...options.ownedSessionServiceOptions, inflight,
   });
   app.ownedSessionService = ownedSessionService;
   app.use('/api/owned-sessions', createOwnedSessionsRouter({ service: ownedSessionService }));
@@ -1975,7 +1979,7 @@ function createApp(options = {}) {
       const { createManagerWork } = require('./services/managerWork');
       const { createManagerWorkRouter } = require('./routes/managerWork');
       const peers = options.managerWorkPeers ?? JSON.parse(process.env.PALANTIR_MANAGER_PEERS || '{}');
-      managerWork = createManagerWork({ db, nodeService, owned: ownedSessionService, peers });
+      managerWork = createManagerWork({ db, nodeService, owned: ownedSessionService, peers, inflight });
       app.use('/api/session-hub/work', createManagerWorkRouter({ work: managerWork, hub: sessionHubService }));
     }
     app.use('/api/session-hub/chat', createSessionHubChatRouter({ service: sessionHubService }));

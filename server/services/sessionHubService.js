@@ -1,4 +1,5 @@
 'use strict';
+const { createInflight } = require('./inflight');
 
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
@@ -37,6 +38,7 @@ function sessionHubArgv(configPath, { answers = false, managerWork = false } = {
 }
 
 function createSessionHubService(options = {}) {
+  const inflight = options.inflight ?? createInflight();
   const answers = options.answers === true;
   const managerWork = options.managerWork === true;
   const io = options.fs || fsp;
@@ -444,7 +446,10 @@ function createSessionHubService(options = {}) {
   }
   function finishTurn(gen) {
     if (!live(gen)) return;
-    try { commitTurn(turn?.failed ? 'error' : 'complete'); }
+    try {
+      commitTurn(turn?.failed ? 'error' : 'complete');
+      turn?.releaseInflight();
+    }
     catch (err) { storageFailed(err); }
     clearInterval(partialTimer); partialTimer = null;
     clearTimeout(timer); timer = null; turn = null; publish();
@@ -581,6 +586,8 @@ function createSessionHubService(options = {}) {
     return startPromise;
   }
   function message(payload) {
+    const releaseInflight = inflight.track('c1');
+    let handedOff = false;
     return serialize(async () => {
       if (permanent) throw fail('session_hub_closed');
       const { thread_id, request_id, text } = payload || {};
@@ -607,7 +614,8 @@ function createSessionHubService(options = {}) {
       if (permanent || state !== 'running') throw fail('session_hub_not_running');
       const reserved = store.reserve(payload);
       const gen = generation;
-      turn = { ...reserved, delegate: managerWork && payload.delegate === true, generation: gen, raw: '', content: '', lastCommit: Date.now() - 2000 };
+      turn = { ...reserved, releaseInflight, delegate: managerWork && payload.delegate === true, generation: gen, raw: '', content: '', lastCommit: Date.now() - 2000 };
+      handedOff = true;
       partialTimer = setInterval(() => {
         if (live(gen) && turn?.generation === gen) persistPartial();
       }, 2000);
@@ -627,7 +635,7 @@ function createSessionHubService(options = {}) {
       catch (err) { await close(); throw err; }
       publish();
       return { ...snapshot(), ...reserved };
-    });
+    }).finally(() => { if (!handedOff) releaseInflight(); });
   }
   function newThread() {
     return serialize(async () => {
@@ -834,7 +842,10 @@ function createSessionHubService(options = {}) {
     if (!permanent) state = 'closing';
     if (turn) {
       turn.raw += '\n' + (error || '응답이 중단됨');
-      try { commitTurn('error'); } catch (err) { storageFailed(err); }
+      try {
+        commitTurn('error');
+        turn.releaseInflight();
+      } catch (err) { storageFailed(err); }
     }
     clearInterval(partialTimer); partialTimer = null;
     clearTimeout(timer); timer = null; turn = null;
@@ -891,7 +902,8 @@ function createSessionHubService(options = {}) {
   }
   function shutdown() { return close({ shutdown: true }); }
   ensureBootCleanup().catch(() => {});
-  return { start, message, stop, close, shutdown, newThread, deleteThread,
+  return { start: () => inflight.run('c1', start), message, stop: () => inflight.run('c1', stop),
+    close, shutdown, newThread, deleteThread,
     captureHubTurn, recordReturnedKeys, answerBinding, reserveAnswer, completeAnswer,
     listThreads: () => store.list(), messages: (id, query) => store.messages(id, query),
     getMessage: (id, mid) => store.get(id, mid),

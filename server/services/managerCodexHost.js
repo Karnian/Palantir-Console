@@ -1,4 +1,5 @@
 'use strict';
+const { createInflight } = require('./inflight');
 const { randomUUID } = require('node:crypto');
 const { StringDecoder } = require('node:string_decoder');
 const { assertSpawnAllowed } = require('../utils/spawnGuard');
@@ -13,10 +14,10 @@ const resolvedText = '결과 불명 — 사람이 종료 처리';
 
 // Only start/resume thread IDs obtained from the CLI for this binding. User input travels over stdin.
 function createManagerCodexHost({
-  db, nodeService, clock = Date.now, launch = launchCodex, identityProbe = createPlatformIdentityProbe(),
+  db, nodeService, clock = Date.now, launch = launchCodex, identityProbe = createPlatformIdentityProbe(), inflight = createInflight(),
 }) {
   const children = new Set();
-  const pendingKeys = new Set();
+  const pendingKeys = new Map();
   const localChildren = new Set();
   const localExits = new Set();
   let closed = false;
@@ -207,7 +208,7 @@ function createManagerCodexHost({
       .run(key, session, request.instruction, process.pid, BOOT_ID, clock());
     if (!reserved.changes) return { acceptance: 'rejected', code: 'session_busy' };
     // The durable reservation precedes spawn. A lost SSH reply must never replay a turn.
-    pendingKeys.add(key);
+    pendingKeys.set(key, inflight.track('codex_turn'));
     let child;
     try {
       const launching = spawn([
@@ -228,9 +229,8 @@ function createManagerCodexHost({
       }
       track(child, s, key, request.instruction);
     } catch {
-      pendingKeys.delete(key);
       if (closed) throw error('host_unreachable');
-      finish.run('failed', null, clock(), key);
+      settle(key, 'failed', null);
     }
     return accepted(receipt(byKey.get(key, binding)));
     function spawn(args) {
@@ -241,6 +241,11 @@ function createManagerCodexHost({
         args,
       });
     }
+  }
+  function settle(key, state, result) {
+    finish.run(state, result, clock(), key);
+    pendingKeys.get(key)?.();
+    pendingKeys.delete(key);
   }
   function stopChild(child) {
     try { child.kill(); } catch { /* A surviving child remains guarded by its recorded identity. */ }
@@ -326,14 +331,9 @@ function createManagerCodexHost({
       } else if (event.type === 'turn.completed' || event.type === 'turn.failed') terminal = event.type;
     }
     function done(state) {
-      pendingKeys.delete(key);
       if (!children.delete(child) || closed) return;
-      try {
-        finish.run(state, state === 'completed' ? result : null, clock(), key);
-      } catch {
-        // Keep the reservation in doubt if the journal cannot persist the terminal event.
-        pendingKeys.add(key);
-      }
+      try { settle(key, state, state === 'completed' ? result : null); }
+      catch { /* Keep the reservation in doubt until its terminal state can be stored. */ }
     }
     child.stdout.on('data', (chunk) => {
       if (closed || broken) return;
@@ -381,8 +381,7 @@ function createManagerCodexHost({
         resolve();
       });
     }) : Promise.resolve();
-    for (const key of pendingKeys) finish.run('uncertain', null, clock(), key);
-    pendingKeys.clear();
+    for (const key of pendingKeys.keys()) settle(key, 'uncertain', null);
     for (const child of new Set([...children, ...localChildren])) stopChild(child);
     children.clear();
     return shutdownPromise;

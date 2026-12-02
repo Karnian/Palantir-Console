@@ -1,4 +1,5 @@
 'use strict';
+const { createInflight } = require('./inflight');
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -23,6 +24,7 @@ function integer(raw, fallback, minimum) {
 }
 
 function createSnapshotRefreshService(options = {}) {
+  const inflight = options.inflight ?? createInflight();
   const env = { ...(options.env || process.env) };
   const observe = options.observeState || { on: false };
   let targets = []; let code = null; let intervalMs = 0; let timeoutMs = 120000;
@@ -215,11 +217,12 @@ function createSnapshotRefreshService(options = {}) {
     const run = { target, cancelled: null, pgid: null };
     run.cancellation = new Promise(resolve => { run.resolveCancellation = resolve; });
     entry.running = true; entry.run = run; entry.last_attempt_at = new Date().toISOString();
+    const release = inflight.track('snapshot');
     entry.task = Promise.resolve().then(() => execute(entry, run)).then(result => {
       entry.last_result = result;
       if (entry.locked) entry.failedPgid = run.pgid;
       if (result.code === 'ok') entry.last_success_at = new Date().toISOString();
-    }).finally(() => { entry.running = false; entry.run = null; });
+    }).finally(() => { entry.running = false; entry.run = null; release(); });
     return entry.task;
   }
   function refresh(names) {

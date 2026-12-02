@@ -1,4 +1,5 @@
 'use strict';
+const { createInflight } = require('./inflight');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { createHash, randomUUID } = require('node:crypto');
@@ -25,7 +26,8 @@ function providerFor(session, choice) {
   return choice ?? inferred;
 }
 const terminal = new Set(['finished', 'failed']);
-function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.now, codexLaunch, codexIdentityProbe }) {
+function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.now, codexLaunch, codexIdentityProbe,
+  inflight = createInflight() }) {
   if (
     !peers ||
     typeof peers !== 'object' ||
@@ -61,6 +63,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     clock,
     launch: codexLaunch,
     identityProbe: codexIdentityProbe,
+    inflight,
   });
   const catalog = db.prepare(`SELECT p.id, p.name, p.directory, n.id AS node, n.name AS machine, n.kind,
     n.ssh_host, n.ssh_user, n.ssh_port, n.exposed_roots, n.node_prefix, n.cordoned, n.reachable, n.last_heartbeat_at, n.can_execute, n.files_only
@@ -441,7 +444,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
         key,
         promptKey: requestKey(row, 'prompt'),
         question,
-        answer,
+        answer: trackWork(answer),
         behavior,
       });
       if (result.acceptance === 'rejected' || result.result?.state === 'rejected')
@@ -593,24 +596,25 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     });
     return execute(thread, row.id);
   }
+  const trackWork = fn => (...args) => inflight.run('work', () => fn(...args));
   return {
     shutdown: codex.shutdown,
     targets,
     sessions,
     directConversation,
-    directFollowup,
+    directFollowup: trackWork(directFollowup),
     directEventText,
-    resolveDirectTurn,
-    propose,
+    resolveDirectTurn: trackWork(resolveDirectTurn),
+    propose: trackWork(propose),
     list,
-    inspect,
-    execute,
+    inspect: trackWork(inspect),
+    execute: trackWork(execute),
     preview,
-    answer,
+    answer: trackWork(answer),
     conversation,
-    followup,
+    followup: trackWork(followup),
     eventText,
-    resolveWorkTurn,
+    resolveWorkTurn: trackWork(resolveWorkTurn),
   };
 }
 module.exports = { createManagerWork };

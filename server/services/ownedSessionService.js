@@ -1,4 +1,5 @@
 'use strict';
+const { createInflight } = require('./inflight');
 const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
@@ -89,7 +90,7 @@ function statusOnly(value) {
 }
 function createOwnedSessionService({ runtimeDir = resolveSessionHostRuntimeDir(),
   createClient = launcher.createClient, ensureHost = launcher.ensureHost, diagnose = () => lockStatus(runtimeDir),
-  timers = globalThis, pollMs = POLL_MS, clock = Date.now } = {}) {
+  timers = globalThis, pollMs = POLL_MS, clock = Date.now, inflight = createInflight() } = {}) {
   const client = createClient({ runtimeDir, onDisconnect: disconnected });
   const cache = new Map();
   const deletedSessions = new Set();
@@ -312,10 +313,10 @@ function createOwnedSessionService({ runtimeDir = resolveSessionHostRuntimeDir()
     timer?.unref?.();
   }
   return {
-    async reconnect() {
+    reconnect: () => inflight.run('owned', async () => {
       try { await writable(true, true); return runningStatus(); }
       catch (error) { return unavailable('list', error); }
-    },
+    }),
     list: cwd => cwd === undefined ? read('list', host => host.list()) :
       read('project-list:' + validateCwd(cwd), async host => ({ ...await host.list(cwd), project_scope: true })),
     snapshot: id => read(`snapshot:${id}`, host => host.snapshot(id)),
@@ -331,7 +332,7 @@ function createOwnedSessionService({ runtimeDir = resolveSessionHostRuntimeDir()
       }
     },
     lookup(key) { validateKey(key); return read(`lookup:${key}`, async host => ({ result: await host.lookup(key) })); },
-    async abandon(key) {
+    abandon: (key) => inflight.run('owned', async () => {
       validateKey(key);
       // Abandon must never start a host or fall back to a cached read.
       try {
@@ -342,13 +343,13 @@ function createOwnedSessionService({ runtimeDir = resolveSessionHostRuntimeDir()
         if (['invalid_request', 'key_expired', 'key_future'].includes(code)) throw failure(code);
         throw failure('host_unreachable', 503);
       }
-    },
-    submit,
-    async settingsPreview(cwd) {
+    }),
+    submit: request => inflight.run('owned', () => submit(request)),
+    settingsPreview: (cwd) => inflight.run('owned', async () => {
       cwd = validateCwd(cwd);
       const host = await writable();
       try { return await host.settingsPreview(cwd); } catch { throw failure('host_unreachable', 503); }
-    },
+    }),
     subscribe(since, send) {
       if (!Number.isSafeInteger(since) || since < 0) throw failure('invalid_since');
       if (closed) throw failure('service_closed', 503);

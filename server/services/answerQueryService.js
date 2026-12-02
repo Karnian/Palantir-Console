@@ -1,4 +1,5 @@
 'use strict';
+const { createInflight } = require('./inflight');
 
 const snapshotStore = require('./observeSnapshotStore');
 const { validateAnswerEnvelope } = require('./observeSnapshotPolicy');
@@ -9,6 +10,7 @@ const fail = (code, status) => Object.assign(new Error(code), { code, status });
 const FIELDS = Object.freeze(['status', 'reason', 'text', 'truncated', 'redacted', 'shared_turn', 'answer_at', 'observed_at']);
 
 function createAnswerQueryService(options = {}) {
+  const inflight = options.inflight ?? createInflight();
   const env = { ...(options.env || process.env) };
   const store = options.store || snapshotStore;
   const observeState = options.observeState || { on: false };
@@ -101,8 +103,9 @@ function createAnswerQueryService(options = {}) {
     const run = { cancelled: null, pgid: null, startedAt };
     run.cancellation = new Promise(resolve => { run.resolveCancellation = resolve; });
     const entry = { machineId, run };
+    const release = inflight.track('answer');
     entry.task = Promise.resolve().then(() => execute(machineId, expectedTarget, target, run))
-      .finally(() => { active.delete(key); });
+      .finally(() => { active.delete(key); release(); });
     active.set(key, entry);
     return entry.task;
   }
