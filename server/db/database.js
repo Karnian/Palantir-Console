@@ -215,4 +215,26 @@ function createDatabase(dbPath) {
   return { db, migrate, close };
 }
 
-module.exports = { createDatabase, openOwnedDatabase };
+function planMigrations(db, files) {
+  const columns = db.pragma('table_info(schema_version)');
+  const checksumColumn = columns.some(column => column.name === 'content_sha256')
+    ? 'content_sha256' : 'NULL AS content_sha256';
+  const applied = new Map((columns.length
+    ? db.prepare(`SELECT version, ${checksumColumn} FROM schema_version ORDER BY version`).all()
+    : []).map(row => [Number(row.version), row.content_sha256]));
+  const versions = new Set();
+  const plan = { pending: [], missing: [], checksumMismatch: [], checksumNull: [] };
+  for (const file of files) {
+    if (!Number.isSafeInteger(file.version) || file.version <= 0 || versions.has(file.version)) {
+      throw new Error(`invalid or duplicate migration version: ${file.file}`);
+    }
+    versions.add(file.version);
+    if (!applied.has(file.version)) plan.pending.push(file);
+    else if (applied.get(file.version) === null) plan.checksumNull.push(file);
+    else if (applied.get(file.version) !== file.checksum) plan.checksumMismatch.push(file);
+  }
+  plan.missing = [...applied.keys()].filter(version => !versions.has(version));
+  return plan;
+}
+
+module.exports = { createDatabase, openOwnedDatabase, planMigrations };
