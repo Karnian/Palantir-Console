@@ -455,6 +455,26 @@ test('evidence uses sanitized text only; malformed tokens, code and attributes s
   assert.deepEqual(opened, [[key, REV]]);
 });
 
+test('assistant chat markdown strips positioning markup and app class names', async t => {
+  const env = setup(t);
+  const content = '<div style="position:fixed;inset:0" class="manager-work-card">assistant text</div>'
+    + '<style>.manager-work-card { display: none }</style>'
+    + '<dialog open>dialog</dialog><span popover>popover</span><svg><rect width="9999" /></svg>';
+  const snapshot = { thread_id: 'thread-1', epoch: 'boot', version: 0, state: 'running',
+    messages: [{ id: 'a', seq: 1, turn_id: 'turn', role: 'assistant', content }] };
+  env.context.EventSource = class { addEventListener() {} close() {} };
+  env.context.fetch = async () => response(snapshot);
+  env.render(env.h(env.context.SessionHubChat), env.root);
+  await flushEffects(); await flushEffects();
+
+  const assistant = env.root.querySelector('.manager-msg-assistant .markdown-body');
+  const message = [...assistant.querySelectorAll('div')].find(node => node.textContent === 'assistant text');
+  assert.ok(message);
+  assert.equal(message.hasAttribute('style'), false);
+  assert.equal(message.hasAttribute('class'), false);
+  assert.equal(assistant.querySelector('style, dialog, svg, [popover]'), null);
+});
+
 test('session markdown table wrappers preserve table semantics', t => {
   const env = setup(t);
   const text = '```js\nconst value = 1;\n```\n\n| 이름 | 값 |\n| --- | --- |\n| 항목 | 내용 |'
