@@ -1135,7 +1135,7 @@ function createApp(options = {}) {
   const publicDir = path.join(__dirname, 'public');
   const sealedObserve = sealObserveState({ dir: observeDir, authToken, publicDir });
   if (observeDir && !sealedObserve.on) console.warn(sealedObserve.code);
-  const sessionHubActive = options.sessionHubActive === undefined ? computeSessionHubActive({
+  let sessionHubActive = options.sessionHubActive === undefined ? computeSessionHubActive({
     observeState: sealedObserve, authToken, managedPaths: options.sessionHubManagedPaths,
     resolveBinary: options.sessionHubResolveClaudeBinary,
   }) : options.sessionHubActive === true;
@@ -1224,19 +1224,29 @@ function createApp(options = {}) {
   app.answerQueryService = answerQueryService;
   bootConfigValid &&= answerQueryService?.configValid !== false;
   const managerWorkEnabled = options.managerWorkEnabled ?? process.env.PALANTIR_MANAGER_WORK === '1';
-  const sessionHubService = sessionHubActive ? createSessionHubService({
-    baseUrl: () => {
-      const address = lastServer?.address();
-      if (!address || typeof address === 'string') return null;
-      const host = ['::', '0.0.0.0'].includes(address.address) ? '127.0.0.1' : address.address;
-      return `http://${host.includes(':') ? `[${host}]` : host}:${address.port}`;
-    },
-    ...options.sessionHubServiceOptions,
-    answers: sessionHubAnswers, managerWork: managerWorkEnabled, inflight, deployControl: control,
-    store: options.sessionHubServiceOptions?.store || createAssistantStore(db),
-    ...(options.sessionHubManagedPaths ? { managedPaths: options.sessionHubManagedPaths } : {}),
-    ...(options.sessionHubResolveClaudeBinary ? { resolveBinary: options.sessionHubResolveClaudeBinary } : {}),
-  }) : null;
+  let sessionHubService = null;
+  if (sessionHubActive) {
+    try {
+      sessionHubService = createSessionHubService({
+        baseUrl: () => {
+          const address = lastServer?.address();
+          if (!address || typeof address === 'string') return null;
+          const host = ['::', '0.0.0.0'].includes(address.address) ? '127.0.0.1' : address.address;
+          return `http://${host.includes(':') ? `[${host}]` : host}:${address.port}`;
+        },
+        ...options.sessionHubServiceOptions,
+        answers: sessionHubAnswers, managerWork: managerWorkEnabled, inflight, deployControl: control,
+        store: options.sessionHubServiceOptions?.store || createAssistantStore(db),
+        ...(options.sessionHubManagedPaths ? { managedPaths: options.sessionHubManagedPaths } : {}),
+        ...(options.sessionHubResolveClaudeBinary ? { resolveBinary: options.sessionHubResolveClaudeBinary } : {}),
+      });
+    } catch (err) {
+      if (!options.controlSocket) throw err;
+      bootConfigValid = false;
+      sessionHubActive = false;
+      console.warn('[boot] session_hub_recovery_failed');
+    }
+  }
   const sessionHubTokenProvider = options.sessionHubTokenProvider || sessionHubService || { current: () => null };
   const assistantMemory = sessionHubActive ? createAssistantMemoryService(db) : null;
   if (sessionHubService) {

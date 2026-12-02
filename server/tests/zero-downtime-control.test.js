@@ -605,6 +605,17 @@ test('a candidate waits for C1 boot cleanup and stays held if it fails', async t
   assert.deepEqual(await control('admit', id), { ok: false, error: 'not_ready' });
 });
 
+test('a synchronous C1 store recovery failure still exposes an unready control socket', async t => {
+  const { control } = await controlledApp(t, {
+    sessionHubServiceOptions: { store: { recover() { throw new Error('cannot recover C1 store'); } } },
+  }, { waitReady: false });
+  const status = await control('status');
+  assert.equal(status.state, 'held');
+  assert.equal(status.ready, false);
+  assert.equal(status.services.sessionHub, false);
+  assert.deepEqual(await control('admit', { deployId: 'test' }), { ok: false, error: 'not_ready' });
+});
+
 test('SIGTERM after commit bounds shutdown even when cleanup never resolves', { timeout: 8000 }, async t => {
   const root = testDirectory(t);
   const socketPath = path.join(root, 'control.sock');
