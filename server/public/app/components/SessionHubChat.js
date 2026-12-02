@@ -104,7 +104,7 @@ export function sessionToolSummary(message, panel) {
     return `세션 목록 조회${filters ? ` · ${filters}` : ''}${page}`;
   }
   if (name === 'list_work_targets') return args.project ? '프로젝트의 관리 세션 조회' : '프로젝트 및 작업 상태 조회';
-  if (name === 'propose_work') return '관리 세션 작업 요청';
+  if (name === 'propose_work') return '관리 세션 지시 초안 작성';
   if (name === 'get_session') {
     const card = panel?.cards?.find(item => item.key === args.key);
     return `세션 열기: ${card ? sessionEvidenceLabel(card) : `세션 ${String(args.key || '').slice(-6)}`}`;
@@ -151,8 +151,10 @@ function readC1PendingDraft() {
     const request = JSON.parse(sessionStorage.getItem(c1DraftStorageKey));
     if (typeof request?.text === 'string' && request.text.trim()
         && validC1Key(request.request_id)
-        && (request.thread_id === undefined || validC1Key(request.thread_id))
-        && (request.delegate === undefined || request.delegate === true)) return request;
+        && (request.thread_id === undefined || validC1Key(request.thread_id))) {
+      const { thread_id, request_id, text } = request;
+      return { thread_id, request_id, text };
+    }
   } catch { /* Storage may be unavailable. */ }
   return null;
 }
@@ -351,11 +353,10 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
     const previousPendingDraft = pendingDraft.current;
     const prepareMessage = thread => {
       const previous = retry.current;
-      if (previous && previous.text === body.text && !!previous.delegate === !!body.delegate) {
+      if (previous && previous.text === body.text) {
         return { ...previous, thread_id: thread };
       }
-      return { thread_id: thread, request_id: createClientMessageKey(), text: body.text,
-        ...(body.delegate ? { delegate: true } : {}) };
+      return { thread_id: thread, request_id: createClientMessageKey(), text: body.text };
     };
     if (autoStart) {
       // Retain the logical draft while the initial, unkeyed start is in flight.
@@ -598,7 +599,7 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
   const disabled = busy || synchronizing || transitioning || !!state.disabled;
   const canSend = !readOnly && !disabled && (running || state.state === 'idle' || state.state.startsWith('error'))
     && !state.turnInProgress && !!text.trim();
-  const send = (delegate = false) => { if (canSend) action('message', { text, delegate }); };
+  const send = () => { if (canSend) action('message', { text }); };
   const handleKeyDown = event => {
     if (event.isComposing || composing.current || event.keyCode === 229) return;
     if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); send(); }
@@ -711,8 +712,6 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
         placeholder="모든 세션에 대해 물어보세요" onInput=${event => {
           inputGeneration.current++; setText(event.target.value);
         }} />
-      ${state.manager_work && html`<button type="button" class="ghost" disabled=${!canSend}
-        onClick=${() => send(true)} title="요청과 일치하는 관리 세션에 지시를 전달합니다">작업 맡기기</button>`}
       <button type="submit" class="primary" disabled=${!canSend}>
         전송</button>
     </form>

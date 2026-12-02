@@ -147,11 +147,7 @@ function createManagerWorkRouter({ work, hub, postBodyGate }) {
           ))
       )
         throw error('target_not_listed', 409);
-      let row = await work.propose(turn, req.body, req.checkTurn, targets.binding);
-      if (turn.delegate && row.session_id && row.stage === 'proposed') {
-        req.checkTurn();
-        row = (await work.execute(turn.thread_id, row.id, null, req.checkTurn)).work;
-      }
+      const row = await work.propose(turn, req.body, req.checkTurn, targets.binding);
       return {
         id: row.id,
         stage: row.stage,
