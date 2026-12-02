@@ -19,7 +19,7 @@
 - drain 시작 이후 들어온 새 작업 제출·오래 걸리는 조회는 503 `restarting` 을 받고, 화면이 같은 요청 키로 재시도한다(최대 수십 초 지연).
 - commit 시점에 남은 짧은 HTTP 응답은 최대 5s 기다리고, 그래도 남으면 끊길 수 있다(기록만). 클라이언트는 재시도한다.
 - 배포 도구 자체 장애 시 일부 복구는 사람이 한다(§3.4 의 자동 분기 밖).
-- 배포 도구가 새 앱을 held 상태로 남기고 중단되면 작업 요청은 계속 503 `restarting` 을 받는다. `deploy.mjs recover` 가 복구 가능한 분기를 완료하거나 운영자가 held 앱에 `deploy.mjs admit` 을 실행해야 작업을 다시 받는다.
+- 배포 도구가 새 앱을 held 상태로 남기고 중단되면 작업 요청은 계속 503 `restarting` 을 받는다. `deploy.mjs recover` 가 복구 가능한 분기를 완료하거나, 운영자가 기존 intent의 처리를 마친 뒤 held 앱에 `deploy.mjs admit` 을 실행해야 작업을 다시 받는다.
 - 교체 공백이 15s 를 넘을 수 있다(기록·경고).
 
 **유지보수 배포**(migration, SH1 갱신, 첫 전환, 프로필 밖): 짧은 중단 허용(§4).
@@ -80,7 +80,7 @@
 ### 3.1 실행
 - 기본은 스스로를 `systemd-run --user --unit=palantir-deploy-<deployId> --collect --property=Type=exec` 로 재실행(SSH 끊김과 무관), 로그는 journal + `deploy/history.jsonl`. `--foreground` 는 테스트·디버그용.
 - 레이아웃: `~/palantir-console`(fetch 전용 저장소), `~/.local/share/palantir/releases/<fullsha>/`(불변) + `current` symlink, `run/control.sock`, `deploy/lock.sqlite`(EXCLUSIVE), `deploy/intent.json`(drain 전 기록, 파일+디렉터리 fsync), `deploy/history.jsonl`.
-- 운영자의 `deploy.mjs admit` 은 배포 잠금 아래 `current` 와 동일한 SHA를 실행하는 held·ready 앱의 boot를 확인한 뒤 접수를 연다. 후보나 이전 릴리스에 `admit` 을 보내기 전에 항상 intent에 `admitSentFor: {sha, bootId}` 를 기록하고 이전 시도도 보존한다.
+- 운영자의 `deploy.mjs admit` 은 활성 intent가 없는 경우 배포 잠금 아래 `current` 와 동일한 SHA를 실행하는 held·ready 앱의 boot를 확인한 뒤 접수를 연다. 활성 intent가 있으면 phase와 수동 복구 절차를 출력하고 중단한다. 후보나 이전 릴리스에 `admit` 을 보내기 전에 항상 intent에 `admitSentFor: {sha, bootId}` 를 기록하고 이전 시도도 보존한다.
 
 ### 3.2 unit 템플릿 `deploy/systemd/`
 - socket: `ListenStream=<HOST>:<PORT>`, `Accept=no`, `FileDescriptorName=palantir-http`, `FreeBind=yes`, `Backlog=128`, `FlushPending=no`, `TriggerLimitIntervalSec=0`.
@@ -104,12 +104,13 @@
 intent·`readlink(current)`·unit 상태·`control status` 대조:
 - 정기 배포에서 `draining`·`switching`·`committing` 이고 기존 boot가 commit 전이면 symlink 원복 + `cancel`.
 - 후보 SHA의 앱이 accepting이면 현재 릴리스를 유지하고 `accepting_unverified` 로 정리한다.
-- 정기 배포에서 후보 unit이 실패·미기동·재시작 대기 상태이고 후보 admit 송신 또는 접수의 증거가 없으면 이전 코드로 돌아간다. 이전 boot가 held·ready인 것을 확인하고 admit한다.
-- 그 외 조합은 상태를 출력하고 운영자가 판단한다. 정상적인 held 후보의 작업 접수는 `deploy.mjs admit` 으로 연다.
+- 정기 배포에서 후보 unit이 실패·미기동·재시작 대기 상태이고 intent에 어떤 boot에도 admit을 보낸 기록이 없으며 후보 접수가 관측되지 않았으면 이전 코드로 돌아간다. 이전 boot가 held·ready인 것을 확인하고 admit한다.
+- 그 외 조합은 상태를 출력하고 운영자가 판단한다. 수동으로 intent 처리를 마친 뒤 정상적인 held 앱의 작업 접수는 `deploy.mjs admit` 으로 연다.
 
 ## 4. 유지보수 배포 `deploy.mjs maintenance <sha>` + runbook
 설치·스모크 → drain(기한 내 idle 아니면 중단 여부를 운영자가 결정) → `systemctl --user stop palantir-console.socket palantir-console.service` 후 둘 다 inactive 확인 → 도구가 §2.2 잠금 획득 → SQLite 온라인 백업 → `integrity_check` → 후보 migration → 잠금 해제 → current 교체 → socket·service start → held·ready → admit.
 - 복원은 두 unit이 정지되어 inactive이고 백업 이후 기동한 후보 또는 이전 boot에 `admit` 을 보낸 기록이 없을 때만 한다. 잠금 아래 현 DB 와 `-wal`/`-shm` 을 옆으로 보존 → 백업을 같은 파일시스템 임시 파일로 복사·검증·fsync → rename → dir fsync. 백업 이후 받은 작업은 복원하면 유실된다.
+- 이전 릴리스는 DB 복원 완료 또는 후보 migration 미시작을 intent에 기록한 뒤에만 admit한다. DB 결정을 자동으로 내릴 수 없으면 접수를 열지 않고 수동 복구를 안내한다.
 - SH1 갱신: 새 세션 시작 차단 → 활성 세션·대기 명령 0 → SH1 unit restart → 세대 확인.
 - 첫 전환: 활성 C1·Codex·SH1 0 → 구 서비스 stop → runtime 이관 → unit 설치 → `Linger=yes`·두 unit cgroup 확인 → start → admit. 구 unit 복원 절차 포함.
 

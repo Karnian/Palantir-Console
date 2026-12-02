@@ -33,14 +33,23 @@ export function safeError(error) {
   return error instanceof DeployError ? error.message : 'unexpected_deploy_error';
 }
 
+export function deployPaths(home = homedir()) {
+  const root = path.join(home, '.local/share/palantir');
+  const deployDir = path.join(root, 'deploy');
+  return { root, deployDir, repo: path.join(home, 'palantir-console'),
+    releases: path.join(root, 'releases'), current: path.join(root, 'current'),
+    lock: path.join(deployDir, 'lock.sqlite'), intent: path.join(deployDir, 'intent.json'),
+    history: path.join(deployDir, 'history.jsonl') };
+}
+
 export function readSettings({ home = homedir(), envFile = process.env.PALANTIR_DEPLOY_ENV_FILE
   || path.join(home, '.config/palantir/server.env'), overrides = {} } = {}) {
   envFile = path.resolve(envFile);
   let env;
   try { env = parseEnv(fs.readFileSync(envFile, 'utf8')); }
   catch { fail('environment_file_unreadable'); }
-  const root = path.join(home, '.local/share/palantir');
-  const deployDir = path.join(root, 'deploy');
+  const paths = deployPaths(home);
+  const { root } = paths;
   const host = overrides.host ?? env.HOST;
   const port = Number(overrides.port ?? env.PORT ?? 4177);
   const family = typeof host === 'string' ? isIP(host) : 0;
@@ -65,10 +74,7 @@ export function readSettings({ home = homedir(), envFile = process.env.PALANTIR_
     || (env.PALANTIR_SESSION_HOST_RUNTIME_DIR !== undefined && env.PALANTIR_SESSION_HOST_RUNTIME_DIR !== shRuntime)) {
     fail('conflicting_unit_environment');
   }
-  return { home, envFile, env, root, deployDir, host, port, listen, controlSocket, shRuntime, shUnit, node, db,
-    repo: path.join(home, 'palantir-console'), releases: path.join(root, 'releases'), current: path.join(root, 'current'),
-    lock: path.join(deployDir, 'lock.sqlite'), intent: path.join(deployDir, 'intent.json'),
-    history: path.join(deployDir, 'history.jsonl') };
+  return { home, envFile, env, host, port, listen, controlSocket, shRuntime, shUnit, node, db, ...paths };
 }
 
 export function syncDirectory(dir) {

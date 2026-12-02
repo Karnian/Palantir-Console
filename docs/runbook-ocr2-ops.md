@@ -66,7 +66,7 @@ drain은 접수된 C1 턴, 매니저 위임 제출·조회, Codex 턴, SH1 명�
 - commit 시 남은 짧은 HTTP 응답은 최대 5초 기다린다. 그 뒤에도 남으면 연결이 끊길 수 있고 클라이언트가 재시도한다.
 - 리스너는 교체 중 연결을 대기열에 받는다. 교체 공백 목표는 15초 이내이며 초과할 수 있다. `history.jsonl`에 공백(ms), 끊긴 응답 수, Linux `ListenOverflows` 증감을 남긴다.
 - 도구가 중간에 종료되면 `status`로 현재 릴리스·unit·제어 상태·intent를 확인한 뒤 `recover`를 실행한다. `manual_recovery_required`면 [중단된 배포 수동 복구](#중단된-배포-수동-복구)를 따른다.
-- 새 앱이 held에 남으면 복구에서 접수를 열거나 운영자가 `admit`을 실행할 때까지 새 작업에는 503 `restarting`을 응답한다.
+- 새 앱이 held에 남으면 자동 복구가 접수를 열거나, 운영자가 남은 intent를 마무리한 뒤 `admit`을 실행할 때까지 새 작업에 503 `restarting`을 응답한다.
 
 ```sh
 "$node" "$tool" status
@@ -94,7 +94,7 @@ read -r SHA
 
 설치·스모크 후 작업을 drain한다. 도구는 unit의 `EnvironmentFile`, 파일의 `PALANTIR_DB`, 실행 중인 앱의 관리 소켓이 보고하는 DB 경로가 일치해야 진행한다. 기한에 걸리면 배포가 취소된다. 운영자가 기존 작업을 더 기다릴지, 작업별 절차로 중단할지 결정한 뒤 다시 실행한다. 소켓과 앱 서비스를 둘 다 중지하고 inactive를 확인한 뒤 DB owner lock을 잡는다. SQLite 온라인 백업과 `integrity_check`를 거쳐 후보 migration을 적용하고, 새 앱을 검증한 뒤 작업 접수를 연다. 백업은 `deploy/maintenance-<deployId>.sqlite`에 남는다.
 
-자동 DB 복원은 같은 유지보수 실행에서 배포 잠금을 계속 보유한 채 후보 앱을 시작하기 전에 migration이 실패했을 때만 한다. 중단된 유지보수는 [수동 복구](#중단된-배포-수동-복구)에서 처리한다.
+자동 DB 복원은 같은 유지보수 실행에서 배포 잠금을 계속 보유한 채 후보 앱을 시작하기 전에 migration이 실패했을 때만 한다. 도구는 DB 복원이 끝났거나 후보 migration이 시작되지 않았음을 intent에 기록한 뒤에만 이전 릴리스의 접수를 연다. 이 판단을 내릴 수 없으면 접수를 열지 않고 [수동 복구](#중단된-배포-수동-복구)를 안내한다.
 
 SH1 갱신은 같은 유지보수 창에서 따로 한다. 새 관리형 세션 시작을 막고 활성 세션·대기 명령이 모두 0인지 확인한다. 새 고정 checkout을 설치하고 SH1 unit의 `ExecStart` 경로를 갱신한 뒤 다음 순서로 확인한다. 마지막 명령은 실제 handshake 세대와 고정 checkout의 기대 세대를 비교한다.
 
@@ -123,7 +123,7 @@ JS
 
 ### 중단된 배포 수동 복구
 
-`recover`가 자동으로 처리하는 경우는 세 가지다. 정기 배포에서 기존 boot가 commit 전이면 drain을 취소한다. 후보가 accepting이면 boot ID와 관계없이 후보를 유지하고 `accepting_unverified`를 기록한다. 정기 배포에서 후보 unit이 실패·미기동·재시작 대기 상태이고 후보에 대한 admit 송신이나 접수 기록이 없으면 이전 코드로 돌아가 held 상태를 확인한 뒤 admit한다. 유지보수 중단에서 후보의 accepting을 확인한 경우에는 기록만 정리한다.
+`recover`가 자동으로 처리하는 경우는 세 가지다. 정기 배포에서 기존 boot가 commit 전이면 drain을 취소한다. 후보가 accepting이면 boot ID와 관계없이 후보를 유지하고 `accepting_unverified`를 기록한다. 정기 배포에서 후보 unit이 실패·미기동·재시작 대기 상태이고 이 intent에서 어떤 boot에도 admit을 보낸 기록이 없으며 후보의 접수가 관측되지 않았으면 이전 코드로 돌아가 held 상태를 확인한 뒤 admit한다. 유지보수 중단에서 후보의 accepting을 확인한 경우에는 기록만 정리한다.
 
 그 밖의 경우 `recover`가 출력한 intent, `current` 링크, 두 unit의 `ActiveState`·`SubState`·`Job`, 관리 소켓 상태와 공개 health를 확인한다. 서비스가 응답하지 않으면 health 연결이 앱을 새로 기동시킬 수 있어 출력을 생략한다. 아래 `deploy_id`에는 intent의 `deployId`를 입력한다.
 
@@ -142,7 +142,7 @@ fi
 
 정기 배포는 DB를 보존한다. 기존 boot가 committed이면 배포 기록의 승인 SHA와 `current`를 대조하고 어느 릴리스를 띄울지 결정한다. 기존 요청이 마무리된 것을 확인했고 `current`가 운영자가 선택한 릴리스를 가리키면 `systemctl --user restart palantir-console.service`로 기동한다. 이미 accepting이거나 기존 요청의 처리 여부가 불분명하면 재기동 전에 journal을 확인한다. 후보가 정상적으로 accepting이면 다시 `recover`를 실행해 intent를 정리한다.
 
-held 앱의 작업 접수를 열기로 결정했다면 아래 명령을 실행한다. 도구는 배포 잠금 아래 `current`와 동일한 SHA, held·ready, 공개 health와 일치하는 boot ID를 확인한다. `admit`을 보내기 전에 intent의 `admitSentFor`에 SHA와 boot ID를 기록한다.
+held 앱에 대해 운영자가 `admit`을 실행하려면 활성 intent가 없어야 한다. `admit_pending_intent`가 나오면 출력된 phase를 확인하고 아래 절차로 배포를 마무리하거나 중단 기록을 보관한다. 도구는 배포 잠금 아래 `current`와 동일한 SHA, held·ready, 공개 health와 일치하는 boot ID를 확인한다. `admit`을 보내기 전에 별도 intent의 `admitSentFor`에 SHA와 boot ID를 기록한다.
 
 ```bash
 set -euo pipefail
@@ -231,35 +231,32 @@ try {
   }
   syncDirectory(settings.root);
   restoreBeforeAdmit(settings.db, backup, deployId, { expectedChecksum: intent.backupSha256 });
-  if (target) {
-    atomicWrite(settings.intent, JSON.stringify({ ...intent, phase: 'maintenance_rolling_back',
-      rollbackStep: 'db_restored' }) + '\n');
-    console.log(settings.intent);
-  } else {
-    fs.linkSync(settings.intent, archive);
-    syncDirectory(settings.deployDir);
-    fs.unlinkSync(settings.intent);
-    syncDirectory(settings.deployDir);
-    console.log(archive);
-  }
+  atomicWrite(settings.intent, JSON.stringify({ ...intent, phase: 'maintenance_rolling_back',
+    rollbackStep: 'db_restored', dbRollbackDecision: 'restored' }) + '\n');
+  fs.linkSync(settings.intent, archive);
+  syncDirectory(settings.deployDir);
+  fs.unlinkSync(settings.intent);
+  syncDirectory(settings.deployDir);
+  console.log(archive);
 } finally { unlock(); }
 JS
 ```
 
-복원에 성공하면 두 unit은 중지 상태로 남는다. 이전 socket 릴리스를 복구하는 경우에는 `current`가 이전 SHA를 가리키는지 확인한 뒤 `systemctl --user start palantir-console.socket palantir-console.service`를 실행한다. 이전 앱의 SHA·boot ID·ready를 확인하고 `"$node" "$tool" admit`으로 작업 접수를 연다. 유지보수 intent는 이전 앱에 대한 송신 기록을 남길 때까지 보존한다. 첫 전환에서는 intent 사본 경로가 출력되며, 구 direct unit은 아래 복원 절차를 따른다.
+복원이 끝나면 두 unit은 중지 상태로 남고 완료된 intent의 사본 경로가 출력된다. 이전 socket 릴리스를 복구하는 경우에는 `current`가 이전 SHA를 가리키는지 확인한 뒤 `systemctl --user start palantir-console.socket palantir-console.service`를 실행한다. 이전 앱의 SHA·boot ID·ready와 활성 intent가 사라졌음을 확인하고 `"$node" "$tool" admit`으로 작업 접수를 연다. 첫 전환의 구 direct unit은 아래 복원 절차를 따른다.
 
-**정기 배포에서 이전 릴리스를 수동 복구한 뒤 intent 보관.** 이전 앱이 정상적으로 accepting이 된 뒤 아래 명령으로 사본을 남긴다. 이 명령은 서비스와 DB를 건드리지 않는다.
+**수동으로 배포를 마무리하거나 중단한 뒤 intent 보관.** `current`가 운영자가 선택한 릴리스를 가리키고 그 앱이 held·ready 또는 accepting·ready인 경우에 사용한다. 정기 배포 또는 중단된 단독 admit은 `FINISH`를 입력한다. 유지보수에서 후보와 이미 적용한 DB를 유지하려면 `KEEP_MIGRATED_DB`를 입력한다. 이전 릴리스에서는 복원이 완료된 `dbRollbackDecision=restored`를 확인한 경우에만 `RESTORED`를 사용한다. 후보 migration이 시작되지 않은 것이 확인된 경우에만 `NO_MIGRATION`을 사용한다. 판단 근거가 부족하면 intent를 보관 처리하지 말고 위 DB 복원 또는 추가 점검을 진행한다. 이 명령은 서비스와 DB를 건드리지 않는다. 사본을 남긴 뒤 held 앱에만 위 단독 `admit`을 사용한다.
 
 ```bash
 set -euo pipefail
 node="$HOME/.local/opt/node/v22.23.4/bin/node"
 tool="$HOME/.local/share/palantir/deploy/tooling/scripts/deploy/deploy.mjs"
 read -r deploy_id
-"$node" --input-type=module - "$tool" "$deploy_id" <<'JS'
+read -r decision
+"$node" --input-type=module - "$tool" "$deploy_id" "$decision" <<'JS'
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-const [tool, deployId] = process.argv.slice(2);
+const [tool, deployId, decision] = process.argv.slice(2);
 const load = name => import(pathToFileURL(path.join(path.dirname(tool), name)));
 const { readSettings, syncDirectory, SHA } = await load('common.mjs');
 const { acquireLock } = await load('database.mjs');
@@ -269,15 +266,27 @@ const settings = readSettings();
 const unlock = acquireLock(settings.lock, 'deploy_locked');
 try {
   const intent = JSON.parse(fs.readFileSync(settings.intent, 'utf8'));
-  if (intent.deployId !== deployId || (intent.mode ?? 'deploy') !== 'deploy' || !SHA.test(intent.from)
-    || path.resolve(settings.root, fs.readlinkSync(settings.current)) !== path.join(settings.releases, intent.from)) {
-    throw new Error('previous_release_unverified');
+  const current = path.resolve(settings.root, fs.readlinkSync(settings.current));
+  const sha = path.basename(current);
+  if (intent.deployId !== deployId || !SHA.test(sha) || path.dirname(current) !== settings.releases
+    || ![intent.from, intent.to].includes(sha)) throw new Error('selected_release_unverified');
+  const mode = intent.mode ?? 'deploy';
+  if (mode === 'maintenance') {
+    const keep = decision === 'KEEP_MIGRATED_DB' && sha === intent.to && intent.phase === 'maintenance_starting'
+      && /^[a-f0-9]{64}$/.test(intent.backupSha256 ?? '');
+    const restored = decision === 'RESTORED' && sha === intent.from && intent.dbRollbackDecision === 'restored';
+    const noMigration = decision === 'NO_MIGRATION' && sha === intent.from
+      && (intent.dbRollbackDecision === 'migration_not_started'
+        || (['draining', 'maintenance_stopping'].includes(intent.phase) && !intent.backupSha256));
+    if (!keep && !restored && !noMigration) throw new Error('maintenance_db_decision_unverified');
+  } else if (!['deploy', 'admit'].includes(mode) || decision !== 'FINISH') {
+    throw new Error('finish_decision_required');
   }
   const control = await createControlClient(settings.controlSocket)('status');
   const health = await healthProbe(settings);
-  if (!control.ready || control.state !== 'accepting' || control.gitShaFull !== intent.from
-    || !health.ready || health.control !== 'accepting' || health.listenMode !== 'socket'
-    || health.bootId !== control.bootId || health.gitShaFull !== intent.from) throw new Error('previous_boot_unverified');
+  if (!control.ready || !['held', 'accepting'].includes(control.state) || control.gitShaFull !== sha
+    || !health.ready || health.control !== control.state || health.listenMode !== 'socket'
+    || health.bootId !== control.bootId || health.gitShaFull !== sha) throw new Error('selected_boot_unverified');
   const archive = path.join(settings.deployDir, `intent-manual-${deployId}.json`);
   fs.linkSync(settings.intent, archive);
   syncDirectory(settings.deployDir);

@@ -6,7 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
-  atomicWrite, DeployError, fail, readSettings, removeDurably, runCommand, safeError,
+  atomicWrite, DeployError, deployPaths, fail, readSettings, removeDurably, runCommand, safeError,
   SERVICE, SHA, SOCKET, syncDirectory,
 } from './common.mjs';
 import {
@@ -28,14 +28,29 @@ const unavailableUnit = unit => (['inactive', 'failed'].includes(unit.active) &&
   || restartLoop(unit);
 const cancelPhases = new Set(['draining', 'switching', 'committing']);
 const rollbackPhases = new Set(['restarting', 'rolling_back']);
+const manualRunbook = 'docs/runbook-ocr2-ops.md#중단된-배포-수동-복구';
 
 const validAdmitTarget = item => SHA.test(item?.sha ?? '') && typeof item.bootId === 'string' && item.bootId.length > 0;
 const previousAdmits = intent => intent.previousAdmitSentFor ?? [];
 
-function admitWasSent(intent, sha) {
+function admitWasSent(intent) {
   // Older intents have no SHA for the attempted admission, so the target is unknown.
   if (Object.hasOwn(intent, 'admitBootId')) return true;
-  return [intent.admitSentFor, ...previousAdmits(intent)].some(item => item && (sha === undefined || item.sha === sha));
+  return Boolean(intent.admitSentFor) || previousAdmits(intent).length > 0;
+}
+
+function refusePendingAdmission(file, print) {
+  let phase = 'unknown';
+  try {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) return;
+    if (stat.isFile()) {
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'))?.phase;
+      if (typeof saved === 'string' && /^[a-z][a-z0-9_-]{0,79}$/.test(saved)) phase = saved;
+    }
+  } catch { /* An unreadable intent must also block admission. */ }
+  print(JSON.stringify({ phase, runbook: manualRunbook, next: 'Finish or abandon the pending deployment first.' }));
+  fail('admit_pending_intent');
 }
 
 function readIntent(settings) {
@@ -181,6 +196,7 @@ class Deployment {
       listenOverflowsDelta, finishedAt: new Date(this.now()).toISOString(),
       ...(intent.admitSentFor ? { admitSentFor: intent.admitSentFor } : {}),
       ...(previousAdmits(intent).length ? { previousAdmitSentFor: previousAdmits(intent) } : {}),
+      ...(intent.dbRollbackDecision ? { dbRollbackDecision: intent.dbRollbackDecision } : {}),
       ...(intent.mode === 'maintenance' && fs.existsSync(this.backupPath(intent)) ? { backup: this.backupPath(intent) } : {}),
     };
     const entries = this.history();
@@ -215,16 +231,15 @@ class Deployment {
   }
 
   printManualSteps(intent) {
-    const sections = 'docs/runbook-ocr2-ops.md#중단된-배포-수동-복구';
     const deployUnit = idPattern.test(intent.deployId ?? '') ? `-u palantir-deploy-${intent.deployId} ` : '';
     this.print(`journalctl --user ${deployUnit}-u ${SERVICE} -u ${SOCKET} --no-pager`);
     this.print(`systemctl --user show --all -p ActiveState,SubState,Job ${SOCKET} ${SERVICE}`);
     this.print('deploy_root="$HOME/.local/share/palantir/deploy"');
     this.print('cat "$deploy_root/intent.json"');
     this.print('if [ -f "$deploy_root/history.jsonl" ]; then tail -n 20 "$deploy_root/history.jsonl"; fi');
-    this.print(`Compare intent.json and history.jsonl with the journal before choosing a release. Follow ${sections}.`);
+    this.print(`Compare intent.json and history.jsonl with the journal before choosing a release. Follow ${manualRunbook}.`);
     if (intent.mode === 'maintenance') {
-      this.print(`For DB restore, verify that no admit was sent to a boot started after the backup. Then run the locked restore block in ${sections}.`);
+      this.print(`For DB restore, verify that no admit was sent to a boot started after the backup. Then run the locked restore block in ${manualRunbook}.`);
     }
   }
 
@@ -356,24 +371,22 @@ class Deployment {
     return this.finish(intent, result);
   }
 
-  async operatorAdmit(pending, deployId) {
+  async operatorAdmit(deployId) {
     const sha = currentRelease(this.settings);
     const status = await this.status();
     if (!sha || status.gitShaFull !== sha) fail('admit_current_mismatch');
     if (status.state !== 'held' || !status.ready) fail('admit_not_held_ready');
-    if (pending && sha !== pending.to && sha !== pending.from) fail('admit_intent_mismatch');
-    if (!this.dbAgrees(status) || (pending?.dbPath && pending.dbPath !== this.settings.db)) fail('db_path_unverified');
+    if (!this.dbAgrees(status)) fail('db_path_unverified');
     if (!await this.confirmedHealth(status, 'held', 1500)) fail('admit_health_unverified');
     const latest = await this.status();
     if (currentRelease(this.settings) !== sha || latest.bootId !== status.bootId || latest.gitShaFull !== sha
       || latest.state !== 'held' || !latest.ready || !this.dbAgrees(latest)) fail('admit_boot_changed');
 
-    const intent = pending ?? {
+    const intent = {
       phase: 'admitting', mode: 'admit', deployId, from: sha, to: sha, oldBootId: null,
       dbPath: this.settings.db, overflowBefore: this.overflows(),
     };
-    const result = !pending || pending.mode === 'admit' ? 'admitted' : sha === pending.to ? 'deployed' : 'rolled_back';
-    return this.admit(intent, latest, result);
+    return this.admit(intent, latest, 'admitted');
   }
 
   alreadyAccepting(intent, result) {
@@ -413,7 +426,7 @@ class Deployment {
     if (beforeRestart && this.isOld(intent, status) && status.state === 'committed'
       && status.deployId === intent.deployId) return { status };
     if (this.heldCandidate(intent, status)) return { status };
-    if (!status && unavailableUnit(unit) && !admitWasSent(intent, intent.to) && !intent.acceptingObserved) return { status };
+    if (!status && unavailableUnit(unit) && !admitWasSent(intent) && !intent.acceptingObserved) return { status };
     this.manual(intent, status, unit);
   }
 
@@ -450,6 +463,9 @@ class Deployment {
   }
 
   async verifyRollback(intent, { recovery = false } = {}) {
+    if (intent.mode === 'maintenance' && !['restored', 'migration_not_started'].includes(intent.dbRollbackDecision)) {
+      this.manual(intent);
+    }
     const old = await this.waitCandidate(intent, intent.from);
     if (old.held) return this.admit(intent, old.status, 'rolled_back', { recovery });
     if (recovery) return this.reportManualRecovery(intent);
@@ -533,14 +549,23 @@ class Deployment {
         return this.cancel(intent, latest, 'drain_cancelled');
       }
     }
-    await this.stop();
+    try { await this.stop(); }
+    catch (error) {
+      this.print(safeError(error));
+      this.manual(intent);
+    }
     try {
       await backupAndMigrate({ file: this.settings.db, backupPath: this.backupPath(intent),
         release: this.release(intent.to),
         onBackup: backupSha256 => this.mark(intent, 'maintenance_migrating', { closedAt: this.now(), backupSha256 }) });
     } catch (error) {
       if (intent.phase === 'maintenance_migrating') return this.restoreMaintenance(intent);
-      throw error;
+      this.print(safeError(error));
+      if (intent.phase === 'maintenance_stopping') {
+        // backupAndMigrate calls onBackup before opening the candidate migrator.
+        return this.resumeMaintenanceRollback(intent, 'migration_not_started');
+      }
+      this.manual(intent);
     }
     this.mark(intent, 'maintenance_starting');
     switchRelease(this.settings, intent.to);
@@ -590,7 +615,7 @@ class Deployment {
     }
     this.mark(intent, 'maintenance_rolling_back', { rollbackStep: 'current_reverted' });
     if (current !== intent.from) switchRelease(this.settings, intent.from);
-    this.mark(intent, 'maintenance_rolling_back', { rollbackStep: 'db_restored' });
+    this.mark(intent, 'maintenance_rolling_back', { rollbackStep: 'restoring_database' });
     try {
       if (!/^[a-f0-9]{64}$/.test(intent.backupSha256 ?? '')) fail('maintenance_backup_checksum_unavailable');
       restoreBeforeAdmit(this.settings.db, this.backupPath(intent), intent.deployId, { expectedChecksum: intent.backupSha256 });
@@ -598,10 +623,15 @@ class Deployment {
       this.print(safeError(error));
       this.manual(intent);
     }
-    return this.resumeRestoredRelease(intent);
+    return this.resumeMaintenanceRollback(intent, 'restored');
   }
 
-  async resumeRestoredRelease(intent) {
+  async resumeMaintenanceRollback(intent, dbRollbackDecision) {
+    const status = await this.availableStatus();
+    if (status || !await this.stopped() || currentRelease(this.settings) !== intent.from
+      || !this.dbAgrees({ dbPath: intent.dbPath })) this.manual(intent, status);
+    this.mark(intent, 'maintenance_rolling_back', { dbRollbackDecision,
+      rollbackStep: dbRollbackDecision === 'restored' ? 'db_restored' : 'migration_not_started' });
     if (intent.from === null) return this.finish(intent, 'first_cutover_rolled_back');
     this.mark(intent, 'maintenance_rolling_back', { rollbackStep: 'starting_previous' });
     await this.start();
@@ -660,10 +690,12 @@ class Deployment {
         }
         action = 'cancel';
       } else if (rollbackPhases.has(intent.phase) && current === intent.to && !status
-        && !admitWasSent(intent, intent.to) && !intent.acceptingObserved) {
+        && !admitWasSent(intent) && !intent.acceptingObserved) {
         try {
           if (this.history().some(entry => entry.deployId === intent.deployId
-            && ['deployed', 'accepting_unverified'].includes(entry.result))) return this.reportManualRecovery(intent);
+            && (admitWasSent(entry) || ['deployed', 'accepting_unverified'].includes(entry.result)))) {
+            return this.reportManualRecovery(intent);
+          }
           if (!fs.statSync(this.release(intent.from), { throwIfNoEntry: false })?.isDirectory()) {
             return this.reportManualRecovery(intent);
           }
@@ -753,9 +785,10 @@ function parseCommand(argv) {
 
 export async function deployCli(argv, deps = {}) {
   const { command, sha, values, mutating } = parseCommand(argv);
+  const print = deps.print ?? console.log;
+  if (command === 'admit') refusePendingAdmission((deps.settings ?? deployPaths()).intent, print);
   const settings = deps.settings ?? readSettings();
   const run = deps.run ?? runCommand;
-  const print = deps.print ?? console.log;
   const deployId = deps.deployId ?? process.env.PALANTIR_DEPLOY_ID ?? randomUUID();
   if (!idPattern.test(deployId)) fail('invalid_deploy_id');
   const commandEnv = {
@@ -789,12 +822,21 @@ export async function deployCli(argv, deps = {}) {
   let unlock;
   if (!dryRun || fs.existsSync(settings.lock)) {
     if (!dryRun) fs.mkdirSync(settings.deployDir, { recursive: true, mode: 0o700 });
-    unlock = acquireLock(settings.lock, 'deploy_locked');
+    try { unlock = acquireLock(settings.lock, 'deploy_locked'); }
+    catch (error) {
+      if (command === 'admit') refusePendingAdmission(settings.intent, print);
+      throw error;
+    }
     // SQLite owns the only descriptor for this inode while locked.
     if (!dryRun) syncDirectory(settings.deployDir);
   }
   try {
     if (command === 'recover') return await ctx.recoverStored();
+    if (command === 'admit') {
+      refusePendingAdmission(settings.intent, print);
+      await ctx.verifyUnitEnvironment();
+      return await ctx.operatorAdmit(deployId);
+    }
     const pending = readIntent(settings);
     if (pending && dryRun) {
       const result = { result: 'recovery_required', phase: pending.phase, deployId: pending.deployId };
@@ -802,10 +844,6 @@ export async function deployCli(argv, deps = {}) {
       return result;
     }
     if (command === 'gc') return await ctx.gc(pending);
-    if (command === 'admit') {
-      await ctx.verifyUnitEnvironment();
-      return await ctx.operatorAdmit(pending, deployId);
-    }
     if (mutating) await ctx.verifyUnitEnvironment();
     if (pending) await ctx.recover(pending);
 
