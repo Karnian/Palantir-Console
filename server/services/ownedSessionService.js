@@ -10,6 +10,22 @@ const MAX_BODY_BYTES = 512 * 1024;
 const KINDS = new Set(['start', 'prompt', 'tool_decision', 'question_answer', 'interrupt', 'stop', 'resume', 'close', 'handoff', 'delete']);
 const DELIVERY_KINDS = new Set(['prompt', 'tool_decision', 'question_answer', 'interrupt']);
 const failure = (code, status = 400) => Object.assign(new Error(code), { code, status });
+function resolveSessionHostRuntimeDir(fallback = path.resolve(process.cwd(), 'runtime', 'session-host')) {
+  const configured = process.env.PALANTIR_SESSION_HOST_RUNTIME_DIR ?? fallback;
+  if (typeof configured !== 'string' || !path.isAbsolute(configured) || /\p{Cc}/u.test(configured) ||
+      path.normalize(configured) !== configured || configured.split(path.sep).includes('..') ||
+      (configured.endsWith(path.sep) && configured !== path.parse(configured).root)) {
+    throw failure('invalid_session_host_runtime_dir');
+  }
+  try {
+    const canonical = fs.realpathSync(configured);
+    if (!fs.statSync(canonical).isDirectory() || /\p{Cc}/u.test(canonical)) throw failure('invalid_session_host_runtime_dir');
+    return canonical;
+  } catch (error) {
+    if (error.code === 'ENOENT') return configured;
+    throw failure('invalid_session_host_runtime_dir');
+  }
+}
 function validateKey(key) {
   if (typeof key !== 'string' || key.length > 256 || !/^rk_\d{1,16}_[a-fA-F0-9]{16,}$/.test(key)) throw failure('invalid_request_key');
   return key;
@@ -71,7 +87,7 @@ function statusOnly(value) {
   }
   return result;
 }
-function createOwnedSessionService({ runtimeDir = path.resolve(process.cwd(), 'runtime', 'session-host'),
+function createOwnedSessionService({ runtimeDir = resolveSessionHostRuntimeDir(),
   createClient = launcher.createClient, ensureHost = launcher.ensureHost, diagnose = () => lockStatus(runtimeDir),
   timers = globalThis, pollMs = POLL_MS, clock = Date.now } = {}) {
   const client = createClient({ runtimeDir, onDisconnect: disconnected });
@@ -186,6 +202,11 @@ function createOwnedSessionService({ runtimeDir = path.resolve(process.cwd(), 'r
           ['deleting', 'deleted'].includes(event.json.state)) purgeSession(event.session_id || event.json.id);
     }
   }
+  function runningStatus() {
+    const generation = client.hostProtocolGeneration;
+    return { host: 'running', host_boot_id: bootId,
+      ...(generation !== undefined ? { host_protocol_generation: generation } : {}) };
+  }
   async function read(key, operation) {
     try {
       await readable();
@@ -193,7 +214,7 @@ function createOwnedSessionService({ runtimeDir = path.resolve(process.cwd(), 'r
       observe(result);
       const sessionId = result.state?.session?.id || result.result?.session_id;
       if (!deletedSessions.has(sessionId)) cache.set(key, { as_of: clock(), value: statusOnly(result), sessionId });
-      return { host: 'running', host_boot_id: bootId, ...result };
+      return { ...runningStatus(), ...result };
     } catch (error) {
       if (error.code === 'snapshot_too_large' || error.message === 'snapshot_too_large') throw failure('snapshot_too_large', 413);
       return unavailable(key, error);
@@ -292,7 +313,7 @@ function createOwnedSessionService({ runtimeDir = path.resolve(process.cwd(), 'r
   }
   return {
     async reconnect() {
-      try { await writable(true, true); return { host: 'running', host_boot_id: bootId }; }
+      try { await writable(true, true); return runningStatus(); }
       catch (error) { return unavailable('list', error); }
     },
     list: cwd => cwd === undefined ? read('list', host => host.list()) :
@@ -303,7 +324,7 @@ function createOwnedSessionService({ runtimeDir = path.resolve(process.cwd(), 'r
       try {
         await readable();
         const result = await client.chunk(sessionId, source, ref, offset);
-        return { host: 'running', host_boot_id: bootId, ...result };
+        return { ...runningStatus(), ...result };
       } catch (error) {
         if (['invalid_chunk', 'invalid_offset'].includes(error.code || error.message)) throw failure(error.code || error.message);
         return unavailable('chunk', error);
@@ -349,4 +370,5 @@ function createOwnedSessionService({ runtimeDir = path.resolve(process.cwd(), 'r
     }
   };
 }
-module.exports = { createOwnedSessionService, validateKey, validateCwd, lockStatus, validateIncarnation, POLL_MS, MAX_BODY_BYTES };
+module.exports = { createOwnedSessionService, resolveSessionHostRuntimeDir, validateKey, validateCwd, lockStatus,
+  validateIncarnation, POLL_MS, MAX_BODY_BYTES };

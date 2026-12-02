@@ -1,0 +1,12 @@
+[Unit]
+Description=Palantir SH1 session host
+
+[Service]
+ExecStart=/usr/bin/env -i HOME=@HOME@ PATH=@PATH@ LANG=C.UTF-8 USER=@USER@ TMPDIR=@TMPDIR@ @NODE@ @SH1_ROOT@/server/sessionHost/main.js --runtime-dir @RUNTIME_DIR@ --no-idle-exit
+KillMode=mixed
+TimeoutStopSec=60
+Restart=on-failure
+UMask=0077
+
+[Install]
+WantedBy=default.target

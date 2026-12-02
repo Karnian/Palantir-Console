@@ -2,7 +2,7 @@
 'use strict';
 const path = require('node:path');
 const { managerHostCall } = require('../server/services/managerWorkHost');
-const { createOwnedSessionService } = require('../server/services/ownedSessionService');
+const { createOwnedSessionService, resolveSessionHostRuntimeDir } = require('../server/services/ownedSessionService');
 async function main() {
   const chunks = [];
   let size = 0;
@@ -11,7 +11,9 @@ async function main() {
     if (size > 65536) throw new Error('invalid_request');
     chunks.push(chunk);
   }
-  const service = createOwnedSessionService({ runtimeDir: path.join(__dirname, '../runtime/session-host') });
+  const service = createOwnedSessionService({
+    runtimeDir: resolveSessionHostRuntimeDir(path.join(__dirname, '../runtime/session-host')),
+  });
   try {
     return await managerHostCall(service, JSON.parse(Buffer.concat(chunks).toString('utf8')));
   } finally {

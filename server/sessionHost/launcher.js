@@ -2,8 +2,10 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const net = require('node:net');
-const { spawn } = require('node:child_process');
+const { spawn, execFile } = require('node:child_process');
 const { isClaudeOAuthTokenValue } = require('../services/authResolver');
+const { assertSpawnAllowed } = require('../utils/spawnGuard');
+const { PROTOCOL_GENERATION: EXPECTED_PROTOCOL_GENERATION } = require('./protocol');
 function hostEnvironment(source = process.env) {
   return Object.fromEntries(Object.entries(source).filter(([key, value]) =>
     !key.startsWith('PALANTIR_') && key !== 'CLAUDE_CODE_OAUTH_TOKEN' &&
@@ -12,6 +14,7 @@ function hostEnvironment(source = process.env) {
 function createClient({ runtimeDir, timeoutMs = 2000, onDisconnect = () => {} }) {
   let socket;
   let bootId;
+  let protocolGeneration;
   let bootChanged = false;
   let connected = false;
   let nextId = 0;
@@ -97,6 +100,7 @@ function createClient({ runtimeDir, timeoutMs = 2000, onDisconnect = () => {} })
               greeted = true;
               bootChanged = bootId !== undefined && bootId !== message.host_boot_id;
               bootId = message.host_boot_id;
+              protocolGeneration = Number.isInteger(message.protocol_generation) ? message.protocol_generation : undefined;
               connected = true;
               clearTimeout(timer);
               resolve();
@@ -147,6 +151,7 @@ function createClient({ runtimeDir, timeoutMs = 2000, onDisconnect = () => {} })
   const api = {
     connect,
     get hostBootId() { return bootId; },
+    get hostProtocolGeneration() { return protocolGeneration; },
     get hostBootChanged() { return bootChanged; },
     submit: value => request('submit', { request: value }),
     lookup: request_key => request('lookup', { request_key }),
@@ -199,9 +204,14 @@ function inspectHostRuntime(runtimeDir, create = false) {
   }
   return { runtimeDir: canonical, history };
 }
-async function ensureHost({ runtimeDir, entry = path.join(__dirname, 'main.js'), timeoutMs = 5000 }) {
+async function ensureHost({ runtimeDir, entry = path.join(__dirname, 'main.js'), timeoutMs = 5000,
+  execFile: run = execFile, spawn: launch = spawn, assertSpawnAllowed: guard = assertSpawnAllowed }) {
   if (process.env.PALANTIR_LEGACY_CLAUDE_CREDENTIAL_ACCESS === '1') {
     throw Object.assign(new Error('legacy_credential_mode'), { code: 'legacy_credential_mode' });
+  }
+  const unit = process.env.PALANTIR_SESSION_HOST_UNIT;
+  if (unit !== undefined && !/^[A-Za-z0-9@._-]+\.service$/.test(unit)) {
+    throw Object.assign(new Error('invalid_session_host_unit'), { code: 'invalid_session_host_unit' });
   }
   runtimeDir = inspectHostRuntime(runtimeDir).runtimeDir;
   const deadline = Date.now() + timeoutMs;
@@ -210,14 +220,26 @@ async function ensureHost({ runtimeDir, entry = path.join(__dirname, 'main.js'),
     const client = createClient({ runtimeDir, timeoutMs: Math.max(1, Math.min(250, deadline - Date.now())) });
     try { await client.connect(); return client; } catch { client.close(); }
     if (!launched) {
-      const child = spawn(process.execPath, [entry, '--runtime-dir', runtimeDir],
-        { detached: true, stdio: 'ignore', env: hostEnvironment() });
-      child.on('error', () => {});
-      child.unref();
+      if (unit !== undefined) {
+        const timeout = deadline - Date.now();
+        if (timeout <= 0) break;
+        try {
+          guard({ command: 'systemctl', source: 'session-host:systemd' });
+          await new Promise((resolve, reject) => {
+            run('systemctl', ['--user', 'start', unit], { shell: false, timeout, killSignal: 'SIGKILL' },
+              error => error ? reject(error) : resolve());
+          });
+        } catch { throw new Error('host_start_timeout'); }
+      } else {
+        const child = launch(process.execPath, [entry, '--runtime-dir', runtimeDir],
+          { detached: true, stdio: 'ignore', env: hostEnvironment() });
+        child.on('error', () => {});
+        child.unref();
+      }
       launched = true;
     }
     await new Promise(resolve => setTimeout(resolve, 15));
   }
   throw new Error('host_start_timeout');
 }
-module.exports = { ensureHost, createClient, hostEnvironment, inspectHostRuntime };
+module.exports = { ensureHost, createClient, hostEnvironment, inspectHostRuntime, EXPECTED_PROTOCOL_GENERATION };
