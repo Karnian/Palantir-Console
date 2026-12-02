@@ -325,18 +325,10 @@ for (const abort of [false, true]) {
       }));
     const entered = Promise.withResolvers();
     const body = Promise.withResolvers();
-    // Hold a request after the first middleware, before its response finishes.
-    server.prependListener('request', req => {
-      if (req.url === '/test-slow') req.url = '/api/health';
-    });
-    const dispatch = server.listeners('request').at(-1);
-    server.removeListener('request', dispatch);
-    server.on('request', (req, res) => {
-      if (req.url !== '/api/health') return dispatch(req, res);
-      return app.router.stack[0].handle(req, res, () => {
-        entered.resolve();
-        body.promise.then(() => res.end('done'));
-      });
+    app.get('/test-slow', async (req, res) => {
+      entered.resolve();
+      await body.promise;
+      res.end('done');
     });
     const slow = getResponse(port, '/test-slow');
     t.after(() => slow.req.destroy());
