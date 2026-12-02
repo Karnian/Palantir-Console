@@ -138,7 +138,8 @@ function createClient({ runtimeDir, timeoutMs = 2000, onDisconnect = () => {} })
               greeted = true;
               bootChanged = bootId !== undefined && bootId !== message.host_boot_id;
               bootId = message.host_boot_id;
-              protocolGeneration = Number.isInteger(message.protocol_generation) ? message.protocol_generation : undefined;
+              const generation = message.protocol_generation;
+              protocolGeneration = Number.isSafeInteger(generation) && generation > 0 ? generation : undefined;
               connected = true;
               resolve();
             } else {

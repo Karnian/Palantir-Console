@@ -306,7 +306,7 @@ test('unset unit preserves the detached Node launch', async t => {
   assert.equal(client.hostBootId, host.hostBootId);
 });
 
-test('a different or missing protocol generation still permits a handshake', async t => {
+test('only safe positive protocol generations are reported and all can connect', async t => {
   const runtimeDir = runtime(t);
   const capability = 'fixture-capability';
   fs.writeFileSync(path.join(runtimeDir, 'capability'), capability);
@@ -325,8 +325,14 @@ test('a different or missing protocol generation still permits a handshake', asy
     await new Promise(resolve => server.close(resolve));
   });
 
-  for (const expected of [generation, undefined]) {
-    generation = expected;
+  const cases = [
+    [EXPECTED_PROTOCOL_GENERATION + 1, EXPECTED_PROTOCOL_GENERATION + 1],
+    [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
+    [Number.MAX_SAFE_INTEGER + 1, undefined], [0, undefined], [-1, undefined],
+    [1.5, undefined], ['1', undefined], [null, undefined], [undefined, undefined],
+  ];
+  for (const [advertised, expected] of cases) {
+    generation = advertised;
     const service = createOwnedSessionService({ runtimeDir });
     services.push(service);
     assert.deepEqual(await service.reconnect(), { host: 'running', host_boot_id: 'fixture',
