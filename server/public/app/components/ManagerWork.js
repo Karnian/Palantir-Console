@@ -717,7 +717,7 @@ export function ManagerWorkDetail({ selection }) {
     savePendingFollowup(pendingKey, request);
     try {
       const { work: receipt } = await post(endpoint('followup'), { ...request, thread }, {
-        signal: controller.signal, restartRetry: true
+        restartRetrySignal: controller.signal, restartRetry: true
       });
       const settled = ['failed', 'delivered', 'finished'].includes(receipt.stage);
       if (settled) {

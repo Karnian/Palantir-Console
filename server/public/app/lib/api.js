@@ -43,6 +43,7 @@ function showRestarting() {
 }
 
 function waitForRetry(ms, signal) {
+  signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const abort = () => {
       clearTimeout(timer);
@@ -66,24 +67,25 @@ function redirectToLogin() {
 export async function apiFetch(url, opts = {}) {
   // Only callers with a stable, server-enforced request key opt in. The
   // serialized body and all other fetch options are reused for each attempt.
-  const { restartRetry, ...fetchOptions } = opts;
+  const { restartRetry, restartRetrySignal, ...fetchOptions } = opts;
   const method = (opts.method || 'GET').toUpperCase();
   const submission = !['GET', 'HEAD', 'OPTIONS'].includes(method) ? Symbol() : null;
   const trackSubmission = globalThis[Symbol.for('palantir.setSubmissionPending')];
   if (submission) trackSubmission?.(submission, true);
   const retryController = restartRetry ? new AbortController() : null;
-  const parentSignal = opts.signal;
+  const parentSignal = restartRetrySignal ?? fetchOptions.signal;
+  let retrySignal = fetchOptions.signal;
   const abortOnNavigation = () => retryController.abort();
   let waited = 0, nextDelay = 1000;
   let hideNotice, unlinkParent;
   if (retryController) {
     const navigationSignal = retryController.signal;
-    fetchOptions.signal = navigationSignal;
+    retrySignal = navigationSignal;
     if (parentSignal) {
       const Signal = navigationSignal.constructor;
       // Keep the caller's signal linked through response handoff to its view.
       if (typeof Signal.any === 'function') {
-        fetchOptions.signal = Signal.any([parentSignal, navigationSignal]);
+        retrySignal = Signal.any([parentSignal, navigationSignal]);
       } else {
         const abortFromParent = () => retryController.abort(parentSignal.reason);
         if (parentSignal.aborted) abortFromParent();
@@ -93,20 +95,21 @@ export async function apiFetch(url, opts = {}) {
         }
       }
     }
+    // A caller can keep the in-flight request alive while canceling future retry waits.
+    if (!restartRetrySignal) fetchOptions.signal = retrySignal;
     window.addEventListener('hashchange', abortOnNavigation);
     window.addEventListener('pagehide', abortOnNavigation);
   }
-  const signal = fetchOptions.signal;
   try {
     for (;;) {
-      signal?.throwIfAborted();
+      retrySignal?.throwIfAborted();
       try {
         return await fetchJson(url, fetchOptions);
       } catch (error) {
         // Once a keyed chain encounters drain, keep its budget through a
         // transport interruption during the handoff as well.
         const interruptedHandoff = restartRetry && waited > 0 && error instanceof TypeError;
-        if (signal?.aborted || (!isRestarting(error) && !interruptedHandoff)) throw error;
+        if (retrySignal?.aborted || (!isRestarting(error) && !interruptedHandoff)) throw error;
         hideNotice ??= showRestarting();
         if (!restartRetry || waited >= 60000) {
           setTimeout(hideNotice, 5000);
@@ -116,7 +119,7 @@ export async function apiFetch(url, opts = {}) {
         const delay = Math.min(nextDelay, 60000 - waited);
         waited += delay;
         nextDelay = Math.min(nextDelay * 2, 8000);
-        await waitForRetry(delay, signal);
+        await waitForRetry(delay, retrySignal);
       }
     }
   } finally {

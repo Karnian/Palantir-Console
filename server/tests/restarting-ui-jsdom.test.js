@@ -509,3 +509,75 @@ test('manager follow-up keeps its request ID through a restart and an interrupte
   assert.equal(input.value, '');
   assert.equal(env.context.hasPendingSubmissions(), false);
 });
+
+for (const [ending, stage] of [['unmount', 'delivered'], ['navigation', 'failed']]) {
+  test(`direct manager follow-up settles its stored receipt after ${ending}`, async t => {
+    const env = setup(t);
+    load(env, 'components/ManagerWork.js', 'ManagerWorkDetail');
+    const attempts = [];
+    const pending = Promise.withResolvers();
+    env.context.fetch = async (url, options) => {
+      if (options.method !== 'POST') return response({ can_send: true, events: [], prompts: [] });
+      attempts.push(options);
+      if (ending === 'navigation' && attempts.length === 1) return restarting();
+      options.signal?.addEventListener('abort', () => pending.reject(options.signal.reason), { once: true });
+      return pending.promise;
+    };
+    const selection = { thread: 'chat', projectId: 'project', binding: 'bound', incarnation: 'inc',
+      work: { id: 'work', session: 'session' } };
+    env.mount(env.context.ManagerWorkDetail, { selection });
+    await tick();
+    const input = env.root.querySelector('textarea');
+    input.value = '후속 작업';
+    input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+    await tick();
+    env.root.querySelector('form').dispatchEvent(new env.window.Event('submit', { bubbles: true, cancelable: true }));
+    await tick();
+    if (ending === 'navigation') await env.clock.advance(1000);
+    const storage = env.window.sessionStorage;
+    const key = storage.key(0);
+    const draft = JSON.parse(storage.getItem(key));
+    assert.equal(draft.instruction, '후속 작업');
+    if (ending === 'navigation') env.window.dispatchEvent(new env.window.HashChangeEvent('hashchange'));
+    env.mount();
+    await tick();
+    assert.equal(attempts.at(-1).signal?.aborted ?? false, false);
+    assert.equal(env.context.hasPendingSubmissions(), true);
+
+    pending.resolve(response({ work: { stage, outcome: 'session_busy' } }));
+    await tick();
+    assert.equal(env.context.hasPendingSubmissions(), false);
+    if (stage === 'delivered') assert.equal(storage.getItem(key), null);
+    else assert.deepEqual(JSON.parse(storage.getItem(key)), {
+      ...draft, failed: true, outcome: 'session_busy',
+    });
+    assert.equal(attempts.length, ending === 'navigation' ? 2 : 1);
+  });
+}
+
+test('closing a manager follow-up while waiting cancels only the next retry', async t => {
+  const env = setup(t);
+  load(env, 'components/ManagerWork.js', 'ManagerWorkDetail');
+  const attempts = [];
+  env.context.fetch = async (url, options) => {
+    if (options.method !== 'POST') return response({ can_send: true, events: [], prompts: [] });
+    attempts.push(options);
+    return restarting();
+  };
+  env.mount(env.context.ManagerWorkDetail, { selection: { thread: 'chat', work: { id: 'work', session: 'session' } } });
+  await tick();
+  const input = env.root.querySelector('textarea');
+  input.value = '같은 요청';
+  input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+  await tick();
+  env.root.querySelector('form').dispatchEvent(new env.window.Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  assert.ok(env.status());
+  env.mount();
+  await tick();
+  await env.clock.advance(10000);
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0].signal?.aborted ?? false, false);
+  assert.equal(env.status(), false);
+  assert.equal(env.context.hasPendingSubmissions(), true);
+});
