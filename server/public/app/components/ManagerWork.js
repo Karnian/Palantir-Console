@@ -43,6 +43,7 @@ const errorLabel = {
   proposal_limit: '이 대화 차례의 작업안 개수 한도에 도달했습니다.',
   work_not_found: '이 대화에서 작업을 찾을 수 없습니다.',
   work_changed: '작업 상태가 바뀌었습니다. 새로 확인해 주세요.',
+  approval_stale: '현재 지시와 대상을 다시 검토한 뒤 승인해 주세요.',
   project_unavailable: '이 프로젝트를 작업 위임에 사용할 수 없습니다.',
   answer_rejected: '세션 호스트가 답변을 거부했습니다.',
   codex_unavailable: '이 기기에서 Codex CLI를 확인할 수 없습니다.',
@@ -153,7 +154,7 @@ function StartPreview({ preview, confirmed, setConfirmed, busy, onStart }) {
     <label><input type="checkbox" checked=${confirmed} disabled=${!canConfirm}
       onChange=${(event) => setConfirmed(event.target.checked)} /> ${OWNED_COPY.confirm}</label>
     <button class="primary" disabled=${!canConfirm || !confirmed}
-      onClick=${onStart}>설정 확인 후 시작</button>
+      onClick=${onStart}>설정 확인 후 승인하고 전송</button>
   </section>`;
 }
 
@@ -227,7 +228,7 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
   const resultUpdated = waitingForClaudeResult(live?.work) && work.stage === 'finished' && !waitingForClaudeResult(work);
   const row = live && work.outcome !== 'outcome_resolved' && !resultUpdated &&
     stageOrder.indexOf(live.work.stage) >= stageOrder.indexOf(work.stage) ? live.work : work;
-  const canPreview = !row.session && ['proposed', 'starting'].includes(row.stage);
+  const canPreview = !row.session && row.stage === 'proposed';
   const lateResult = waitingForClaudeResult(row);
   const pollable = pollsStage(row.stage) || lateResult;
   useEffect(() => {
@@ -312,8 +313,10 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
         result = await apiFetch(address);
       if (!mounted.current || version !== epoch.current) return;
       setPollError('');
-      if (name === 'preview') setPreview(result);
-      else {
+      if (name === 'preview') {
+        if (result.work) setLive({ work: result.work });
+        setPreview(result);
+      } else {
         setLive(result);
         setPreview(null);
         setConfirmed(false);
@@ -324,11 +327,19 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
         if (name === 'answer') setAnswerPending(body.question, true);
       }
       if (mounted.current && version === epoch.current) {
-        if (errorCode(err) === 'settings_confirmation_required') {
+        const code = errorCode(err);
+        if (code === 'settings_confirmation_required' || code === 'approval_stale') {
           setPreview(null);
           setConfirmed(false);
         }
         setError(describe(err));
+        if (code === 'approval_stale' && name === 'send') {
+          setSubmissionPending(sendKey, false);
+          try {
+            const latest = await apiFetch(address, { signal: controller.signal });
+            if (latest.work && mounted.current && version === epoch.current) setLive(latest);
+          } catch { /* The card list will refresh independently. */ }
+        }
         if (name === 'resolve') return err.data?.local_confirmation_required === true;
       }
     } finally {
@@ -343,38 +354,40 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
   const questions = row.stage === 'delivered' ? live?.questions || [] : [];
   const notice = error || (pollable && pollError);
   return html`<article class="session-hub-proposal manager-work-card">
-    <strong>${row.machine} / ${row.project}</strong><span> · ${providerName(row.provider)} · ${status}</span>
-    <div class="manager-work-target">
-      <code>${row.directory}</code>${row.session && html`<span> · 세션 ${row.session.slice(0, 8)}</span>`}
-    </div>
-    <p>${row.instruction}</p>
-    ${row.outcome && !uncertain && html`<small>${workLabel(row.outcome)}</small>`}
-    ${row.summary && html`<p>${row.summary}</p>`} ${notice && html`<p role="status">${notice}</p>`}
-    <footer>
-      ${row.session && html`<button class="ghost" onClick=${() => onOpen({ thread, work: row, readOnly })}>세션 열기</button>`}
-      ${
-        canSend &&
-        !readOnly &&
-        (row.session
-          ? html`<button class="ghost" disabled=${busy} onClick=${() => act('send')}>
-              ${row.stage === 'sending' ? '같은 요청 다시 확인' : '이 세션에 전달'}
-            </button>`
-          : canPreview && html`<button class="ghost" disabled=${busy} onClick=${() => act('preview')}>
-              새 세션 설정 확인
-            </button>`)
-      }
-      ${row.provider === 'codex' && row.outcome === 'outcome_unknown' &&
-        html`<${ResolveTurnButton} remote=${row.node !== 'local'} disabled=${busy}
-          onResolve=${(body) => act('resolve', body)} />`}
-    </footer>
-    ${
-      preview && canPreview && !readOnly &&
-      html`<${StartPreview} preview=${preview} confirmed=${confirmed} setConfirmed=${setConfirmed} busy=${busy}
-        onStart=${() => {
-          if (confirmed && preview.settings.ok && preview.confirmation)
-            void act('send', { confirmation: preview.confirmation });
-        }} />`
-    }
+    <section aria-label="전송 승인 검토">
+      <strong>${row.machine} / ${row.project}</strong><span> · ${providerName(row.provider)} · ${status}</span>
+      <div class="manager-work-target" role="group" aria-label="세션 식별 정보">
+        <code>${row.directory}</code>
+        ${row.session
+          ? html`<div>세션 <code>${row.session}</code> · 실행 ID <code>${row.incarnation_id}</code></div>`
+          : html`<div>새 세션</div>`}
+      </div>
+      ${row.assistant_authored && html`<h3>사용자의 원래 요청</h3>
+        <blockquote><p>${row.original_request ?? '원래 요청을 불러올 수 없습니다.'}</p></blockquote>`}
+      <h3>${row.assistant_authored ? '비서가 작성한 지시' : '지시'}</h3>
+      <p>${row.instruction}</p>
+      ${row.outcome && !uncertain && html`<small>${workLabel(row.outcome)}</small>`}
+      ${row.summary && html`<p>${row.summary}</p>`} ${notice && html`<p role="status">${notice}</p>`}
+      <footer>
+        ${row.session && html`<button class="ghost" onClick=${() => onOpen({ thread, work: row, readOnly })}>세션 열기</button>`}
+        ${canSend && !readOnly && row.approval &&
+          html`<button class="primary" disabled=${busy} onClick=${() => act('send', { approval: row.approval })}>
+            ${['starting', 'sending'].includes(row.stage) ? '같은 요청 다시 확인'
+              : row.approval_recorded ? '승인한 지시 전송' : '승인하고 전송'}
+          </button>`}
+        ${canPreview && !row.approval && !readOnly &&
+          html`<button class="ghost" disabled=${busy} onClick=${() => act('preview')}>새 세션 설정 확인</button>`}
+        ${row.provider === 'codex' && row.outcome === 'outcome_unknown' &&
+          html`<${ResolveTurnButton} remote=${row.node !== 'local'} disabled=${busy}
+            onResolve=${(body) => act('resolve', body)} />`}
+      </footer>
+      ${preview && canPreview && !readOnly &&
+        html`<${StartPreview} preview=${preview} confirmed=${confirmed} setConfirmed=${setConfirmed} busy=${busy}
+          onStart=${() => {
+            if (confirmed && preview.settings.ok && preview.confirmation)
+              void act('send', { approval: preview.confirmation });
+          }} />`}
+    </section>
     ${questions.length > 0 && html`<section>
     <h3>${OWNED_COPY.approvals}</h3>
     ${questions.map(
@@ -713,15 +726,17 @@ export function ManagerWorkDetail({ selection }) {
     lock.current = true;
     setBusy(true);
     setError('');
-    const { instruction, request_id } = retry.current ??= { instruction: text, request_id: createClientMessageKey() };
-    const attempt = { instruction, request_id, attempt_token: createClientMessageKey() };
+    const { instruction, request_id, target } = retry.current ??= {
+      instruction: text, request_id: createClientMessageKey(), target: work.followup_target,
+    };
+    const attempt = { instruction, request_id, target, attempt_token: createClientMessageKey() };
     const submission = 'work:followup:' + request_id;
     const controller = new AbortController();
     submissionController.current = controller;
     setSubmissionPending(submission, true);
     savePendingFollowup(pendingKey, attempt);
     try {
-      const { work: receipt } = await post(endpoint('followup'), { instruction, request_id, thread }, {
+      const { work: receipt } = await post(endpoint('followup'), { instruction, request_id, thread, target }, {
         restartRetrySignal: controller.signal, restartRetry: true
       });
       const settled = ['failed', 'delivered', 'finished'].includes(receipt.stage);
@@ -746,14 +761,16 @@ export function ManagerWorkDetail({ selection }) {
       }
     } catch (err) {
       // A rejection of a retry may have happened before lookup of the original request.
-      const rejected = !checking && err.status >= 400 && err.status < 500 &&
-        typeof err.data?.error === 'string' && !isTransport(err);
+      const rejected = errorCode(err) === 'approval_stale' || (!checking && err.status >= 400 && err.status < 500 &&
+        typeof err.data?.error === 'string' && !isTransport(err));
       if (rejected) {
         settlePendingFollowup(pendingKey, attempt, mounted.current ? undefined : err.data.error);
       }
       if (!mounted.current) return;
-      if (rejected) retry.current = null;
-      else setChecking(true);
+      if (rejected) {
+        retry.current = null;
+        setChecking(false);
+      } else setChecking(true);
       setError(describe(err));
     } finally {
       submissionController.current = null;
