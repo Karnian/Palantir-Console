@@ -13,6 +13,9 @@ export function setSubmissionPending(key, pending, beforeReload) {
   else pendingSubmissions.delete(key);
 }
 
+// Let the standalone API client participate in the browser's reload guard.
+globalThis[Symbol.for('palantir.setSubmissionPending')] = setSubmissionPending;
+
 export function hasPendingSubmissions() {
   return pendingSubmissions.size > 0;
 }

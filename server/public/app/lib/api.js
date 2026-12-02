@@ -17,8 +17,6 @@
 //     `Authorization: Bearer <tok>` header — the server middleware accepts
 //     either path.
 //
-import { setSubmissionPending } from './clientMessageKey.js';
-
 export const RESTARTING_MESSAGE = '배포 중입니다. 잠시 뒤 같은 요청으로 다시 시도합니다';
 export const RESTART_RECONNECT_MS = 1000;
 const restartingNotices = new Set();
@@ -71,7 +69,8 @@ export async function apiFetch(url, opts = {}) {
   const { restartRetry, ...fetchOptions } = opts;
   const method = (opts.method || 'GET').toUpperCase();
   const submission = !['GET', 'HEAD', 'OPTIONS'].includes(method) ? Symbol() : null;
-  if (submission) setSubmissionPending(submission, true);
+  const trackSubmission = globalThis[Symbol.for('palantir.setSubmissionPending')];
+  if (submission) trackSubmission?.(submission, true);
   const retryController = restartRetry ? new AbortController() : null;
   const parentSignal = opts.signal;
   const abortOnNavigation = () => retryController.abort();
@@ -127,7 +126,7 @@ export async function apiFetch(url, opts = {}) {
       window.removeEventListener('hashchange', abortOnNavigation);
       window.removeEventListener('pagehide', abortOnNavigation);
     }
-    if (submission) setSubmissionPending(submission, false);
+    if (submission) trackSubmission?.(submission, false);
   }
 }
 
