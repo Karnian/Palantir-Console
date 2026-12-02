@@ -130,13 +130,11 @@ async function main() {
     throw new Error(`palantir.db not found at ${dbPath}. Start the server once to migrate, or pass --db.`);
   }
 
-  const { createDatabase } = require(path.join(repoRoot, 'server/db/database.js'));
+  const Database = require('better-sqlite3');
   const { createRemoteSshNodeExecutor } = require(path.join(repoRoot, 'server/services/remoteSshExecutor.js'));
   const { createWorktreeService } = require(path.join(repoRoot, 'server/services/worktreeService.js'));
 
-  const opened = createDatabase(dbPath);
-  const db = opened.db;
-  const close = opened.close;
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
   const steps = [];
   let remote;
   let root;
@@ -285,7 +283,7 @@ async function main() {
     if (jsonOut) process.stdout.write(JSON.stringify({ ok: false, node: nodeId, dbPath, steps, error: err.message, code: err.code || null, hint: hintFor(err) }, null, 2) + '\n');
     process.exitCode = 1;
   } finally {
-    try { close(); } catch { /* ignore */ }
+    try { db.close(); } catch { /* ignore */ }
   }
 }
 

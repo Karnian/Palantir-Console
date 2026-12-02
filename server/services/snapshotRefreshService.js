@@ -1,4 +1,5 @@
 'use strict';
+const { createInflight } = require('./inflight');
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -23,6 +24,7 @@ function integer(raw, fallback, minimum) {
 }
 
 function createSnapshotRefreshService(options = {}) {
+  const inflight = options.inflight ?? createInflight();
   const env = { ...(options.env || process.env) };
   const observe = options.observeState || { on: false };
   let targets = []; let code = null; let intervalMs = 0; let timeoutMs = 120000;
@@ -200,6 +202,7 @@ function createSnapshotRefreshService(options = {}) {
   const reap = run => reapCliRun(run, options.reapOptions);
   const cancel = cancelCliRun;
   function start(entry) {
+    if (options.deployControl && !options.deployControl.acceptsWork()) return;
     if (entry.running || entry.locked || closed) return entry.task;
     const target = entry.target;
     const machineId = expectedMachineId(target);
@@ -215,14 +218,32 @@ function createSnapshotRefreshService(options = {}) {
     const run = { target, cancelled: null, pgid: null };
     run.cancellation = new Promise(resolve => { run.resolveCancellation = resolve; });
     entry.running = true; entry.run = run; entry.last_attempt_at = new Date().toISOString();
+    const release = inflight.track('snapshot');
     entry.task = Promise.resolve().then(() => execute(entry, run)).then(result => {
       entry.last_result = result;
-      if (entry.locked) entry.failedPgid = run.pgid;
       if (result.code === 'ok') entry.last_success_at = new Date().toISOString();
-    }).finally(() => { entry.running = false; entry.run = null; });
+    }).finally(() => {
+      if (entry.locked && run.pgid) {
+        entry.failedPgid = run.pgid;
+        entry.releaseReaping = inflight.retainProcessGroup(run.pgid, {
+          kill: options.reapOptions?.kill,
+          onRelease() {
+            // A closed service keeps its last lock state for diagnostics.
+            if (!closed) entry.locked = false;
+            entry.failedPgid = null;
+            entry.releaseReaping = null;
+            retired.delete(entry);
+          },
+        });
+      }
+      entry.running = false;
+      entry.run = null;
+      release();
+    });
     return entry.task;
   }
   function refresh(names) {
+    options.deployControl?.assertAccepting();
     if (closed) throw fail('snapshot_refresh_closed', 409);
     reconcile();
     if (!enabled || !entries.length) throw fail(code || 'snapshot_targets_unset', 503);
@@ -242,20 +263,24 @@ function createSnapshotRefreshService(options = {}) {
       const cleanup = await Promise.allSettled(all.filter(entry => entry.locked).map(async entry => {
         await reapProcessGroup(entry.failedPgid, options.reapOptions);
         entry.failedPgid = null;
+        entry.releaseReaping?.();
       }));
       if (cleanup.some(result => result.status === 'rejected')) throw fail('reap_failed', 503);
       releaseLock?.(); releaseLock = null;
     });
     return shutdownPromise;
   }
-  if (enabled && intervalMs) {
+  function startTimer() {
+    if (closed || !enabled || !intervalMs) return;
     timer = (options.setInterval || setInterval)(() => {
       reconcile();
       if (!closed) for (const entry of entries) start(entry);
     }, intervalMs);
     timer.unref?.();
   }
-  return { state, refresh, shutdown, settled: () => Promise.allSettled([...entries, ...retired].map(entry => entry.task)) };
+  if (options.deployControl) options.deployControl.onAdmission(startTimer);
+  else startTimer();
+  return { state, refresh, shutdown, configValid, started: enabled, settled: () => Promise.allSettled([...entries, ...retired].map(entry => entry.task)) };
 }
 
 module.exports = { createSnapshotRefreshService };

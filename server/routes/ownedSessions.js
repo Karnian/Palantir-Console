@@ -3,10 +3,11 @@ const express = require('express');
 const { requireSessionHubCookie } = require('../middleware/sessionHubCookie');
 const { MAX_BODY_BYTES, validateIncarnation } = require('../services/ownedSessionService');
 const invalid = code => Object.assign(new Error(code), { code, status: 400 });
-function createOwnedSessionsRouter({ service }) {
+function createOwnedSessionsRouter({ service, postBodyGate }) {
   const router = express.Router();
   router.use(requireSessionHubCookie);
   router.use(express.json({ limit: MAX_BODY_BYTES }));
+  if (postBodyGate) router.use(postBodyGate);
   const handle = operation => async (req, res, next) => {
     try {
       const value = await operation(req);

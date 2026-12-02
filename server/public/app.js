@@ -219,7 +219,7 @@ function App() {
   const { runs, setRuns, loading: runsLoading, reload: reloadRuns } = useRuns();
   const { projects, loading: projectsLoading, reload: reloadProjects } = useProjects();
   const { agents, loading: agentsLoading, error: agentsError, reload: reloadAgents } = useAgents();
-  const { sessions: claudeSessions } = useClaudeSessions();
+  const { sessions: claudeSessions, reload: reloadClaudeSessions } = useClaudeSessions();
   // P8-3: useManager split → lifecycle + conversation('top')
   const managerLifecycle = useManagerLifecycle();
   const topConv = useConversation('top', { poll: true, pollMs: 2000 });
@@ -303,6 +303,15 @@ function App() {
     'dispatch_audit:recorded': () => {
       debouncedReload('dispatch_audit', driftAudit.reload);
     },
+  }, () => {
+    reloadTasks();
+    reloadRuns();
+    reloadProjects();
+    reloadAgents();
+    reloadClaudeSessions?.();
+    managerLifecycle.checkStatus();
+    topConv.reload();
+    driftAudit.reload();
   });
 
   // Phase J: surface SSE disconnects + recoveries as toasts.

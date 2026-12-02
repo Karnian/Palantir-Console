@@ -1,4 +1,5 @@
 'use strict';
+const { createInflight } = require('./inflight');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { createHash, randomUUID } = require('node:crypto');
@@ -25,7 +26,8 @@ function providerFor(session, choice) {
   return choice ?? inferred;
 }
 const terminal = new Set(['finished', 'failed']);
-function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.now, codexLaunch, codexIdentityProbe }) {
+function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.now, codexLaunch, codexIdentityProbe,
+  inflight = createInflight(), deployControl }) {
   if (
     !peers ||
     typeof peers !== 'object' ||
@@ -61,6 +63,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     clock,
     launch: codexLaunch,
     identityProbe: codexIdentityProbe,
+    inflight,
   });
   const catalog = db.prepare(`SELECT p.id, p.name, p.directory, n.id AS node, n.name AS machine, n.kind,
     n.ssh_host, n.ssh_user, n.ssh_port, n.exposed_roots, n.node_prefix, n.cordoned, n.reachable, n.last_heartbeat_at, n.can_execute, n.files_only
@@ -360,10 +363,17 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
         if (p.node !== 'local' && p.last_heartbeat_at && !p.reachable) throw error('node_offline');
       }
       checkAdmission();
-      async function submit(command) {
+      async function submit(command, stage) {
+        const previous = row;
+        row = update(row, stage);
         try {
           return await endpoint.call(command);
         } catch (err) {
+          if (err.code === 'invalid_operation') {
+            // The peer explicitly refused the operation, so preserve the previous stage and request key.
+            row = update(row, previous.stage, previous.outcome, previous.summary);
+            throw err;
+          }
           if (
             ['target_changed', 'invalid_cwd', 'project_binding_changed', 'invalid_request_key'].includes(
               err.code
@@ -377,14 +387,13 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       async function sendPrompt() {
         checkAdmission();
         const key = requestKey(row, 'prompt', true);
-        row = update(row, 'sending');
         const result = await submit({
           op: 'prompt',
           key,
           session: row.session_id,
           incarnation: row.incarnation_id,
           instruction: row.instruction,
-        });
+        }, 'sending');
         return result.acceptance === 'rejected'
           ? update(row, 'failed', result.code)
           : absorb(row, 'prompt', result.result);
@@ -406,8 +415,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       if (phase === 'prompt') return { work: await sendPrompt() };
       checkAdmission();
       const key = requestKey(row, 'start', true);
-      row = update(row, 'starting');
-      const result = await submit({ op: 'start', key });
+      const result = await submit({ op: 'start', key }, 'starting');
       if (result.acceptance === 'rejected') return { work: update(row, 'failed', result.code) };
       row = absorb(row, 'start', result.result);
       const deadline = Date.now() + initializationDeadlineMs;
@@ -593,24 +601,30 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     });
     return execute(thread, row.id);
   }
+  const trackWork = (fn, turnArg) => (...args) => {
+    return inflight.run('work', () => {
+      deployControl?.assertAccepting(args[turnArg]);
+      return fn(...args);
+    });
+  };
   return {
     shutdown: codex.shutdown,
     targets,
-    sessions,
-    directConversation,
-    directFollowup,
-    directEventText,
-    resolveDirectTurn,
-    propose,
+    sessions: trackWork(sessions, 2),
+    directConversation: trackWork(directConversation),
+    directFollowup: trackWork(directFollowup),
+    directEventText: trackWork(directEventText),
+    resolveDirectTurn: trackWork(resolveDirectTurn),
+    propose: trackWork(propose, 2),
     list,
-    inspect,
-    execute,
-    preview,
-    answer,
-    conversation,
-    followup,
-    eventText,
-    resolveWorkTurn,
+    inspect: trackWork(inspect, 2),
+    execute: trackWork(execute, 3),
+    preview: trackWork(preview),
+    answer: trackWork(answer),
+    conversation: trackWork(conversation),
+    followup: trackWork(followup),
+    eventText: trackWork(eventText),
+    resolveWorkTurn: trackWork(resolveWorkTurn),
   };
 }
 module.exports = { createManagerWork };

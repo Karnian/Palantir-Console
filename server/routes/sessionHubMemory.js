@@ -1,7 +1,7 @@
 'use strict';
 const express = require('express');
 
-function createSessionHubMemoryRouter({ memory, service, provider, clock = Date.now }) {
+function createSessionHubMemoryRouter({ memory, service, provider, clock = Date.now, postBodyGate }) {
   const router = express.Router();
   const bucket = {};
   const error = (res, code, status = 403) => res.status(status).json({ error: code, reason: code });
@@ -32,6 +32,7 @@ function createSessionHubMemoryRouter({ memory, service, provider, clock = Date.
     return next();
   });
   router.use(express.json({ limit: 4096 }));
+  if (postBodyGate) router.use(postBodyGate);
   const handle = fn => (req, res, next) => {
     try { res.json(fn(req)); } catch (err) { next(err); }
   };

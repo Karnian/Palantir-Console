@@ -296,7 +296,7 @@ function mergeClaudeMcpConfigs(...configs) {
 // so tests can inject `hasKeychain` (and any future DI hooks) without
 // monkey-patching child_process. Production callers leave this empty and
 // get the real keychain probe.
-function createManagerRouter({ runService, streamJsonEngine, managerAdapterFactory, managerRegistry, conversationService, eventBus, projectService, projectBriefService, agentProfileService, operatorProfileService, operatorCleanupService, operatorSpawnService, skillPackService, nodeService, operatorInstanceService, modelPolicyService, isSpecialistAvailable = () => false, authResolverOpts = {}, actorTokens = resolveActorTokenPolicy(), managerCapabilityTokenService = null, managerApiEndpoints = null, goalFeatureActive = defaultGoalFeatureActive }) {
+function createManagerRouter({ runService, streamJsonEngine, managerAdapterFactory, managerRegistry, conversationService, eventBus, projectService, projectBriefService, agentProfileService, operatorProfileService, operatorCleanupService, operatorSpawnService, skillPackService, nodeService, operatorInstanceService, modelPolicyService, isSpecialistAvailable = () => false, authResolverOpts = {}, actorTokens = resolveActorTokenPolicy(), managerCapabilityTokenService = null, managerApiEndpoints = null, goalFeatureActive = defaultGoalFeatureActive, onAdmission = callback => callback() }) {
   const router = express.Router();
   const actorSpawnBaseEnv = applyManagerCredentialPolicy(process.env);
   const promptApiEndpoints = managerApiEndpoints || resolveManagerApiEndpoints();
@@ -362,10 +362,9 @@ function createManagerRouter({ runService, streamJsonEngine, managerAdapterFacto
   //   - Codex (pm): uses `codex exec resume <thread_id>`. The thread_id is
   //     persisted in project_briefs.pm_thread_id.
   //
-  // Resume happens synchronously at module load time (before any HTTP
-  // request). Failures are silent — the run is simply marked 'stopped'.
-  const _resumeResults = { attempted: 0, resumed: 0, stopped: 0 };
-  try {
+  // A controlled boot resumes sessions only after it is admitted.
+  function resumeManagerSessions() {
+    const _resumeResults = { attempted: 0, resumed: 0, stopped: 0 };
     const staleManagers = runService.listRuns({ status: 'running' })
       .concat(runService.listRuns({ status: 'queued' }))
       .concat(runService.listRuns({ status: 'needs_input' }))
@@ -930,9 +929,11 @@ function createManagerRouter({ runService, streamJsonEngine, managerAdapterFacto
     if (_resumeResults.attempted > 0) {
       console.log(`[boot] Session resume: ${_resumeResults.resumed} resumed, ${_resumeResults.stopped} stopped (of ${_resumeResults.attempted} stale)`);
     }
-  } catch (err) {
-    console.warn(`[boot] Session resume failed: ${err.message}`);
   }
+  onAdmission(() => {
+    try { resumeManagerSessions(); }
+    catch (err) { console.warn(`[boot] Session resume failed: ${err.message}`); }
+  });
 
   /**
    * Find the active Top manager run. Checks managerRegistry + DB state.

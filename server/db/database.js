@@ -1,7 +1,66 @@
 const Database = require('better-sqlite3');
 const { createHash } = require('node:crypto');
-const { readFileSync, readdirSync } = require('node:fs');
-const { join } = require('node:path');
+const fs = require('node:fs');
+const { readFileSync, readdirSync } = fs;
+const { basename, dirname, join, resolve } = require('node:path');
+
+function validateDatabaseFile(file) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error('invalid_database_path');
+  return stat;
+}
+
+function openOwnedDatabase(inputPath) {
+  const absolute = resolve(inputPath);
+  const dbPath = validateDatabaseFile(absolute)
+    ? fs.realpathSync(absolute)
+    : join(fs.realpathSync(dirname(absolute)), basename(absolute));
+  const ownerPath = `${dbPath}.owner`;
+  let owner;
+  try {
+    if (!validateDatabaseFile(ownerPath)) {
+      try { fs.closeSync(fs.openSync(ownerPath, 'wx', 0o600)); }
+      catch (err) { if (err.code !== 'EEXIST') throw err; }
+    }
+    owner = new Database(ownerPath, { timeout: 0, fileMustExist: true });
+    owner.exec('PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE');
+    // Match scripts/deploy/database.mjs and retain the exclusive lock after commit.
+    owner.exec('CREATE TABLE IF NOT EXISTS deploy_owner_heartbeat (pid INTEGER NOT NULL); DELETE FROM deploy_owner_heartbeat');
+    owner.prepare('INSERT INTO deploy_owner_heartbeat VALUES (?)').run(process.pid);
+    owner.exec('COMMIT');
+  } catch (cause) {
+    owner?.close();
+    throw new Error('db_owner_locked', { cause });
+  }
+
+  try {
+    validateDatabaseFile(dbPath);
+    const database = createDatabase(dbPath);
+    return {
+      ...database, dbPath,
+      close() {
+        database.close();
+        owner.close();
+      },
+    };
+  } catch (err) {
+    owner.close();
+    throw err;
+  }
+}
+
+function migrationVersion(file, seenVersions) {
+  const match = /^(\d+)_.+\.sql$/.exec(file);
+  if (!match) throw new Error(`malformed migration filename "${file}"; expected NNN_name.sql`);
+  const version = Number(match[1]);
+  if (!Number.isSafeInteger(version) || version <= 0) {
+    throw new Error(`migration version must be a positive integer: "${file}"`);
+  }
+  const duplicate = seenVersions.get(version);
+  if (duplicate) throw new Error(`duplicate migration version ${version}: "${duplicate}" and "${file}"`);
+  seenVersions.set(version, file);
+  return version;
+}
 
 /**
  * Creates and initializes a SQLite database with WAL mode and migration support.
@@ -21,24 +80,7 @@ function createDatabase(dbPath) {
     const seenVersions = new Map();
     const migrations = readdirSync(migrationsDir)
       .filter(file => file.endsWith('.sql'))
-      .map(file => {
-        const match = /^(\d+)_.+\.sql$/.exec(file);
-        if (!match) {
-          throw new Error(`malformed migration filename "${file}"; expected NNN_name.sql`);
-        }
-
-        const version = Number(match[1]);
-        if (!Number.isSafeInteger(version) || version <= 0) {
-          throw new Error(`migration version must be a positive integer: "${file}"`);
-        }
-
-        const duplicate = seenVersions.get(version);
-        if (duplicate) {
-          throw new Error(`duplicate migration version ${version}: "${duplicate}" and "${file}"`);
-        }
-        seenVersions.set(version, file);
-        return { file, version };
-      })
+      .map(file => ({ file, version: migrationVersion(file, seenVersions) }))
       .sort((a, b) => a.version - b.version);
 
     // Ensure schema_version table exists (bootstrap)
@@ -169,4 +211,26 @@ function createDatabase(dbPath) {
   return { db, migrate, close };
 }
 
-module.exports = { createDatabase };
+function planMigrations(db, files) {
+  const columns = db.pragma('table_info(schema_version)');
+  const checksumColumn = columns.some(column => column.name === 'content_sha256')
+    ? 'content_sha256' : 'NULL AS content_sha256';
+  const applied = new Map((columns.length
+    ? db.prepare(`SELECT version, ${checksumColumn} FROM schema_version ORDER BY version`).all()
+    : []).map(row => [Number(row.version), row.content_sha256]));
+  const versions = new Map();
+  const plan = { pending: [], missing: [], checksumMismatch: [], checksumNull: [], invalidName: [] };
+  for (const file of files) {
+    if (typeof file.file === 'string' && !file.file.endsWith('.sql')) continue;
+    let version;
+    try { version = migrationVersion(file.file, versions); }
+    catch { plan.invalidName.push(file); continue; }
+    if (!applied.has(version)) plan.pending.push(file);
+    else if (applied.get(version) === null) plan.checksumNull.push(file);
+    else if (applied.get(version) !== file.checksum) plan.checksumMismatch.push(file);
+  }
+  plan.missing = [...applied.keys()].filter(version => !versions.has(version));
+  return plan;
+}
+
+module.exports = { createDatabase, openOwnedDatabase, planMigrations };

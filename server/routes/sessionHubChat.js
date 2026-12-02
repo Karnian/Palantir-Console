@@ -7,10 +7,11 @@ function chatError(res, code, status = 403) {
 }
 const { requireSessionHubCookie } = require('../middleware/sessionHubCookie');
 
-function createSessionHubChatRouter({ service }) {
+function createSessionHubChatRouter({ service, postBodyGate }) {
   const router = express.Router();
   router.use(requireSessionHubCookie);
   router.use(express.json({ limit: '1mb' }));
+  if (postBodyGate) router.use(postBodyGate);
   const post = handler => async (req, res, next) => {
     try { res.json(await handler(req)); } catch (err) { next(err); }
   };

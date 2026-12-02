@@ -48,6 +48,7 @@ function createOperatorScheduler({
   verifyCheckService,
   runService,
   eventBus,
+  canStartWork = () => true,
   logger,
   intervalMs = DEFAULT_INTERVAL_MS,
   maxJobs = DEFAULT_MAX_JOBS,
@@ -195,7 +196,7 @@ function createOperatorScheduler({
     let claimed = 0;
     const lane = async () => {
       for (;;) {
-        if (claimed >= maxJobs) return;
+        if (claimed >= maxJobs || !canStartWork()) return;
         let occurrence;
         try {
           occurrence = operatorScheduleService.claimNextOccurrence(clock());
@@ -364,7 +365,7 @@ function createOperatorScheduler({
     let claimed = 0;
     const lane = async () => {
       for (;;) {
-        if (claimed >= maxJobs) return;
+        if (claimed >= maxJobs || !canStartWork()) return;
         let invocation;
         // claimNext opens a BEGIN IMMEDIATE, so it CAN throw (a writer it races
         // past busy_timeout). That must end this lane only. Letting it escape
@@ -411,7 +412,7 @@ function createOperatorScheduler({
   }
 
   function tick() {
-    if (stopped || inflight) return inflight;
+    if (stopped || inflight || !canStartWork()) return inflight;
     inflight = Promise.resolve()
       .then(runTick)
       .catch((err) => log(`tick failed: ${err.message}`))

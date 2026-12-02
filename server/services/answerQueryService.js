@@ -1,4 +1,5 @@
 'use strict';
+const { createInflight } = require('./inflight');
 
 const snapshotStore = require('./observeSnapshotStore');
 const { validateAnswerEnvelope } = require('./observeSnapshotPolicy');
@@ -9,6 +10,7 @@ const fail = (code, status) => Object.assign(new Error(code), { code, status });
 const FIELDS = Object.freeze(['status', 'reason', 'text', 'truncated', 'redacted', 'shared_turn', 'answer_at', 'observed_at']);
 
 function createAnswerQueryService(options = {}) {
+  const inflight = options.inflight ?? createInflight();
   const env = { ...(options.env || process.env) };
   const store = options.store || snapshotStore;
   const observeState = options.observeState || { on: false };
@@ -58,7 +60,12 @@ function createAnswerQueryService(options = {}) {
       return Object.fromEntries(FIELDS.map(key => [key, envelope[key]]));
     } catch (error) {
       if (error.code === 'reap_failed' || run.reaping && await run.reaping.then(() => false, () => true)) {
-        locked.set(machineId, run.pgid);
+        const group = { pgid: run.pgid };
+        locked.set(machineId, group);
+        if (run.pgid) group.release = inflight.retainProcessGroup(run.pgid, {
+          kill: options.reapOptions?.kill,
+          onRelease: () => { if (locked.get(machineId) === group) locked.delete(machineId); },
+        });
         (options.warn || console.warn)('reap_failed');
       }
       return status('unavailable', 'exec_failed');
@@ -73,7 +80,8 @@ function createAnswerQueryService(options = {}) {
       }
     }
   }
-  function query({ machineId, sessionKey, instructionId, rev }) {
+  function query({ machineId, sessionKey, instructionId, rev }, checkTurn) {
+    options.deployControl?.assertAccepting(checkTurn);
     const startedAt = +new Date(clock());
     for (const [machine, until] of cooling) if (startedAt >= until) cooling.delete(machine);
     if (!closed && cooling.has(machineId)) throw fail('answer_busy', 429);
@@ -101,8 +109,9 @@ function createAnswerQueryService(options = {}) {
     const run = { cancelled: null, pgid: null, startedAt };
     run.cancellation = new Promise(resolve => { run.resolveCancellation = resolve; });
     const entry = { machineId, run };
+    const release = inflight.track('answer');
     entry.task = Promise.resolve().then(() => execute(machineId, expectedTarget, target, run))
-      .finally(() => { active.delete(key); });
+      .finally(() => { active.delete(key); release(); });
     active.set(key, entry);
     return entry.task;
   }
@@ -113,11 +122,14 @@ function createAnswerQueryService(options = {}) {
     // Await local group reaping, but not cooling: remote readers finish under
     // their own deadline within the bound above, with no server-side timer to drain.
     shutdownPromise = Promise.allSettled([...active.values()].map(entry => entry.task)).then(async () => {
-      const results = await Promise.allSettled([...locked.values()].map(pgid => reapProcessGroup(pgid, options.reapOptions)));
+      const results = await Promise.allSettled([...locked.values()].map(async ({ pgid, release }) => {
+        await reapProcessGroup(pgid, options.reapOptions);
+        release?.();
+      }));
       if (results.some(result => result.status === 'rejected')) throw fail('reap_failed', 503);
     });
     return shutdownPromise;
   }
-  return { query, shutdown };
+  return { query, shutdown, configValid: validConfig };
 }
 module.exports = { createAnswerQueryService };

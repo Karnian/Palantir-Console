@@ -1,3 +1,5 @@
+import { setSubmissionPending } from '../../lib/clientMessageKey.js';
+
 // Only unresolved human requests are persisted, scoped to their target session.
 const pendingStorageKey = 'palantir.owned.pending.v1';
 let pendingMemory = { requests: {} };
@@ -6,6 +8,14 @@ let pendingMemoryDirty = false;
 const pendingListeners = new Set();
 const settledRequestKeys = new Set();
 const deletedTargets = new Set();
+let registeredKeys = new Set();
+
+function registerOwnedPending() {
+  const keys = new Set(Object.values(pendingMemory.requests).map(request => 'owned:' + request.body.request_key));
+  for (const key of registeredKeys) if (!keys.has(key)) setSubmissionPending(key, false);
+  for (const key of keys) setSubmissionPending(key, true);
+  registeredKeys = keys;
+}
 
 export function ownedRequestTarget(path) {
   return path.split('/')[3] || 'start';
@@ -44,11 +54,13 @@ function readOwnedStore() {
   } catch {
     pendingStorageWarning = 'pendingStorageWarning';
   }
+  registerOwnedPending();
   return pendingMemory;
 }
 
 function writeOwnedStore(store) {
   pendingMemory = store;
+  registerOwnedPending();
   let persisted = true;
   try {
     sessionStorage.setItem(pendingStorageKey, JSON.stringify({ version: 3, requests: store.requests }));

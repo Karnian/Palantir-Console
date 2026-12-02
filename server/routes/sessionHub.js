@@ -1,11 +1,12 @@
 'use strict';
 
 const express = require('express');
+const { restarting } = require('../services/deployControl');
 const { isSafeId, isSafeInstructionId } = require('../services/observeSnapshotPolicy');
 const { timingSafeEqualStr } = require('../middleware/auth');
 const { createSessionHubBroker } = require('../services/sessionHubBroker');
 
-const ERROR_STATUS = Object.freeze({ session_hub_off: 404, invalid_query: 400, not_found: 404,
+const ERROR_STATUS = Object.freeze({ restarting: 503, session_hub_off: 404, invalid_query: 400, not_found: 404,
   answers_off: 404, turn_not_active: 409, answer_out_of_scope: 403,
   answer_budget_exceeded: 429, answer_busy: 429, snapshot_unavailable: 503, snapshot_changed: 409,
   session_hub_rate_limited: 429, forbidden: 403 });
@@ -23,7 +24,7 @@ function createSessionHubOffGate(active) {
   };
 }
 
-function brokerGet(req) {
+function isSessionHubBrokerRequest(req) {
   const raw = String(req.originalUrl || req.url).split('?')[0];
   // Express also accepts a trailing slash and case-insensitive route literals.
   if (req.method === 'POST' && ['/api/session-hub/memory/proposals','/api/session-hub/work/proposals'].includes(raw)) return true;
@@ -33,19 +34,20 @@ function brokerGet(req) {
       || /^\/api\/session-hub\/(?:sessions(?:\/[^/]+)?|search)\/?$/i.test(raw));
 }
 
-function createSessionHubTokenGate(provider = noToken) {
+function createSessionHubTokenGate(provider = noToken, deployControl, hub) {
   return (req, res, next) => {
     const header = req.headers.authorization;
     const current = provider.current();
     if (!current || !header?.startsWith('Bearer ') || !timingSafeEqualStr(header.slice(7), current)) return next();
-    if (!brokerGet(req)) return fail(res, 'forbidden');
+    if (!isSessionHubBrokerRequest(req)) return fail(res, 'forbidden');
+    if (deployControl && !deployControl.acceptsWork(() => hub.captureHubTurn(header.slice(7)))) return restarting(res);
     req.auth = { method: 'bearer', actor: 'session_hub' };
     return next();
   };
 }
 
 function createSessionHubRouter({ state, store, provider = noToken, clock = Date.now, broker, history,
-  answers = false, answerService = null, hub = null }) {
+  answers = false, answerService = null, hub = null, deployControl }) {
   const router = express.Router();
   const service = broker || createSessionHubBroker({ state, store });
   const buckets = { broker: {}, history: {} };
@@ -102,11 +104,13 @@ function createSessionHubRouter({ state, store, provider = noToken, clock = Date
     res.on('close', () => { if (!res.writableEnded) gone = true; });
     try {
       // All three checks happen synchronously before query can yield or throw.
-      const handle = hub.captureHubTurn(req.headers.authorization.slice(7));
+      const checkTurn = () => hub.captureHubTurn(req.headers.authorization.slice(7));
+      deployControl?.assertAccepting(checkTurn);
+      const handle = checkTurn();
       const binding = hub.answerBinding(handle, key, match[1]);
       hub.reserveAnswer(handle, key);
       const result = await answerService.query({ machineId: binding.machineId, sessionKey: key,
-        instructionId, rev: binding.sha256 });
+        instructionId, rev: binding.sha256 }, checkTurn);
       if (gone || res.destroyed) return;
       const { budget_clipped } = hub.completeAnswer(handle, key,
         result.text == null ? 0 : Buffer.byteLength(result.text));
@@ -137,4 +141,4 @@ function sessionHubErrorHandler(error, req, res, next) {
 }
 
 module.exports = { createSessionHubOffGate, createSessionHubTokenGate, createSessionHubRouter,
-  sessionHubErrorHandler, ERROR_STATUS };
+  isSessionHubBrokerRequest, sessionHubErrorHandler, ERROR_STATUS };

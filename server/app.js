@@ -1,4 +1,6 @@
 const express = require('express');
+const { createInflight } = require('./services/inflight');
+const { createDeployControl, createRequestGate } = require('./services/deployControl');
 const path = require('path');
 const os = require('os');
 const { randomUUID } = require('node:crypto');
@@ -83,7 +85,7 @@ const { createAnswerQueryService } = require('./services/answerQueryService');
 const { createSnapshotRefreshService } = require('./services/snapshotRefreshService');
 const { createSnapshotRefreshRouter } = require('./routes/snapshotRefresh');
 const { createSessionHubOffGate, createSessionHubTokenGate, createSessionHubRouter,
-  sessionHubErrorHandler } = require('./routes/sessionHub');
+  isSessionHubBrokerRequest, sessionHubErrorHandler } = require('./routes/sessionHub');
 const { createObserveOffGate, createObserveRouter, observeErrorHandler } = require('./routes/observe');
 const { createSkillPackService } = require('./services/skillPackService');
 const { createRegistryService } = require('./services/registryService');
@@ -128,25 +130,26 @@ const { createOperatorScheduler } = require('./services/operatorScheduler');
 const { createOperatorSchedulesRouter } = require('./routes/operatorSchedules');
 const { sanitizeMessage, ForbiddenError } = require('./utils/errors');
 
-function readGitSha() {
+function readGitRevision() {
+  const unknown = { gitSha: null, gitShaFull: null };
   try {
-    const result = spawnSync('git', ['rev-parse', '--short', 'HEAD'], {
+    const result = spawnSync('git', ['rev-parse', 'HEAD', '--short', 'HEAD'], {
       cwd: path.join(__dirname, '..'),
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 1000,
     });
-    if (result.error || result.status !== 0) return null;
-    const sha = String(result.stdout || '').trim();
-    return sha || null;
+    if (result.error || result.status !== 0) return unknown;
+    const [gitShaFull, gitSha] = result.stdout.trim().split('\n');
+    return gitShaFull && gitSha ? { gitShaFull, gitSha } : unknown;
   } catch (err) {
-    return null;
+    return unknown;
   }
 }
 
 const BOOT_INFO = Object.freeze({
   packageVersion: packageJson.version || null,
-  gitSha: readGitSha(),
+  ...readGitRevision(),
   startedAt: new Date().toISOString(),
   bootId: randomUUID(),
 });
@@ -1089,6 +1092,11 @@ function normalizeAuthProbes(opts) {
 
 function createApp(options = {}) {
   const app = express();
+  const inflight = createInflight();
+  app.use(inflight.http);
+  const control = createDeployControl({ socketPath: options.controlSocket, inflight });
+  app.deployControl = control;
+  let bootConfigValid = true;
   app.bootInfo = BOOT_INFO;
   // supertest 7.2.2 calls app.listen(0) and then app.address() on the original
   // app object. Express apps do not expose server.address(), so keep a narrow
@@ -1127,7 +1135,7 @@ function createApp(options = {}) {
   const publicDir = path.join(__dirname, 'public');
   const sealedObserve = sealObserveState({ dir: observeDir, authToken, publicDir });
   if (observeDir && !sealedObserve.on) console.warn(sealedObserve.code);
-  const sessionHubActive = options.sessionHubActive === undefined ? computeSessionHubActive({
+  let sessionHubActive = options.sessionHubActive === undefined ? computeSessionHubActive({
     observeState: sealedObserve, authToken, managedPaths: options.sessionHubManagedPaths,
     resolveBinary: options.sessionHubResolveClaudeBinary,
   }) : options.sessionHubActive === true;
@@ -1197,36 +1205,48 @@ function createApp(options = {}) {
 
   // SQLite database
   const dbPath = options.dbPath || process.env.PALANTIR_DB || path.join(__dirname, 'palantir.db');
-  const { db, migrate, close: closeDb } = createDatabase(dbPath);
+  const { db, migrate, close: closeDb } = options.database ?? createDatabase(dbPath);
   migrate();
   const registry = require('./services/fleetSnapshotRegistry').createFleetSnapshotRegistry(db);
   const observeState = Object.freeze({ ...sealedObserve, hiddenMachines: registry.hidden, machineLabels: registry.labels });
   const snapshotRefreshService = createSnapshotRefreshService({
-    registry, ...options.snapshotRefreshServiceOptions, observeState,
+    registry, ...options.snapshotRefreshServiceOptions, observeState, inflight, deployControl: control,
   });
   app.snapshotRefreshService = snapshotRefreshService;
+  bootConfigValid &&= snapshotRefreshService.configValid;
   const sessionAnswers = options.sessionAnswers === undefined
     ? process.env.PALANTIR_SESSION_ANSWERS !== '0' : options.sessionAnswers === true;
   const sessionHubAnswers = sessionAnswers && (options.sessionHubAnswers === undefined
     ? process.env.PALANTIR_SESSION_HUB_ANSWERS !== '0' : options.sessionHubAnswers === true);
   const answerQueryService = sessionAnswers ? (options.answerQueryService || createAnswerQueryService({
-    registry, ...options.answerQueryServiceOptions, observeState, store: options.observeSnapshotStore,
+    registry, ...options.answerQueryServiceOptions, observeState, store: options.observeSnapshotStore, inflight, deployControl: control,
   })) : null;
   app.answerQueryService = answerQueryService;
+  bootConfigValid &&= answerQueryService?.configValid !== false;
   const managerWorkEnabled = options.managerWorkEnabled ?? process.env.PALANTIR_MANAGER_WORK === '1';
-  const sessionHubService = sessionHubActive ? createSessionHubService({
-    baseUrl: () => {
-      const address = lastServer?.address();
-      if (!address || typeof address === 'string') return null;
-      const host = ['::', '0.0.0.0'].includes(address.address) ? '127.0.0.1' : address.address;
-      return `http://${host.includes(':') ? `[${host}]` : host}:${address.port}`;
-    },
-    ...options.sessionHubServiceOptions,
-    answers: sessionHubAnswers, managerWork: managerWorkEnabled,
-    store: options.sessionHubServiceOptions?.store || createAssistantStore(db),
-    ...(options.sessionHubManagedPaths ? { managedPaths: options.sessionHubManagedPaths } : {}),
-    ...(options.sessionHubResolveClaudeBinary ? { resolveBinary: options.sessionHubResolveClaudeBinary } : {}),
-  }) : null;
+  let sessionHubService = null;
+  if (sessionHubActive) {
+    try {
+      sessionHubService = createSessionHubService({
+        baseUrl: () => {
+          const address = lastServer?.address();
+          if (!address || typeof address === 'string') return null;
+          const host = ['::', '0.0.0.0'].includes(address.address) ? '127.0.0.1' : address.address;
+          return `http://${host.includes(':') ? `[${host}]` : host}:${address.port}`;
+        },
+        ...options.sessionHubServiceOptions,
+        answers: sessionHubAnswers, managerWork: managerWorkEnabled, inflight, deployControl: control,
+        store: options.sessionHubServiceOptions?.store || createAssistantStore(db),
+        ...(options.sessionHubManagedPaths ? { managedPaths: options.sessionHubManagedPaths } : {}),
+        ...(options.sessionHubResolveClaudeBinary ? { resolveBinary: options.sessionHubResolveClaudeBinary } : {}),
+      });
+    } catch (err) {
+      if (!options.controlSocket) throw err;
+      bootConfigValid = false;
+      sessionHubActive = false;
+      console.warn('[boot] session_hub_recovery_failed');
+    }
+  }
   const sessionHubTokenProvider = options.sessionHubTokenProvider || sessionHubService || { current: () => null };
   const assistantMemory = sessionHubActive ? createAssistantMemoryService(db) : null;
   if (sessionHubService) {
@@ -1293,26 +1313,31 @@ function createApp(options = {}) {
   // L2 P1b: user-scoped Master memory (governed top-K retrieval). Injected into
   // conversationService for Top-manager user-payload prepend + the /api/master-memory router.
   const masterMemoryService = createMasterMemoryService(db, eventBus);
-  const masterMemoryDecayScheduler = startMasterMemoryDecayScheduler({ masterMemoryService });
+  let masterMemoryDecayScheduler = null;
+  control.onAdmission(() => {
+    masterMemoryDecayScheduler = startMasterMemoryDecayScheduler({ masterMemoryService });
+  });
   const xprojectScanEnabled = options.masterMemoryXprojectScanEnabled
     ?? (process.env.PALANTIR_MASTER_XPROJECT_SCAN !== '0');
-  const masterMemoryXprojectScanner = xprojectScanEnabled
-    ? startMasterMemoryXprojectScanner({
+  let masterMemoryXprojectScanner = {
+    disabled: true,
+    tick: () => null,
+    schedule: () => false,
+    stop() {},
+    clearInterval() {},
+    get interval() { return null; },
+    get timer() { return null; },
+  };
+  if (xprojectScanEnabled) control.onAdmission(() => {
+    masterMemoryXprojectScanner = startMasterMemoryXprojectScanner({
       masterMemoryService,
       eventBus,
       intervalMs: options.masterMemoryXprojectScanIntervalMs ?? process.env.PALANTIR_MASTER_XPROJECT_SCAN_INTERVAL_MS,
       debounceMs: options.masterMemoryXprojectScanDebounceMs ?? process.env.PALANTIR_MASTER_XPROJECT_SCAN_DEBOUNCE_MS,
       limit: options.masterMemoryXprojectScanLimit,
-    })
-    : {
-      disabled: true,
-      tick: () => null,
-      schedule: () => false,
-      stop() {},
-      clearInterval() {},
-      get interval() { return null; },
-      get timer() { return null; },
-    };
+    });
+  });
+
   // Phase 10B: Worker Preset service. Created before taskService so that
   // taskService can validate preferred_preset_id at the service layer (D2c).
   const presetService = createPresetService(db, {
@@ -1327,6 +1352,21 @@ function createApp(options = {}) {
     cancelPendingForRun(...args) { return questionService.cancelPendingForRun(...args); },
   };
   const runService = createRunService(db, eventBus, questionServiceFacade);
+  const ownedRunIds = new Set();
+  if (options.controlSocket) {
+    const activeStatuses = new Set(['running', 'queued', 'materializing']);
+    eventBus.subscribe(event => {
+      const run = event.channel === 'run:status' && event.data?.run;
+      if (!run?.id) return;
+      if (activeStatuses.has(run.status)) ownedRunIds.add(run.id);
+      else ownedRunIds.delete(run.id);
+    });
+    const activeRuns = db.prepare(`
+      SELECT count(*) AS count FROM runs
+      WHERE status IN ('running','queued','materializing') AND id IN (SELECT value FROM json_each(?))
+    `);
+    inflight.observe('agent_runs', () => activeRuns.get(JSON.stringify([...ownedRunIds])).count);
+  }
   questionService = createQuestionService(db, eventBus, {
     runService,
     onRunCreated(run) {
@@ -1462,7 +1502,7 @@ function createApp(options = {}) {
     // recovery nor opts into boot drain must keep the gate OPEN, or every one of
     // its spawns strands as queued. This mirrors the pre-existing shouldBootDrain
     // seam so the two can never diverge.
-    admissionStartsClosed: Boolean(options.forceBootDrain) || !process.env.NODE_TEST_CONTEXT,
+    admissionStartsClosed: Boolean(options.controlSocket || options.forceBootDrain) || !process.env.NODE_TEST_CONTEXT,
   });
 
   // G4b §5j: goal 산출물 전달. Fires when a goal task is marked 'done' (the
@@ -1587,7 +1627,7 @@ function createApp(options = {}) {
     eventBus,
     managerMessageQueueService,
   });
-  managerMessageQueueService.start();
+  control.onAdmission(() => managerMessageQueueService.start());
   // OS: Operator-owned durable schedules. The service owns persisted schedule
   // and invocation state; the driver only materializes due rows and delivers
   // them through conversationService so identity/memory routing stays unified.
@@ -1604,6 +1644,7 @@ function createApp(options = {}) {
     nodeService,
     verifyCheckService,
     runService,
+    canStartWork: () => control.acceptsWork(),
     eventBus,
     intervalMs: options.operatorSchedulerIntervalMs
       ?? (Number.parseInt(process.env.PALANTIR_OPERATOR_SCHEDULER_INTERVAL_MS, 10) || 20000),
@@ -1614,8 +1655,18 @@ function createApp(options = {}) {
     runningStaleMs: options.operatorSchedulerRunningStaleMs
       ?? (Number.parseInt(process.env.PALANTIR_OPERATOR_SCHEDULER_RUNNING_STALE_MS, 10) || undefined),
   });
-  const operatorSchedulerEnabled = options.operatorSchedulerEnabled ?? !process.env.NODE_TEST_CONTEXT;
-  if (operatorSchedulerEnabled) operatorScheduler.start();
+  const operatorSchedulerEnabled = options.operatorSchedulerEnabled
+    ?? (!process.env.NODE_TEST_CONTEXT && process.env.PALANTIR_OPERATOR_SCHEDULER !== '0');
+  let operatorSchedulerStarted = false;
+  if (options.controlSocket) {
+    const activeInvocations = db.prepare(
+      "SELECT count(*) AS count FROM operator_invocations WHERE status IN ('claimed','delivering','running')"
+    );
+    inflight.observe('schedules', () => Math.max(activeInvocations.get().count, Number(Boolean(operatorScheduler.awaitDrain()))));
+  }
+  if (operatorSchedulerEnabled) control.onAdmission(() => {
+    operatorSchedulerStarted = Boolean(operatorScheduler.start());
+  });
   // v3 Phase 2+: whenever a manager slot (top or Operator) is cleared
   // — by explicit stop, liveness probe, or rotation — drop any lingering
   // parent-notice queue entries keyed by the dying run id so they cannot
@@ -1676,6 +1727,7 @@ function createApp(options = {}) {
       let missingReason = null;
 
       if (!distiller && !['auto', 'api', 'cli'].includes(requestedBackend)) {
+        bootConfigValid = false;
         missingReason = `Invalid PALANTIR_MEMORY_DISTILL_BACKEND: ${requestedBackend}`;
       } else if (!distiller && requestedBackend !== 'cli' && apiKey) {
         selectedBackend = 'anthropic_api';
@@ -1730,7 +1782,7 @@ function createApp(options = {}) {
           last_error: missingReason,
         };
         console.warn(`[memory-distill] scheduler NOT started: ${missingReason} (set PALANTIR_MEMORY_DISTILL=0 to silence)`);
-      } else {
+      } else control.onAdmission(() => {
         try {
           const distillService = createMemoryDistillService({ memoryService, distiller });
           const intervalMs = options.memoryDistillIntervalMs
@@ -1758,7 +1810,7 @@ function createApp(options = {}) {
           };
           console.warn(`[memory-distill] failed to start scheduler: ${err && err.message}`);
         }
-      }
+      });
     }
   }
   const getMemoryDistillStatus = () => ({ ...memoryDistillStatus });
@@ -1766,7 +1818,7 @@ function createApp(options = {}) {
   let nodeHeartbeatService = null;
   {
     const heartbeatEnabled = options.fleetHeartbeatEnabled ?? (process.env.PALANTIR_FLEET_HEARTBEAT === '1');
-    if (heartbeatEnabled) {
+    if (heartbeatEnabled) control.onAdmission(() => {
       try {
         const intervalMs = options.fleetHeartbeatIntervalMs
           ?? (Number.parseInt(process.env.PALANTIR_FLEET_HEARTBEAT_INTERVAL_MS, 10) || 30000);
@@ -1788,7 +1840,7 @@ function createApp(options = {}) {
       } catch (err) {
         console.warn(`[node-heartbeat] failed to start scheduler: ${err && err.message}`);
       }
-    }
+    });
   }
 
   // Operator P-B2c-2: folder-less specialist spawn service. flag-gated + UNROUTED
@@ -1845,6 +1897,12 @@ function createApp(options = {}) {
   });
 
   // Middleware
+  const deployGate = options.controlSocket ? createRequestGate(control, isSessionHubBrokerRequest, req => {
+    const header = req.headers.authorization;
+    if (!header?.startsWith('Bearer ')) throw new Error('turn_not_active');
+    sessionHubService.captureHubTurn(header.slice(7));
+  }) : undefined;
+  if (deployGate) app.use(deployGate);
   // Spec §5.2: gate before auth and body parsing, even for malformed POST bodies.
   const hubOffGate = createSessionHubOffGate(sessionHubActive);
   app.use('/api/session-hub', (req, res, next) => {
@@ -1857,7 +1915,7 @@ function createApp(options = {}) {
     return res.status(404).json({ error: 'answers_off', reason: 'answers_off' });
   });
   app.use('/api/observe', createObserveOffGate(observeState));
-  app.use(createSessionHubTokenGate(sessionHubTokenProvider));
+  app.use(createSessionHubTokenGate(sessionHubTokenProvider, control, sessionHubService));
   app.use('/api/observe', (req, res, next) => {
     if (!Object.hasOwn(req.headers, 'authorization')) return next();
     const header = req.headers.authorization;
@@ -1910,6 +1968,10 @@ function createApp(options = {}) {
       version: '2.0.0',
       packageVersion: BOOT_INFO.packageVersion,
       gitSha: BOOT_INFO.gitSha,
+      gitShaFull: BOOT_INFO.gitShaFull,
+      listenMode: options.listenMode ?? 'direct',
+      control: control.currentState(),
+      ready: control.isReady(),
       startedAt: BOOT_INFO.startedAt,
       bootId: BOOT_INFO.bootId,
       sessionHubActive,
@@ -1963,35 +2025,43 @@ function createApp(options = {}) {
     },
   });
   app.use('/api', auth);
+  // A request body may have started arriving before drain began.
+  if (deployGate) app.use(deployGate);
   const ownedSessionService = options.ownedSessionService || createOwnedSessionService({
-    runtimeDir: resolveSessionHostRuntimeDir(), ...options.ownedSessionServiceOptions,
+    runtimeDir: resolveSessionHostRuntimeDir(), ...options.ownedSessionServiceOptions, inflight, deployControl: control,
   });
   app.ownedSessionService = ownedSessionService;
-  app.use('/api/owned-sessions', createOwnedSessionsRouter({ service: ownedSessionService }));
-  app.use('/api/session-hub/snapshots', createSnapshotRefreshRouter({ service: snapshotRefreshService }));
+  app.use('/api/owned-sessions', createOwnedSessionsRouter({ service: ownedSessionService, postBodyGate: deployGate }));
+  app.use('/api/session-hub/snapshots', createSnapshotRefreshRouter({ service: snapshotRefreshService, postBodyGate: deployGate }));
   let managerWork;
   if (sessionHubService) {
     if (managerWorkEnabled) {
       const { createManagerWork } = require('./services/managerWork');
       const { createManagerWorkRouter } = require('./routes/managerWork');
-      const peers = options.managerWorkPeers ?? JSON.parse(process.env.PALANTIR_MANAGER_PEERS || '{}');
-      managerWork = createManagerWork({ db, nodeService, owned: ownedSessionService, peers });
-      app.use('/api/session-hub/work', createManagerWorkRouter({ work: managerWork, hub: sessionHubService }));
+      try {
+        const peers = options.managerWorkPeers ?? JSON.parse(process.env.PALANTIR_MANAGER_PEERS || '{}');
+        managerWork = createManagerWork({ db, nodeService, owned: ownedSessionService, peers, inflight, deployControl: control });
+        app.use('/api/session-hub/work', createManagerWorkRouter({ work: managerWork, hub: sessionHubService, postBodyGate: deployGate }));
+      } catch (err) {
+        if (!options.controlSocket || !(err instanceof SyntaxError || err.code === 'invalid_manager_peers')) throw err;
+        bootConfigValid = false;
+        console.warn('[boot] invalid_manager_peers');
+      }
     }
-    app.use('/api/session-hub/chat', createSessionHubChatRouter({ service: sessionHubService }));
+    app.use('/api/session-hub/chat', createSessionHubChatRouter({ service: sessionHubService, postBodyGate: deployGate }));
     app.use('/api/session-hub/memory', createSessionHubMemoryRouter({
       memory: assistantMemory, service: sessionHubService, provider: sessionHubTokenProvider,
-      clock: options.sessionHubClock,
+      clock: options.sessionHubClock, postBodyGate: deployGate,
     }));
   }
   app.use('/api/session-hub', createSessionHubRouter({
     state: observeState, store: options.observeSnapshotStore, provider: sessionHubTokenProvider,
     clock: options.sessionHubClock, history: sessionHubService,
-    answers: sessionHubAnswers, answerService: answerQueryService, hub: sessionHubService,
+    answers: sessionHubAnswers, answerService: answerQueryService, hub: sessionHubService, deployControl: control,
   }));
   app.use('/api/session-hub', sessionHubErrorHandler);
   app.use('/api/observe', createObserveRouter({ state: observeState, store: options.observeSnapshotStore,
-    answers: sessionAnswers, answerService: answerQueryService, parseJson }));
+    answers: sessionAnswers, answerService: answerQueryService, parseJson, deployControl: control, postBodyGate: deployGate }));
   app.use('/api/observe', observeErrorHandler);
   app.use('/api/agent-context', createAgentContextRouter({
     goalFeatureActive,
@@ -2052,7 +2122,7 @@ function createApp(options = {}) {
   app.use('/api/agents', createAgentsRouter({ agentProfileService, providerRegistry, authResolverOpts }));
   app.use('/api/events', createEventsRouter({ eventBus }));
   app.use('/api/claude-sessions', createClaudeSessionsRouter());
-  app.use('/api/manager', createManagerRouter({ runService, streamJsonEngine, managerAdapterFactory, managerRegistry, conversationService, eventBus, projectService, projectBriefService, agentProfileService, operatorProfileService, operatorCleanupService, operatorSpawnService, skillPackService, nodeService, operatorInstanceService, modelPolicyService, isSpecialistAvailable, authResolverOpts, actorTokens: actorTokenPolicy, managerCapabilityTokenService, managerApiEndpoints, goalFeatureActive }));
+  app.use('/api/manager', createManagerRouter({ runService, streamJsonEngine, managerAdapterFactory, managerRegistry, conversationService, eventBus, projectService, projectBriefService, agentProfileService, operatorProfileService, operatorCleanupService, operatorSpawnService, skillPackService, nodeService, operatorInstanceService, modelPolicyService, isSpecialistAvailable, authResolverOpts, actorTokens: actorTokenPolicy, managerCapabilityTokenService, managerApiEndpoints, goalFeatureActive, onAdmission: control.onAdmission }));
   app.use('/api/conversations', createConversationsRouter({ conversationService, runService }));
   // Operator P-B2c-3: specialist entry. Mounted ONLY when the feature is enabled
   // (specialistService is null unless PALANTIR_OPERATOR_SPECIALIST=1 + a backend),
@@ -2085,23 +2155,34 @@ function createApp(options = {}) {
   // never got cleaned. Reversing keeps a single cleanup authority (the
   // run:ended subscriber) instead of duplicating teardown logic in the
   // recovery path (Codex-agreed option A).
-  lifecycleService.startMonitoring();
+  control.onAdmission(() => lifecycleService.startMonitoring());
   // Boot drain restarts queued worker runs after a restart. Skip under the
   // node test runner by default: createApp() in tests would otherwise claim
   // (→running) any seeded queued rows, hit the P0 spawn guard, and corrupt
   // them to failed/retry. Tests that exercise boot drain pass forceBootDrain.
   const shouldBootDrain = options.forceBootDrain || !process.env.NODE_TEST_CONTEXT;
-  const recovered = lifecycleService.recoverOrphanSessions();
-  Promise.resolve(recovered)
+  const orphanRecovery = lifecycleService.recoverOrphanSessions();
+  const bootRecovery = options.controlSocket
+    ? Promise.all([orphanRecovery, sessionHubService?.bootRecovery]).then(([sessions, hubCleanup]) => {
+      if (sessions.some(session => /(?:^|_)failed$/.test(session.status))) {
+        throw new Error('orphan_recovery_incomplete');
+      }
+      if (hubCleanup && hubCleanup.result !== 'complete') throw new Error('session_hub_cleanup_incomplete');
+      return sessions;
+    })
+    : Promise.resolve(orphanRecovery);
+  bootRecovery
     .then((sessions) => {
-      // Recovery completion is the boot readiness boundary. Open first so the
-      // async drain below and direct API dispatch share the same admission rule.
-      lifecycleService.openAdmission();
+      for (const session of sessions) {
+        if (['reattached', 'unknown_preserved'].includes(session.status)) ownedRunIds.add(session.runId);
+      }
       if (sessions.length > 0) {
         console.log(`[app] Recovered ${sessions.length} orphan session(s)`);
       }
-      if (shouldBootDrain) {
-        Promise.resolve(lifecycleService.drainAllQueues())
+      // Recovery and deployment admission must both complete before queued work starts.
+      control.onAdmission(() => {
+        lifecycleService.openAdmission();
+        if (shouldBootDrain) Promise.resolve(lifecycleService.drainAllQueues())
           .then((started) => {
             if (started > 0) {
               console.log(`[app] Started ${started} queued worker run(s)`);
@@ -2110,12 +2191,13 @@ function createApp(options = {}) {
           .catch((err) => {
             console.warn(`[app] Queue boot drain failed: ${err.message}`);
           });
-      }
+      });
+      if (bootConfigValid) control.markReady();
     })
     .catch((err) => {
       // Failure must not brick API dispatch, but automatically draining an
       // ownership state we failed to recover could overlap an orphan worker.
-      lifecycleService.openAdmission();
+      if (!options.controlSocket) lifecycleService.openAdmission();
       console.warn(`[app] Orphan session recovery failed: ${err.message}`);
       console.warn('[app] boot:drain_skipped_recovery_failed');
     });
@@ -2124,67 +2206,69 @@ function createApp(options = {}) {
   // redrive undelivered outbox effects (goal:verdict/exhausted/error) and repair
   // missed retry-child wakeups. No-op when no goal runs exist. Gated with boot
   // drain so the node test runner doesn't settle/spawn seeded rows.
-  if (shouldBootDrain && typeof lifecycleService.sweepGoalVerdicts === 'function') {
-    try {
-      const { swept, reconciled } = lifecycleService.sweepGoalVerdicts();
-      if (swept > 0 || reconciled > 0) {
-        console.log(`[app] Goal verdict sweep: settled ${swept}, reconciled ${reconciled}`);
-      }
-    } catch (err) {
-      console.warn(`[app] Goal verdict sweep failed: ${err.message}`);
-    }
-  }
-  // G2b §5k-1: boot re-harvest of retained 'captured' remote deliverable
-  // workspaces (a transient bundle failure kept the workspace instead of losing
-  // the artifact). Re-attempts the bundle WITHOUT re-review; on success bundles +
-  // reclaims the remote workspace. Gated + fire-and-forget (never blocks boot).
-  if (shouldBootDrain && harvestService && typeof harvestService.reharvestRemoteDeliverable === 'function') {
-    try {
-      const captured = runService.listCapturedDeliverableRuns();
-      if (captured.length > 0) {
-        console.log(`[app] Re-harvesting ${captured.length} retained deliverable workspace(s)`);
-        for (const r of captured) {
-          Promise.resolve(harvestService.reharvestRemoteDeliverable(r)).catch((err) => {
-            console.warn(`[app] Deliverable re-harvest failed for run ${r.id}: ${err.message}`);
-          });
-        }
-      }
-    } catch (err) { console.warn(`[app] Deliverable re-harvest scan failed: ${err.message}`); }
-  }
-  // G4a: Gate 2 review re-drive. Boot once + a MANDATORY periodic timer so a
-  // runtime send-failure (marker absent, claim released) is re-dispatched within
-  // one interval — boot-only recovery would leave it stuck until restart (codex
-  // plan-review BLOCKER). Gated off the node test runner (like the other sweeps);
-  // tests drive pmAutoReview.reviewSweep() directly. Timer is unref'd + cleared in
-  // shutdown.
-  // INVARIANT (codex diff-review SERIOUS): Palantir Console runs as a SINGLE
-  // server process. The _reviewInFlight claim + this scheduler are per-process;
-  // two live createApp() instances on the same DB could each pass their own Set
-  // and double-send before either marker is written. Running two writers against
-  // one DB is unsupported — the durable marker still bounds it to at-most one
-  // duplicate. Revisit if this ever runs multi-process/clustered.
   let gate2ReviewSweepTimer = null;
-  if (shouldBootDrain && pmAutoReview && typeof pmAutoReview.reviewSweep === 'function') {
-    try { pmAutoReview.reviewSweep(); } catch (err) { console.warn(`[app] Gate 2 review boot sweep failed: ${err.message}`); }
-    if (!process.env.NODE_TEST_CONTEXT) {
-      gate2ReviewSweepTimer = setInterval(() => {
-        try { pmAutoReview.reviewSweep(); } catch (err) { console.warn(`[app] Gate 2 review periodic sweep failed: ${err.message}`); }
-      }, 60000);
-      if (typeof gate2ReviewSweepTimer.unref === 'function') gate2ReviewSweepTimer.unref();
-    }
-  }
-  // P0b-1: cleanupStaleTerminalWorktrees is async now — fire-and-forget with
-  // observability (a bare call would compare a Promise to 0 and never log,
-  // and a rejection would be unhandled — Codex P0b-1 review, SERIOUS).
-  Promise.resolve(lifecycleService.cleanupStaleTerminalWorktrees())
-    .then((staleWorktrees) => {
-      if (staleWorktrees > 0) {
-        console.log(`[app] Cleaned ${staleWorktrees} stale terminal worktree(s)`);
+  control.onAdmission(() => {
+    if (shouldBootDrain && typeof lifecycleService.sweepGoalVerdicts === 'function') {
+      try {
+        const { swept, reconciled } = lifecycleService.sweepGoalVerdicts();
+        if (swept > 0 || reconciled > 0) {
+          console.log(`[app] Goal verdict sweep: settled ${swept}, reconciled ${reconciled}`);
+        }
+      } catch (err) {
+        console.warn(`[app] Goal verdict sweep failed: ${err.message}`);
       }
-    })
-    .catch((err) => {
-      console.warn(`[app] Stale terminal worktree cleanup failed: ${err.message}`);
-    });
+    }
+    // G2b §5k-1: boot re-harvest of retained 'captured' remote deliverable
+    // workspaces (a transient bundle failure kept the workspace instead of losing
+    // the artifact). Re-attempts the bundle WITHOUT re-review; on success bundles +
+    // reclaims the remote workspace. Gated + fire-and-forget (never blocks boot).
+    if (shouldBootDrain && harvestService && typeof harvestService.reharvestRemoteDeliverable === 'function') {
+      try {
+        const captured = runService.listCapturedDeliverableRuns();
+        if (captured.length > 0) {
+          console.log(`[app] Re-harvesting ${captured.length} retained deliverable workspace(s)`);
+          for (const r of captured) {
+            Promise.resolve(harvestService.reharvestRemoteDeliverable(r)).catch((err) => {
+              console.warn(`[app] Deliverable re-harvest failed for run ${r.id}: ${err.message}`);
+            });
+          }
+        }
+      } catch (err) { console.warn(`[app] Deliverable re-harvest scan failed: ${err.message}`); }
+    }
+    // G4a: Gate 2 review re-drive. Boot once + a MANDATORY periodic timer so a
+    // runtime send-failure (marker absent, claim released) is re-dispatched within
+    // one interval — boot-only recovery would leave it stuck until restart (codex
+    // plan-review BLOCKER). Gated off the node test runner (like the other sweeps);
+    // tests drive pmAutoReview.reviewSweep() directly. Timer is unref'd + cleared in
+    // shutdown.
+    // INVARIANT (codex diff-review SERIOUS): Palantir Console runs as a SINGLE
+    // server process. The _reviewInFlight claim + this scheduler are per-process;
+    // two live createApp() instances on the same DB could each pass their own Set
+    // and double-send before either marker is written. Running two writers against
+    // one DB is unsupported — the durable marker still bounds it to at-most one
+    // duplicate. Revisit if this ever runs multi-process/clustered.
+    if (shouldBootDrain && pmAutoReview && typeof pmAutoReview.reviewSweep === 'function') {
+      try { pmAutoReview.reviewSweep(); } catch (err) { console.warn(`[app] Gate 2 review boot sweep failed: ${err.message}`); }
+      if (!process.env.NODE_TEST_CONTEXT) {
+        gate2ReviewSweepTimer = setInterval(() => {
+          try { pmAutoReview.reviewSweep(); } catch (err) { console.warn(`[app] Gate 2 review periodic sweep failed: ${err.message}`); }
+        }, 60000);
+        if (typeof gate2ReviewSweepTimer.unref === 'function') gate2ReviewSweepTimer.unref();
+      }
+    }
+    // P0b-1: cleanupStaleTerminalWorktrees is async now — fire-and-forget with
+    // observability (a bare call would compare a Promise to 0 and never log,
+    // and a rejection would be unhandled — Codex P0b-1 review, SERIOUS).
+    Promise.resolve(lifecycleService.cleanupStaleTerminalWorktrees())
+      .then((staleWorktrees) => {
+        if (staleWorktrees > 0) {
+          console.log(`[app] Cleaned ${staleWorktrees} stale terminal worktree(s)`);
+        }
+      })
+      .catch((err) => {
+        console.warn(`[app] Stale terminal worktree cleanup failed: ${err.message}`);
+      });
+  });
   // Skill Packs: clean up orphan MCP config files from previous runs
   const mcpCleaned = lifecycleService.cleanupOrphanMcpConfigs();
   if (mcpCleaned > 0) {
@@ -2197,6 +2281,20 @@ function createApp(options = {}) {
   // algorithm. Production callers have no reason to reach for it.
   app.managerRegistry = managerRegistry;
   app.closeDb = closeDb;
+  app.deployStatusInfo = {
+    bootId: BOOT_INFO.bootId,
+    gitShaFull: BOOT_INFO.gitShaFull,
+    dbPath: options.database?.dbPath ?? null,
+    services: {
+      agentApi: actorTokenPolicy.capabilitiesEnabled,
+      get operatorScheduler() { return operatorSchedulerStarted; },
+      get memoryDistill() { return !!memoryDistillScheduler; },
+      sessionHub: !!sessionHubService,
+      managerWork: !!managerWork,
+      snapshotRefresh: snapshotRefreshService.started,
+      answers: !!(observeState.on && answerQueryService && answerQueryService.configValid !== false),
+    },
+  };
   // R2-B.2: tests need direct service access to craft run rows with a
   // worktree_path without spinning up the full tmux/adapter pipeline.
   // Production callers have no reason to touch these, but exposing them
@@ -2237,8 +2335,8 @@ function createApp(options = {}) {
     masterMemoryService, // L2 P1b: test seam for seeding/asserting Master memory
     compositionLedger, // A2-3a: test seam for asserting composition ledger entries
     memoryComposer, // S5-LEDGER: test seam — composer is the sole injection path
-    masterMemoryDecayScheduler,
-    masterMemoryXprojectScanner,
+    get masterMemoryDecayScheduler() { return masterMemoryDecayScheduler; },
+    get masterMemoryXprojectScanner() { return masterMemoryXprojectScanner; },
     composerFailureCounter, // Phase 0b: compose()-returned-null counter (diagnostic seam)
     specialistService, // Operator P-B2c-2: null unless PALANTIR_OPERATOR_SPECIALIST=1 (unrouted)
     operatorProfileService, // Operator Profile entity (PF-1)

@@ -1,3 +1,37 @@
+const listenMode = process.env.PALANTIR_LISTEN_MODE === 'socket' ? 'socket' : 'direct';
+let expectedListen;
+if (listenMode === 'socket') {
+  if (process.env.LISTEN_PID !== String(process.pid)
+    || process.env.LISTEN_FDS !== '1'
+    || process.env.LISTEN_FDNAMES !== 'palantir-http') {
+    console.error('[boot] invalid_socket_activation');
+    process.exit(1);
+  }
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith('LISTEN_')) delete process.env[key];
+  }
+  const { SocketAddress } = require('node:net');
+  expectedListen = SocketAddress.parse(process.env.PALANTIR_EXPECT_LISTEN ?? '');
+  if (!expectedListen?.port) {
+    console.error('[boot] invalid_expected_listen_address');
+    process.exit(1);
+  }
+  // Exercise the same spawn path as app children. Node may reuse descriptor
+  // 3 in the child, so check whether it is a socket instead of requiring EBADF.
+  const { spawnSync } = require('node:child_process');
+  const probe = spawnSync(process.execPath, ['-e', `
+    try {
+      if (require('node:fs').fstatSync(3).isSocket()) process.exit(1);
+    } catch (error) {
+      if (error.code !== 'EBADF') process.exit(1);
+    }
+  `], { stdio: 'ignore', timeout: 3000 });
+  if (probe.status !== 0) {
+    console.error('[boot] socket_activation_fd_inherited');
+    process.exit(1);
+  }
+}
+
 const {
   prepareActorTokenEnvironment,
   resolveDotEnvPath,
@@ -22,6 +56,7 @@ if (!process.env.PALANTIR_SKIP_DOTENV) {
 }
 
 const { createApp } = require('./app');
+const { createDatabase, openOwnedDatabase } = require('./db/database');
 const { bootstrapClaudeAuthFromEnv } = require('./services/authResolver');
 const { cleanupStaleTmuxStartupArtifacts } = require('./services/executionEngine');
 
@@ -40,10 +75,25 @@ if (staleTmuxArtifacts.prompts || staleTmuxArtifacts.capabilities) {
 }
 
 const port = process.env.PORT || 4177;
-const app = createApp(buildActorTokenAppOptions({
-  env: process.env,
-  actorTokenBootstrap,
-}));
+const dbPath = process.env.PALANTIR_DB || require('node:path').join(__dirname, 'palantir.db');
+const controlSocket = process.env.PALANTIR_CONTROL_SOCKET;
+const ownedDatabase = listenMode === 'socket' || Boolean(controlSocket) || process.env.PALANTIR_DB_OWNER_LOCK === '1';
+let database;
+let app;
+try {
+  if (dbPath === ':memory:' && ownedDatabase) throw new Error('invalid_database_path');
+  database = ownedDatabase ? openOwnedDatabase(dbPath) : createDatabase(dbPath);
+  app = createApp({
+    ...buildActorTokenAppOptions({ env: process.env, actorTokenBootstrap }),
+    database,
+    listenMode,
+    controlSocket,
+  });
+} catch (err) {
+  database?.close();
+  console.error('[boot]', err);
+  process.exit(1);
+}
 
 // Bind policy (PR1 / NEW-S1 + P0-1): do NOT expose an unauthenticated
 // console to the network. Default to loopback. Allow 0.0.0.0 only when:
@@ -74,14 +124,34 @@ if (hasAuth && process.env.PALANTIR_AGENT_PROCESS_ISOLATION !== 'verified') {
 const bootInfo = app.bootInfo || {};
 console.log(`[boot] packageVersion=${bootInfo.packageVersion || 'null'} gitSha=${bootInfo.gitSha || 'null'} startedAt=${bootInfo.startedAt || 'null'} bootId=${bootInfo.bootId || 'null'}`);
 
-const server = app.listen(port, host, () => {
-  const display = host === '0.0.0.0' || host === '::' ? 'localhost' : host;
-  console.log(`Palantir Console running at http://${display}:${port}`);
-});
+const server = expectedListen ? app.listen({ fd: 3, backlog: 128 }) : app.listen(port, host);
 server.on('error', (err) => {
   const code = err?.code || err?.message || 'UNKNOWN';
   console.error(`[boot] listen failed on ${host}:${port}: ${code}`);
   process.exit(1);
+});
+server.once('listening', async () => {
+  if (expectedListen) {
+    const actual = server.address();
+    if (actual?.address !== expectedListen.address || actual.port !== expectedListen.port) {
+      console.error('[boot] socket_activation_address_mismatch');
+      process.exit(1);
+    }
+  }
+  if (!expectedListen && !controlSocket) {
+    const display = host === '0.0.0.0' || host === '::' ? 'localhost' : host;
+    console.log(`Palantir Console running at http://${display}:${port}`);
+    return;
+  }
+  try { await app.deployControl.listen(server, app.deployStatusInfo); }
+  catch (err) {
+    console.error('[boot] control socket failed:', err.message);
+    process.exit(1);
+  }
+  const address = server.address();
+  const display = ['0.0.0.0', '::'].includes(address.address) ? 'localhost'
+    : address.family === 'IPv6' ? `[${address.address}]` : address.address;
+  console.log(`Palantir Console running at http://${display}:${address.port}`);
 });
 
 // Graceful shutdown: wire OS signals to app.shutdown() which disposes
@@ -94,17 +164,20 @@ async function gracefulShutdown(signal) {
   // Watchdog FIRST: installed before any await so a hung in-flight distill drain
   // (or a rejecting app.shutdown) can never block exit (Codex BLOCKER).
   const configuredWatchdogMs = Number(process.env.PALANTIR_SHUTDOWN_WATCHDOG_MS);
-  const shutdownWatchdogMs = Number.isFinite(configuredWatchdogMs) && configuredWatchdogMs > 0
+  const watchdogMs = Number.isFinite(configuredWatchdogMs) && configuredWatchdogMs > 0
     ? configuredWatchdogMs
     : 20000;
+  const committed = app.deployControl.currentState() === 'committed';
+  const shutdownWatchdogMs = committed ? Math.min(2500, watchdogMs) : watchdogMs;
   const watchdog = setTimeout(() => {
     console.warn('[shutdown] Forcing exit after timeout');
-    process.exit(1);
+    process.exit(committed ? 0 : 1);
   }, shutdownWatchdogMs);
   watchdog.unref();
   // Refuse new connections BEFORE the (possibly slow) async cleanup, so requests
   // don't arrive against torn-down services / a closing DB (Codex SERIOUS).
-  server.close(() => console.log('[shutdown] HTTP server closed'));
+  app.deployControl.close();
+  if (!committed) server.close(() => console.log('[shutdown] HTTP server closed'));
   // PR5b: app.shutdown() may return a promise (waits for an in-flight distill
   // drain before closing the DB).
   try {

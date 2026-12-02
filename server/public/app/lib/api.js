@@ -17,9 +17,45 @@
 //     `Authorization: Bearer <tok>` header — the server middleware accepts
 //     either path.
 //
-// Intentionally NOT bundled with `apiFetchWithToast`: that wrapper depends
-// on the toast state, which lives in app.js. Pulling toast into a module
-// is a separate refactor.
+export const RESTARTING_MESSAGE = '배포 중입니다. 잠시 뒤 같은 요청으로 다시 시도합니다';
+export const RESTART_RECONNECT_MS = 1000;
+const restartingNotices = new Set();
+const restartingListeners = new Set();
+
+export function isRestarting(error) {
+  return error?.status === 503 && error.data?.error === 'restarting';
+}
+
+export function subscribeRestarting(listener) {
+  restartingListeners.add(listener);
+  listener(restartingNotices.size > 0);
+  return () => restartingListeners.delete(listener);
+}
+
+function showRestarting() {
+  const notice = Symbol();
+  restartingNotices.add(notice);
+  for (const listener of restartingListeners) listener(true);
+  return () => {
+    restartingNotices.delete(notice);
+    for (const listener of restartingListeners) listener(restartingNotices.size > 0);
+  };
+}
+
+function waitForRetry(ms, signal) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+}
 
 function redirectToLogin() {
   // Preserve where the user was trying to go so we can deep-link them back.
@@ -29,6 +65,79 @@ function redirectToLogin() {
 }
 
 export async function apiFetch(url, opts = {}) {
+  // Only callers with a stable, server-enforced request key opt in. The
+  // serialized body and all other fetch options are reused for each attempt.
+  const { restartRetry, restartRetrySignal, ...fetchOptions } = opts;
+  const method = (opts.method || 'GET').toUpperCase();
+  const submission = !['GET', 'HEAD', 'OPTIONS'].includes(method) ? Symbol() : null;
+  const trackSubmission = globalThis[Symbol.for('palantir.setSubmissionPending')];
+  if (submission) trackSubmission?.(submission, true);
+  const retryController = restartRetry ? new AbortController() : null;
+  const parentSignal = restartRetrySignal ?? fetchOptions.signal;
+  let retrySignal = fetchOptions.signal;
+  const abortOnNavigation = () => retryController.abort();
+  let waited = 0, nextDelay = 1000;
+  let hideNotice, unlinkParent;
+  if (retryController) {
+    const navigationSignal = retryController.signal;
+    retrySignal = navigationSignal;
+    if (parentSignal) {
+      const Signal = navigationSignal.constructor;
+      // Keep the caller's signal linked through response handoff to its view.
+      if (typeof Signal.any === 'function') {
+        retrySignal = Signal.any([parentSignal, navigationSignal]);
+      } else {
+        const abortFromParent = () => retryController.abort(parentSignal.reason);
+        if (parentSignal.aborted) abortFromParent();
+        else {
+          parentSignal.addEventListener('abort', abortFromParent, { once: true });
+          unlinkParent = () => parentSignal.removeEventListener('abort', abortFromParent);
+        }
+      }
+    }
+    // A caller can keep the in-flight request alive while canceling future retry waits.
+    if (!restartRetrySignal) fetchOptions.signal = retrySignal;
+    window.addEventListener('hashchange', abortOnNavigation);
+    window.addEventListener('pagehide', abortOnNavigation);
+  }
+  try {
+    // Start the first request in this call stack. Only retries wait.
+    retrySignal?.throwIfAborted();
+    let attempt = fetchJson(url, fetchOptions);
+    for (;;) {
+      try {
+        return await attempt;
+      } catch (error) {
+        // Once a keyed chain encounters drain, keep its budget through a
+        // transport interruption during the handoff as well.
+        const interruptedHandoff = restartRetry && waited > 0 && error instanceof TypeError;
+        if (retrySignal?.aborted || (!isRestarting(error) && !interruptedHandoff)) throw error;
+        hideNotice ??= showRestarting();
+        if (!restartRetry || waited >= 60000) {
+          setTimeout(hideNotice, 5000);
+          hideNotice = null;
+          throw error;
+        }
+        const delay = Math.min(nextDelay, 60000 - waited);
+        waited += delay;
+        nextDelay = Math.min(nextDelay * 2, 8000);
+        await waitForRetry(delay, retrySignal);
+      }
+      retrySignal?.throwIfAborted();
+      attempt = fetchJson(url, fetchOptions);
+    }
+  } finally {
+    hideNotice?.();
+    if (retryController) {
+      unlinkParent?.();
+      window.removeEventListener('hashchange', abortOnNavigation);
+      window.removeEventListener('pagehide', abortOnNavigation);
+    }
+    if (submission) trackSubmission?.(submission, false);
+  }
+}
+
+async function fetchJson(url, opts) {
   // `allowAppForbidden` — opt in to distinguishing an APPLICATION 403 from an
   // auth 403 (task_85d43f96). /api/fs answers 403 for "that path is outside
   // the node's exposed_roots" and "permission denied on the node", which the
@@ -92,7 +201,7 @@ export async function apiFetch(url, opts = {}) {
     // Preserve status + parsed body so callers can map specific failures to
     // friendly messages (e.g. ProjectsView 409/400/502 warm errors,
     // repoPreflightMessage reason codes). Message stays backward-compatible.
-    const err = new Error(data.error || `Request failed: ${res.status}`);
+    const err = new Error(data?.error || `Request failed: ${res.status}`);
     err.status = res.status;
     err.data = data;
     if (data && data.reason !== undefined) err.reason = data.reason;

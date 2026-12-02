@@ -13,7 +13,7 @@ const sshTransportErrors = new Set([
   'MCP_WRAPPER_RUNTIME_UNAVAILABLE',
 ]);
 
-function createManagerWorkRouter({ work, hub }) {
+function createManagerWorkRouter({ work, hub, postBodyGate }) {
   const router = express.Router();
   const resolutionConsent = (req) => ({
     remoteStoppedConfirmed: req.body?.remote_stopped_confirmed === true,
@@ -73,6 +73,7 @@ function createManagerWorkRouter({ work, hub }) {
   });
   // An 8000-byte instruction can occupy up to 48000 bytes after JSON escaping.
   router.use(express.json({ limit: 65536 }));
+  if (postBodyGate) router.use(postBodyGate);
   router.get(
     '/targets',
     handle(async (req) => {
@@ -87,7 +88,7 @@ function createManagerWorkRouter({ work, hub }) {
           )
           .slice(0, 4);
         const refreshed = await Promise.allSettled(
-          pending.map((row) => work.inspect(req.workTurn.thread_id, row.id))
+          pending.map((row) => work.inspect(req.workTurn.thread_id, row.id, req.checkTurn))
         );
         const unavailable = new Set(
           pending.filter((row, i) => refreshed[i].status === 'rejected').map((row) => row.id)
@@ -115,7 +116,7 @@ function createManagerWorkRouter({ work, hub }) {
         };
       }
       if (typeof project !== 'string') throw error('invalid_project', 400);
-      const targets = await work.sessions(project, req.query.provider);
+      const targets = await work.sessions(project, req.query.provider, req.checkTurn);
       req.checkTurn();
       req.workBudget.targets.set(project, targets);
       return {
@@ -257,6 +258,7 @@ function createManagerWorkRouter({ work, hub }) {
   router.use((req, res) => res.status(404).json({ error: 'not_found' }));
   router.use((err, req, res, next) => {
     if (res.headersSent) return next(err);
+    if (err.code === 'invalid_operation') return res.status(501).json({ error: 'peer_outdated' });
     if (sshTransportErrors.has(err.code))
       return res.status(503).json({ error: 'host_unreachable', reason: 'host_unreachable' });
     const code =

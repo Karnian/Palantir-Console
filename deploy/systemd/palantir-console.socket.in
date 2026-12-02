@@ -1,0 +1,14 @@
+[Unit]
+Description=Palantir Console HTTP listener
+
+[Socket]
+ListenStream=@LISTEN@
+Accept=no
+FileDescriptorName=palantir-http
+FreeBind=yes
+Backlog=128
+FlushPending=no
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=sockets.target
