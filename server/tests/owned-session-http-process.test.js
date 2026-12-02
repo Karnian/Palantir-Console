@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { shortTempBase } = require('./helpers/short-temp-base');
 const { spawn } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
 const { poll } = require('./helpers/session-host-process');
@@ -36,7 +37,7 @@ async function settledControl(server, requestKey) {
   });
 }
 async function setup(t) {
-  const dir = fs.mkdtempSync('/private/tmp/owned-http-'); const children = [], controllers = [];
+  const dir = fs.mkdtempSync(path.join(shortTempBase(), 'owned-http-')); const children = [], controllers = [];
   let host;
   t.after(async () => {
     for (const controller of controllers) controller.abort();

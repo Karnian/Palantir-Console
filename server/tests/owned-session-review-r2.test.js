@@ -74,7 +74,7 @@ test('R2 13MiB SDK event relays placeholder and HTTP chunks reconstruct exact by
     offset += Buffer.byteLength(chunk.data); if (chunk.done) break;
   }
   assert.deepEqual(Buffer.concat(restored), Buffer.from(JSON.stringify({ message })));
-  const other = h.f.core.submit({ kind: 'start', cwd: '/private/tmp', request_key: h.f.key() }).session_id;
+  const other = h.f.core.submit({ kind: 'start', cwd: h.f.dir, request_key: h.f.key() }).session_id;
   assert.equal((await request(h.app).get(`/api/owned-sessions/${other}/chunks?source=event&ref=${placeholder.seq}&offset=0`)).status, 404);
   h.f.core.submit(h.f.req('close')); h.f.core.submit(h.f.req('delete'));
   assert.equal((await request(h.app).get(`/api/owned-sessions/${id}/chunks?source=event&ref=${placeholder.seq}&offset=0`)).status, 404);

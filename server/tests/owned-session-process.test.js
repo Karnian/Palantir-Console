@@ -3,13 +3,13 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const os = require('node:os');
+const { shortTempBase } = require('./helpers/short-temp-base');
 const { spawn } = require('node:child_process');
 const { createClient } = require('../sessionHost/launcher');
 const { createOwnedSessionService } = require('../services/ownedSessionService');
 const { poll, key } = require('./helpers/session-host-process');
 function processFixture(t, crash = false) {
-  const runtimeDir = fs.mkdtempSync(path.join('/private/tmp', 'owned-'));
+  const runtimeDir = fs.mkdtempSync(path.join(shortTempBase(), 'owned-'));
   const children = [], services = [];
   const entry = path.join(__dirname, 'helpers/owned-session-host-main.cjs');
   function launch() {

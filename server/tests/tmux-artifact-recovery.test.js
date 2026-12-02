@@ -83,7 +83,8 @@ function isolatedTmux(t, { requireServer = true } = {}) {
     }
     command('tmux', ['new-session', '-d', '-s', '__palantir_probe'], { stdio: 'pipe' });
     command('tmux', ['has-session', '-t', '__palantir_probe'], { stdio: 'pipe' });
-    command('tmux', ['kill-session', '-t', '__palantir_probe'], { stdio: 'pipe' });
+    // Keep the probe session until teardown. Killing the last session starts
+    // tmux server shutdown, which can race the next new-session on Linux CI.
   } catch (error) {
     t.skip(`dedicated tmux server unavailable: ${error.message}`);
     return null;

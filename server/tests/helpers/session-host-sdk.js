@@ -19,7 +19,7 @@ async function until(predicate, label = 'condition', timeout = 4000) {
   }
   throw Error(`Timed out: ${label}`);
 }
-async function fixture(t, sdk, config = {}, options = {}) {
+async function fixture(t, sdk, config = {}, { spawn: spawnChild = spawn, ...options } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh1-sdk-'));
   fs.writeFileSync(path.join(dir, 'fake-claude.json'), JSON.stringify(config));
   const probe = options.identityProbe || createFakeIdentityProbe();
@@ -30,7 +30,7 @@ async function fixture(t, sdk, config = {}, options = {}) {
     ...options,
     spawn(command, args, opts) {
       spawns.push({ command, args, opts });
-      const child = spawn(command, args, opts);
+      const child = spawnChild(command, args, opts);
       processes.push(child);
       return child;
     }

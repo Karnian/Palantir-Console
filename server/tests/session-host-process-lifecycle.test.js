@@ -167,10 +167,21 @@ test('X private file modes, capability absent from argv and env, launcher saniti
   }
   const capability = fs.readFileSync(path.join(h.runtimeDir, 'capability'), 'utf8');
   assert.match(capability, /^[a-f0-9]{64}$/);
-  // Failure of ps is a test failure, never a skipped security assertion.
-  const command = execFileSync('/bin/ps', ['-E', '-ww', '-o', 'command=', '-p', String(host.pid)], { encoding: 'utf8' });
-  assert.ok(command.includes('session-host-fake-main.cjs'));
-  for (const secret of [capability, 'private-palantir-value', 'sk-ant-oat-private']) assert.equal(command.includes(secret), false);
+  let argv, env;
+  if (process.platform === 'darwin') {
+    // BSD ps includes the environment in the command output with -E.
+    argv = env = execFileSync('/bin/ps', ['-E', '-ww', '-o', 'command=', '-p', String(host.pid)], { encoding: 'utf8' });
+  } else {
+    // Linux procfs exposes argv and the environment as separate NUL-delimited records.
+    argv = fs.readFileSync(`/proc/${host.pid}/cmdline`, 'utf8');
+    env = fs.readFileSync(`/proc/${host.pid}/environ`, 'utf8');
+    assert.ok(env.length > 0, 'host environment must be readable');
+  }
+  assert.ok(argv.includes('session-host-fake-main.cjs'));
+  for (const secret of [capability, 'private-palantir-value', 'sk-ant-oat-private']) {
+    assert.equal(argv.includes(secret), false);
+    assert.equal(env.includes(secret), false);
+  }
 });
 test('X SIGTERM with zero ownership exits cleanly and releases exclusion', options, async t => {
   const h = setup(t);

@@ -96,6 +96,10 @@ test('R2 never_started state is not actual execution evidence even with pid meta
 const fish = (process.env.PATH || '').split(path.delimiter).map(dir => path.join(dir, 'fish')).find(file => {
   try { fs.accessSync(file, fs.constants.X_OK); return true; } catch { return false; }
 });
+const zsh = '/bin/zsh';
+let zshSkip = false;
+// Ubuntu runners may omit zsh, just as some development hosts omit fish.
+try { fs.accessSync(zsh, fs.constants.X_OK); } catch { zshSkip = `${zsh} is unavailable`; }
 const nativeDir = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-r2 ' $ `-"));
 const executablePath = path.join(nativeDir, "record ' $ ` env");
 test.before(() => {
@@ -106,8 +110,9 @@ test.before(() => {
 test.after(() => fs.rmSync(nativeDir, { recursive: true, force: true }));
 const expectedEnv = { PATH: process.env.PATH, USER: "user ' $ ` spaced", LOGNAME: '', SHELL: '/bin/zsh',
   LANG: 'C', LC_ALL: 'C', LC_CTYPE: 'C', TMPDIR: nativeDir, TERM: 'xterm', HOME: "/home/recorded ' $ `" };
-for (const shell of ['/bin/sh', '/bin/bash', '/bin/zsh', fish || 'fish']) {
-  test(`R2 wrapped command runs identical cwd argv env in ${shell}`, { skip: shell === 'fish' ? 'fish is not installed' : false }, () => {
+for (const [shell, skip] of [['/bin/sh', false], ['/bin/bash', false], [zsh, zshSkip],
+  [fish || 'fish', !fish && 'fish is not installed']]) {
+  test(`R2 wrapped command runs identical cwd argv env in ${shell}`, { skip }, () => {
     const command = buildHandoffCommand({ cwd: nativeDir, home: expectedEnv.HOME, executablePath,
       claudeSessionId: '12345678-1234-4234-8234-123456789abc' });
     assert.ok(command.startsWith("/bin/sh -c '"), 'command must select POSIX shell explicitly');
