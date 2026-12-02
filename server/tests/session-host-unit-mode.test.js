@@ -315,10 +315,23 @@ test('--no-idle-exit leaves the socket and core ticks running past idleMs', asyn
 test('unit template uses an empty environment and the fixed SH1 entry point', () => {
   const unit = fs.readFileSync(path.join(__dirname, '../../deploy/systemd/palantir-session-host.service.in'), 'utf8');
   const lines = unit.split('\n');
-  assert.ok(lines.includes('ExecStart=/usr/bin/env -i HOME=@HOME@ PATH=@PATH@ LANG=C.UTF-8 USER=@USER@ TMPDIR=@TMPDIR@ ' +
-    '@NODE@ @SH1_ROOT@/server/sessionHost/main.js --runtime-dir @RUNTIME_DIR@ --no-idle-exit'));
+  assert.ok(lines.includes('ExecStart=/usr/bin/env "-i" "HOME=@HOME@" "PATH=@PATH@" "LANG=C.UTF-8" "USER=@USER@" "TMPDIR=@TMPDIR@" ' +
+    '"@NODE@" "@SH1_ROOT@/server/sessionHost/main.js" "--runtime-dir" "@RUNTIME_DIR@" "--no-idle-exit"'));
   assert.doesNotMatch(unit, /EnvironmentFile|PALANTIR_TOKEN/);
   for (const directive of ['KillMode=mixed', 'TimeoutStopSec=60', 'Restart=on-failure', 'UMask=0077']) {
     assert.ok(lines.includes(directive), directive);
+  }
+});
+
+test('unit rendering refuses whitespace and systemd substitution characters', () => {
+  const { fillSessionHostUnit } = require('../../deploy/systemd/fillSessionHostUnit.cjs');
+  const values = { NODE: '/usr/bin/node', SH1_ROOT: '/opt/palantir', RUNTIME_DIR: '/run/user/1000/sh1',
+    HOME: '/home/palantir', PATH: '/usr/bin:/bin', USER: 'palantir', TMPDIR: '/tmp' };
+  const rendered = fillSessionHostUnit(values);
+  assert.match(rendered, /"\/usr\/bin\/node" "\/opt\/palantir\/server\/sessionHost\/main\.js" "--runtime-dir" "\/run\/user\/1000\/sh1"/);
+  assert.doesNotMatch(rendered, /@[A-Z0-9_]+@/);
+  for (const invalid of ['/run/session host', '/run/"host', "/run/'host", '/run/%h', '/run/$USER', '/run/\\host', '/run/host\x7f']) {
+    assert.throws(() => fillSessionHostUnit({ ...values, RUNTIME_DIR: invalid }),
+      { code: 'invalid_session_host_unit_value', field: 'RUNTIME_DIR' });
   }
 });
