@@ -7,12 +7,14 @@
 > **Direction (revised 2026-10-20, [direction brief](docs/specs/instruction-centric-direction-brief.md) §0.2)**
 > - Sessions started elsewhere (a terminal, Orca, ...) are **observed only**. Palantir does not send them instructions. Observation moves to the vendors' official hooks in SH2–SH3.
 > - **Orca is an optional integration and is off by default.** The core paths (observing sessions, status, instructions) work without Orca installed.
-> - The Manager can inspect Claude Code and Codex transcripts. With work delegation enabled it can also send instructions to managed Claude or Codex sessions in registered projects on connected nodes.
+> - The Manager can inspect Claude Code and Codex transcripts. Work delegation (`PALANTIR_MANAGER_WORK=1`) is off by default and kept off in production until SH1 S1-d is done (decided 2026-12-02). When enabled, the assistant only drafts; a human approves the exact instruction on its card before it is delivered to a managed session.
 > - The 3-tier delegation below (Top → Operator → Worker) is **dormant**. The code stays and is not deleted, but no new features go into it.
 
 ## Delegate across devices
 
-In an active authenticated session hub, set `PALANTIR_MANAGER_WORK=1` and restart the console. Send a message to review a proposal or use **작업 맡기기** to deliver an instruction to a matching owned session. For a new session, review its project settings and start it from the card. If startup takes longer, continue from the ready card. Use **관리 세션** to browse registered projects, open a session, or send a follow-up. The Manager thread retains each instruction, receipt, pending decision and correlated result.
+> Experimental and disabled in production (to be reconsidered at SH5). The following is for development and verification.
+
+In an active authenticated session hub, set `PALANTIR_MANAGER_WORK=1` and restart the console. Ask the Manager and the assistant prepares a draft. The card shows the original request, an assistant-authored marker, the machine, project and target session, and the full instruction; nothing is delivered until a human approves that exact version (the approval is recorded and must be renewed if the target or text changes). The assistant has no way to send on its own. For a new session, review its project settings and start it from the card. If startup takes longer, continue from the ready card. Use **관리 세션** to browse registered projects, open a session, or send a follow-up. The Manager thread retains each instruction, receipt, pending decision and correlated result.
 
 With session collection enabled, register an SSH execution node under **Resources → Nodes**. It appears in the Manager’s machine filter before its first collection. Select it and refresh to collect existing Claude and Codex sessions for that account. Project registration is needed for delegation. Renames and removals take effect without a server restart.
 
