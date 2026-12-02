@@ -1095,7 +1095,7 @@ function createApp(options = {}) {
   const app = express();
   const inflight = createInflight();
   app.use(inflight.http);
-  const control = createDeployControl({ socketPath: options.controlSocket, admitTimeoutMs: options.admitTimeoutMs, inflight });
+  const control = createDeployControl({ socketPath: options.controlSocket, inflight });
   app.deployControl = control;
   let bootConfigValid = true;
   app.bootInfo = BOOT_INFO;

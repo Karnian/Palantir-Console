@@ -253,11 +253,11 @@ test('held and draining gate work while an authenticated active C1 turn can cont
   assert.deepEqual(await control('cancel', id), { ok: true });
 });
 
-test('index reports control metadata, enforces socket permissions and admits on timeout', async t => {
+test('index reports control metadata, enforces socket permissions and waits for explicit admission', async t => {
   const root = testDirectory(t);
   const socketPath = path.join(root, 'run', 'control.sock');
   const app = startApp(t, { root, env: {
-    PALANTIR_CONTROL_SOCKET: socketPath, PALANTIR_ADMIT_TIMEOUT_MS: '300',
+    PALANTIR_CONTROL_SOCKET: socketPath, PALANTIR_ADMIT_TIMEOUT_MS: '1',
   } });
   const output = await app.waitFor(/Palantir Console running at http:\/\/127\.0\.0\.1:\d+/);
   const port = Number(output.match(/127\.0\.0\.1:(\d+)/g).at(-1).split(':')[1]);
@@ -278,8 +278,9 @@ test('index reports control metadata, enforces socket permissions and admits on 
   for (const key of ['bootId', 'gitShaFull', 'ready']) assert.equal(response[key], status[key]);
   assert.equal(response.listenMode, 'direct');
   assert.equal(response.control, 'held');
-  await until(() => Date.now() > 0 && fs.existsSync(socketPath));
-  await new Promise(resolve => setTimeout(resolve, 320));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal((await controlRequest(socketPath, 'status')).state, 'held');
+  assert.deepEqual(await controlRequest(socketPath, 'admit', { deployId: 'start' }), { ok: true });
   assert.equal((await controlRequest(socketPath, 'status')).state, 'accepting');
 });
 
@@ -287,12 +288,11 @@ test('invalid configuration leaves health unready and refuses admission', async 
   const root = testDirectory(t);
   const socketPath = path.join(root, 'control.sock');
   const app = startApp(t, { root, env: {
-    PALANTIR_CONTROL_SOCKET: socketPath, PALANTIR_ADMIT_TIMEOUT_MS: '20', PALANTIR_SNAPSHOT_TARGETS: 'invalid',
+    PALANTIR_CONTROL_SOCKET: socketPath, PALANTIR_SNAPSHOT_TARGETS: 'invalid',
   } });
   await app.waitFor(/Palantir Console running/);
   assert.equal((await controlRequest(socketPath, 'status')).ready, false);
   assert.deepEqual(await controlRequest(socketPath, 'admit', { deployId: 'test' }), { ok: false, error: 'not_ready' });
-  await new Promise(resolve => setTimeout(resolve, 40));
   assert.equal((await controlRequest(socketPath, 'status')).state, 'held');
 });
 

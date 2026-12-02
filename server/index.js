@@ -85,7 +85,6 @@ try {
     database,
     listenMode,
     controlSocket: process.env.PALANTIR_CONTROL_SOCKET,
-    admitTimeoutMs: Number(process.env.PALANTIR_ADMIT_TIMEOUT_MS ?? 300_000),
   });
 } catch (err) {
   database?.close();

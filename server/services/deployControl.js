@@ -37,12 +37,10 @@ async function prepareSocket(socketPath) {
   fs.unlinkSync(socketPath);
 }
 
-function createDeployControl({ socketPath, admitTimeoutMs = 300_000, inflight }) {
+function createDeployControl({ socketPath, inflight }) {
   let state = socketPath ? 'held' : 'accepting';
   let ready = false;
   let deployId = null;
-  let admitExpired = false;
-  let admitTimer;
   let drainTimer;
   let deadlineMs;
   let controlServer;
@@ -51,7 +49,6 @@ function createDeployControl({ socketPath, admitTimeoutMs = 300_000, inflight })
   let metadata;
 
   function accepting(id = null) {
-    clearTimeout(admitTimer);
     clearTimeout(drainTimer);
     state = 'accepting';
     deployId = id;
@@ -65,7 +62,6 @@ function createDeployControl({ socketPath, admitTimeoutMs = 300_000, inflight })
 
   function markReady() {
     ready = true;
-    if (state === 'held' && admitExpired) accepting();
   }
 
   function acceptsWork(checkTurn) {
@@ -156,9 +152,6 @@ function createDeployControl({ socketPath, admitTimeoutMs = 300_000, inflight })
 
   async function listen(server, info) {
     if (!socketPath) return;
-    if (!Number.isSafeInteger(admitTimeoutMs) || admitTimeoutMs < 1 || admitTimeoutMs > MAX_TIMER_MS) {
-      throw new Error('invalid_admit_timeout');
-    }
     metadata = info;
     httpServer = server;
     await prepareSocket(socketPath);
@@ -171,16 +164,9 @@ function createDeployControl({ socketPath, admitTimeoutMs = 300_000, inflight })
         resolve();
       });
     });
-    admitTimer = setTimeout(() => {
-      if (state !== 'held') return;
-      admitExpired = true;
-      if (ready) accepting();
-    }, admitTimeoutMs);
-    admitTimer.unref();
   }
 
   function close() {
-    clearTimeout(admitTimer);
     clearTimeout(drainTimer);
     controlServer?.close();
   }
