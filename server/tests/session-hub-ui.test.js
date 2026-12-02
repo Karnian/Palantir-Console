@@ -587,7 +587,10 @@ test('all chat actions share one fetch spy and dedicated SSE; new threads keep m
     state: 'idle', generation: 0, messages: [], turnInProgress: false };
   class Source {
     constructor(url) { this.url = url; streams.push(this); }
-    addEventListener(name, callback) { assert.equal(name, 'snapshot'); this.receive = callback; }
+    addEventListener(name, callback) {
+      assert.ok(['snapshot', 'restarting'].includes(name));
+      if (name === 'snapshot') this.receive = callback;
+    }
     close() { this.closed = true; }
   }
   env.context.EventSource = Source;
@@ -1878,7 +1881,10 @@ function r5Sources(env) {
   const sources = [];
   env.context.EventSource = class {
     constructor(url) { assert.equal(url, '/api/session-hub/chat/stream'); sources.push(this); this.closed = false; }
-    addEventListener(name, callback) { assert.equal(name, 'snapshot'); this.receive = callback; }
+    addEventListener(name, callback) {
+      assert.ok(['snapshot', 'restarting'].includes(name));
+      if (name === 'snapshot') this.receive = callback;
+    }
     emit(value) { this.receive({ data: JSON.stringify(value) }); }
     close() { this.closed = true; }
   };

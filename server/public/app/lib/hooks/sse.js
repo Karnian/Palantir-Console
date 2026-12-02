@@ -10,6 +10,8 @@
 // can drop its 2s poll down to 10s without losing responsiveness.
 
 import { useState, useEffect, useRef } from '../../../vendor/hooks.module.js';
+import { RESTART_RECONNECT_MS } from '../api.js';
+import { hasPendingSubmissions, persistPendingSubmissions } from '../clientMessageKey.js';
 
 export const sseBroker = (() => {
   const subs = new Map(); // channel -> Set<callback>
@@ -39,9 +41,11 @@ export const sseBroker = (() => {
   };
 })();
 
-export function useSSE(listeners) {
+export function useSSE(listeners, refreshSnapshot) {
   const listenersRef = useRef(listeners);
   listenersRef.current = listeners;
+  const refreshRef = useRef(refreshSnapshot);
+  refreshRef.current = refreshSnapshot;
   const [connected, setConnected] = useState(false);
   // PR3a / ADD-3: cache the server_session_id across reconnects. On
   // silent EventSource auto-reconnect after a server restart, the new
@@ -53,12 +57,9 @@ export function useSSE(listeners) {
 
   useEffect(() => {
     let source;
-    try {
-      source = new EventSource('/api/events');
-    } catch {
-      return;
-    }
-    source.onopen = () => setConnected(true);
+    let reconnectTimer, reloadTimer;
+    let reloadScheduled = false;
+    let refreshOnOpen = false;
     const channels = [
       'task:created', 'task:updated', 'task:deleted',
       'run:created', 'run:status', 'run:completed', 'run:event',
@@ -82,47 +83,83 @@ export function useSSE(listeners) {
       'master_memory:candidate_created', 'master_memory:candidate_rejected',
       'master_memory:promoted', 'master_memory:evicted', 'master_memory:decayed',
     ];
-    channels.forEach((ch) => {
-      source.addEventListener(ch, (e) => {
-        try {
-          const data = JSON.parse(e.data);
-          // P2-8: publish every parsed event to the module broker so
-          // any hook that wants the frame (e.g. useConversation for
-          // `run:event`) can receive it without opening a second
-          // EventSource to the same endpoint. The per-channel callback
-          // map is still invoked — legacy contract preserved.
-          sseBroker.publish(ch, data);
-          const fn = listenersRef.current[ch];
-          if (fn) fn(data);
-        } catch { /* ignore parse errors */ }
-      });
-    });
-
-    // PR3a / ADD-3: server_session channel — emitted as the first frame
-    // on every SSE connect. If we have a cached id and the new one
-    // differs, trigger a full reload.
-    source.addEventListener('server_session', (e) => {
-      try {
-        const data = JSON.parse(e.data);
-        const newId = data && data.server_session_id;
-        if (!newId) return;
-        const prev = serverSessionRef.current;
-        if (prev && prev !== newId) {
-          // Server restarted under us — the cursor is stale. Full reload
-          // is the least-surprising option; a delta-replay would require
-          // a server-side cursor table we don't have.
+    const reloadWhenSettled = () => {
+      if (reloadScheduled) return;
+      reloadScheduled = true;
+      const deadline = Date.now() + 120000;
+      const check = () => {
+        if (!hasPendingSubmissions()) location.reload();
+        else if (Date.now() >= deadline) {
+          persistPendingSubmissions();
           location.reload();
-          return;
-        }
-        serverSessionRef.current = newId;
-      } catch { /* ignore */ }
-    });
-
-    source.onerror = () => {
-      setConnected(false);
-      // EventSource auto-reconnects
+        } else reloadTimer = setTimeout(check, 1000);
+      };
+      check();
     };
-    return () => { source.close(); setConnected(false); };
+    const reconnect = () => {
+      source?.close();
+      source = null;
+      setConnected(false);
+      reconnectTimer = setTimeout(connect, RESTART_RECONNECT_MS);
+    };
+    function connect() {
+      let stream;
+      try { stream = new EventSource('/api/events'); }
+      catch {
+        if (refreshOnOpen) reconnect();
+        return;
+      }
+      source = stream;
+      stream.onopen = () => {
+        if (source !== stream) return;
+        setConnected(true);
+        if (refreshOnOpen) {
+          refreshOnOpen = false;
+          refreshRef.current?.();
+        }
+      };
+      channels.forEach(ch => {
+        stream.addEventListener(ch, event => {
+          if (source !== stream) return;
+          try {
+            const data = JSON.parse(event.data);
+            sseBroker.publish(ch, data);
+            listenersRef.current[ch]?.(data);
+          } catch { /* ignore parse errors */ }
+        });
+      });
+      // Deployment control frames come from the SSE transport outside the event bus.
+      stream.addEventListener('restarting', () => {
+        if (source !== stream) return;
+        refreshOnOpen = true;
+        reconnect();
+      });
+      // The server's first frame identifies the boot that owns this stream.
+      stream.addEventListener('server_session', event => {
+        if (source !== stream) return;
+        let data;
+        try { data = JSON.parse(event.data); } catch { return; }
+        const newId = data?.bootId || data?.server_session_id;
+        if (!newId) return;
+        const previous = serverSessionRef.current;
+        serverSessionRef.current = newId;
+        if (previous && previous !== newId) reloadWhenSettled();
+      });
+      stream.onerror = () => {
+        if (source !== stream) return;
+        setConnected(false);
+        // EventSource only reconnects itself while it remains CONNECTING.
+        if (refreshOnOpen && stream.readyState === EventSource.CLOSED) reconnect();
+      };
+    }
+    connect();
+    return () => {
+      source?.close();
+      source = null;
+      clearTimeout(reconnectTimer);
+      clearTimeout(reloadTimer);
+      setConnected(false);
+    };
   }, []);
 
   return { connected };

@@ -4,8 +4,8 @@ import htm from '../../vendor/htm.module.js';
 import { useAssistantMemory } from '../lib/hooks/useAssistantMemory.js';
 import { ManagerWorkCards } from './ManagerWork.js';
 import { AssistantMemoryProposal } from './AssistantMemory.js';
-import { apiFetch } from '../lib/api.js';
-import { createClientMessageKey } from '../lib/clientMessageKey.js';
+import { apiFetch, RESTART_RECONNECT_MS } from '../lib/api.js';
+import { createClientMessageKey, setSubmissionPending } from '../lib/clientMessageKey.js';
 import { renderMarkdown } from '../lib/markdown.js';
 import { sessionEvidenceLabel } from '../lib/workBoard.js';
 const html = htm.bind(h);
@@ -142,6 +142,21 @@ const messageSignature = message => JSON.stringify([
 ]);
 const statusLabels = { idle: '중지됨', starting: '시작 중', running: '조회 준비됨', closing: '중지 중',
   closed: '종료됨', error: '오류' };
+const resendNotice = '서버가 다시 시작되어 질문이 전달되지 않았을 수 있습니다. 다시 보내 주세요.';
+const c1DraftStorageKey = 'palantir.c1.pending-draft.v1';
+const validC1Key = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+
+function readC1PendingDraft() {
+  try {
+    const request = JSON.parse(sessionStorage.getItem(c1DraftStorageKey));
+    if (typeof request?.text === 'string' && request.text.trim()
+        && validC1Key(request.request_id)
+        && (request.thread_id === undefined || validC1Key(request.thread_id))
+        && (request.delegate === undefined || request.delegate === true)) return request;
+  } catch { /* Storage may be unavailable. */ }
+  return null;
+}
+
 export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft, onOpenWork, onWorkContext }) {
   const [state, setState] = useState(initialState);
   const [threadList, setThreadList] = useState(null);
@@ -160,7 +175,8 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
     .map(message => message.memory_proposal_id);
   const memory = useAssistantMemory({ enabled: !!state.memory?.pending_count || !!proposalIds.length,
     refreshKey: `${state.epoch}:${state.memory?.revision}:${state.memory?.pending_count}:${proposalIds.join(',')}` });
-  const [text, setText] = useState('');
+  const [restoredDraft] = useState(readC1PendingDraft);
+  const [text, setText] = useState(restoredDraft?.text || '');
   const inputGeneration = useRef(0);
   const [busy, setBusy] = useState(false);
   const [synchronizing, setSynchronizing] = useState(false);
@@ -170,11 +186,29 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
   const [history, setHistory] = useState({ thread: null, messages: [], exhausted: false });
   const [fullMessages, setFullMessages] = useState({});
   const refreshingRows = useRef(new Set());
-  const [sendNotice, setSendNotice] = useState('');
+  const [sendNotice, setSendNotice] = useState(restoredDraft ? resendNotice : '');
   const inputRef = useRef(null);
   const scrollRef = useRef(null);
   const atBottom = useRef(true);
-  const retry = useRef(null);
+  const retry = useRef(restoredDraft);
+  const pendingDraft = useRef(null);
+  const clearPendingDraft = () => {
+    if (pendingDraft.current) setSubmissionPending('c1:' + pendingDraft.current.request_id, false);
+    pendingDraft.current = null;
+  };
+  const retainPendingDraft = request => {
+    const key = 'c1:' + request.request_id;
+    if (request.request_id !== pendingDraft.current?.request_id) clearPendingDraft();
+    pendingDraft.current = request;
+    setSubmissionPending(key, true, () => {
+      try { sessionStorage.setItem(c1DraftStorageKey, JSON.stringify(request)); }
+      catch { /* Storage may be unavailable. */ }
+    });
+  };
+  const clearRetry = () => {
+    retry.current = null;
+    clearPendingDraft();
+  };
   const paging = useRef(null);
   const currentThread = useRef(null);
   const alive = useRef(false);
@@ -205,57 +239,89 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
     epoch.current = value.epoch;
     version.current = value.version;
     applied.current++;
+    if (sameEpoch && currentThread.current !== value.thread_id
+        && retry.current && retry.current.thread_id !== value.thread_id) clearRetry();
     currentThread.current = value.thread_id;
-    if (sameEpoch && retry.current && retry.current.thread_id !== value.thread_id) retry.current = null;
     setState(value);
     return true;
   };
   useEffect(() => {
     alive.current = true;
     controller.current = new AbortController();
+    if (restoredDraft) {
+      retainPendingDraft(restoredDraft);
+      try { sessionStorage.removeItem(c1DraftStorageKey); }
+      catch { /* Storage may be unavailable. */ }
+    }
     const link = connection.current;
     let retryTimer;
     const current = generation => alive.current && generation === link.generation;
-    const openStream = generation => {
+    const openStream = (generation, afterRestart = false) => {
       if (!current(generation)) return;
       const source = new EventSource('/api/session-hub/chat/stream');
       link.source = source;
+      const active = () => current(generation) && link.source === source;
+      const reconnect = () => {
+        if (!active()) return;
+        link.source = null;
+        source.close();
+        retryTimer = setTimeout(() => { void synchronize(generation, true); }, RESTART_RECONNECT_MS);
+      };
+      source.addEventListener('restarting', reconnect);
       source.addEventListener('snapshot', event => {
-        if (!current(generation)) return;
+        if (!active()) return;
         try { applySnapshot(JSON.parse(event.data)); }
-        catch { if (current(generation)) setError('대화를 읽지 못했습니다.'); }
+        catch { if (active()) setError('대화를 읽지 못했습니다.'); }
       });
-      source.onopen = () => { if (current(generation)) setError(''); };
-      source.onerror = () => { if (current(generation)) setError('연결이 끊겼습니다. 다시 연결 중입니다.'); };
+      source.onopen = () => { if (active()) setError(''); };
+      source.onerror = () => {
+        if (!active()) return;
+        setError('연결이 끊겼습니다. 다시 연결 중입니다.');
+        if (afterRestart && source.readyState === EventSource.CLOSED && source.readyState !== undefined) reconnect();
+      };
     };
-    const synchronize = async generation => {
+    const finishSynchronization = (generation, afterRestart) => {
+      link.synchronizing = false; setSynchronizing(false); setError('');
+      openStream(generation, afterRestart);
+    };
+    const synchronize = async (generation, afterRestart = false) => {
       if (!current(generation)) return;
+      const requestedAt = applied.current;
       try {
         const value = await apiFetch('/api/session-hub/chat/state',
           { signal: controller.current.signal, allowAppForbidden: true });
         if (!current(generation)) return;
         if (!validSnapshot(value)) throw new Error('invalid_snapshot');
-        applySnapshot(value, undefined, true);
-        link.synchronizing = false; setSynchronizing(false); setError('');
-        openStream(generation);
+        // A deployment frame retires the stream. The HTTP snapshot confirms
+        // whether it also needs to retire the old chat actions.
+        if (afterRestart && epoch.current && value.epoch !== epoch.current) {
+          resynchronize.current(value);
+          return;
+        }
+        applySnapshot(value, afterRestart ? requestedAt : undefined, !afterRestart);
+        finishSynchronization(generation, afterRestart);
       } catch {
         if (!current(generation)) return;
         setError('대화를 읽지 못했습니다. 다시 연결 중입니다.');
-        retryTimer = setTimeout(() => { void synchronize(generation); }, 1000);
+        retryTimer = setTimeout(() => { void synchronize(generation, afterRestart); }, 1000);
       }
     };
-    resynchronize.current = () => {
+    resynchronize.current = canonicalSnapshot => {
       if (!alive.current || link.synchronizing) return;
       link.synchronizing = true; setSynchronizing(true);
       const generation = ++link.generation;
+      clearTimeout(retryTimer);
       link.source?.close(); link.source = null;
       controller.current.abort(); controller.current = new AbortController();
-      if (pending.current?.name === 'message') setSendNotice('서버가 다시 시작되어 질문이 '
-        + '전달되지 않았을 수 있습니다. 다시 보내 주세요.');
+      if (pending.current?.startingDraft) retry.current = pending.current.startingDraft;
+      if (pending.current?.name === 'message' || pendingDraft.current) setSendNotice(resendNotice);
       pending.current = null; paging.current = null;
       setBusy(false); setLocalTransition('');
       applied.current++; threadGeneration.current++; setThreadBusy(false);
-      void synchronize(generation);
+      if (canonicalSnapshot) {
+        applySnapshot(canonicalSnapshot, undefined, true);
+        finishSynchronization(generation, true);
+      } else void synchronize(generation);
     };
     const generation = ++link.generation;
     openStream(generation);
@@ -265,6 +331,7 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
       .catch(() => { if (current(generation)) setError('대화를 읽지 못했습니다.'); });
     return () => {
       alive.current = false; link.generation++; resynchronize.current = null;
+      clearPendingDraft();
       controller.current.abort(); link.source?.close(); clearTimeout(retryTimer);
     };
   }, []);
@@ -281,11 +348,26 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
     setBusy(true); setError('');
     const autoStart = name === 'message' && state.state !== 'running';
     if (autoStart || name === 'start') setLocalTransition('starting');
+    const previousPendingDraft = pendingDraft.current;
+    const prepareMessage = thread => {
+      const previous = retry.current;
+      if (previous && previous.text === body.text && !!previous.delegate === !!body.delegate) {
+        return { ...previous, thread_id: thread };
+      }
+      return { thread_id: thread, request_id: createClientMessageKey(), text: body.text,
+        ...(body.delegate ? { delegate: true } : {}) };
+    };
+    if (autoStart) {
+      // Retain the logical draft while the initial, unkeyed start is in flight.
+      lock.startingDraft = prepareMessage(state.thread_id);
+      retainPendingDraft(lock.startingDraft);
+    }
     const request = async (operation, payload) => {
       if (!current()) return null;
       const requestedAt = applied.current;
       const value = await apiFetch(`/api/session-hub/chat/${operation}`, { method: 'POST',
-        body: JSON.stringify(payload || {}), signal: lock.controller.signal, allowAppForbidden: true });
+        body: JSON.stringify(payload || {}), signal: lock.controller.signal, allowAppForbidden: true,
+        restartRetry: operation === 'message' });
       if (!current()) return null;
       applySnapshot(value, requestedAt);
       return current() ? value : null;
@@ -312,34 +394,41 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
         if (!thread || thread !== currentThread.current) {
           setError('대화가 바뀌었습니다. 다시 보내 주세요.'); return;
         }
-        if (!retry.current || retry.current.text !== body.text || !!retry.current.delegate !== !!body.delegate) {
-          retry.current = { thread_id: thread, request_id: createClientMessageKey(), text: body.text, ...(body.delegate ? { delegate: true } : {}) };
-        } else retry.current = { ...retry.current, thread_id: thread };
+        retry.current = lock.startingDraft ? { ...lock.startingDraft, thread_id: thread } : prepareMessage(thread);
+        lock.startingDraft = null;
         body = retry.current;
+        retainPendingDraft(body);
       }
       const value = await request(name, body);
       if (!current() || !value) return;
       if (name === 'message') {
         if (value.epoch === sentEpoch && value.epoch === epoch.current
           && value.thread_id === body.thread_id && currentThread.current === body.thread_id) {
-          retry.current = null; atBottom.current = true;
+          clearRetry(); atBottom.current = true;
           if (requestedInputGeneration === inputGeneration.current) setText('');
           setSendNotice('');
-        } else setSendNotice('서버가 다시 시작되어 질문이 '
-          + '전달되지 않았을 수 있습니다. 다시 보내 주세요.');
+        } else setSendNotice(resendNotice);
       }
       if (name === 'threads' && value.thread_id === currentThread.current && value.epoch === epoch.current) {
-        retry.current = null; threadGeneration.current++; setViewedThread(null); setThreadList(null);
+        clearRetry(); threadGeneration.current++; setViewedThread(null); setThreadList(null);
         setThreadBusy(false);
         if (requestedInputGeneration === inputGeneration.current) setText('');
         setNotice('새 대화를 시작했습니다.');
       }
     } catch (err) {
       if (current()) {
-        setError(sessionHubErrorText(err.data?.error || err.code || err.message));
+        if (name === 'message' && (err.name === 'AbortError' || (err.status >= 400 && err.status < 500))) {
+          clearPendingDraft();
+        }
+        if (name !== 'message' || err.name !== 'AbortError') setError(sessionHubErrorText(err.data?.error || err.code || err.message));
       }
     } finally {
       if (current()) {
+        if (lock.startingDraft) {
+          if (previousPendingDraft && previousPendingDraft.request_id === retry.current?.request_id) {
+            retainPendingDraft(previousPendingDraft);
+          } else clearPendingDraft();
+        }
         pending.current = null; setBusy(false); setLocalTransition('');
       }
     }
