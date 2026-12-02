@@ -241,12 +241,12 @@ function createOwnedSessionService({ runtimeDir = resolveSessionHostRuntimeDir()
       return unavailable(key, error);
     }
   }
-  async function readable() {
-    return writable(true);
+  function readable() {
+    return inflight.run('owned', () => writable(true));
   }
   async function writable(readOnly = false, manual = false) {
     try { return await connect(); } catch {
-      if (closed || (readOnly && deployControl && !deployControl.acceptsWork()) || diagnose().held) {
+      if (closed || diagnose().held) {
         throw failure('host_unreachable', 503);
       }
       const runtime = history();
@@ -255,7 +255,7 @@ function createOwnedSessionService({ runtimeDir = resolveSessionHostRuntimeDir()
       // Join an in-flight manual or automatic attempt before applying its cooldown.
       if (startup) return startup;
       if (!manual && clock() < nextRetryAt) throw failure('host_restart_backoff', 503);
-      startup = (async () => {
+      startup = inflight.run('owned', async () => {
         startupFailed = false;
         try {
           const ready = await ensureHost({ runtimeDir: runtime.runtimeDir });
@@ -267,7 +267,7 @@ function createOwnedSessionService({ runtimeDir = resolveSessionHostRuntimeDir()
           restartFailed();
           throw failure('host_unreachable', 503);
         }
-      })().finally(() => { startup = null; });
+      }).finally(() => { startup = null; });
       return startup;
     }
   }

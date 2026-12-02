@@ -170,6 +170,41 @@ test('owned tracks before host connect and waits for its receipt', async t => {
   assert.equal(inflight.counts().owned, 0);
 });
 
+test('an owned read admitted before drain can launch the host and tracks startup until ready', async t => {
+  const inflight = createInflight();
+  const runtimeDir = testDirectory(t);
+  fs.writeFileSync(path.join(runtimeDir, 'host.db'), 'history');
+  const connecting = Promise.withResolvers();
+  const starting = Promise.withResolvers();
+  const launched = Promise.withResolvers();
+  let draining = false;
+  let online = false;
+  const service = createOwnedSessionService({ runtimeDir, inflight,
+    deployControl: { acceptsWork: () => !draining },
+    diagnose: () => ({ held: false }),
+    createClient: () => ({
+      connect: () => online ? Promise.resolve() : connecting.promise,
+      list: async () => ({ sessions: [] }), close() {},
+    }),
+    async ensureHost() {
+      launched.resolve();
+      await starting.promise;
+      online = true;
+      return { close() {} };
+    },
+  });
+  t.after(async () => { starting.resolve(); await service.shutdown(); });
+  const reading = service.list();
+  assert.equal(inflight.counts().owned, 1);
+  draining = true;
+  connecting.reject(new Error('offline'));
+  await launched.promise;
+  assert.equal(inflight.counts().owned, 2);
+  starting.resolve();
+  assert.equal((await reading).host, 'running');
+  assert.equal(inflight.counts().owned, 0);
+});
+
 test('snapshot refresh tracks its task before spawn and releases after storing the result', async t => {
   const inflight = createInflight();
   const fx = fixture(t);
