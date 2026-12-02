@@ -62,6 +62,22 @@ test('runtime directory keeps both defaults and validates the environment overri
   }
 });
 
+test('runtime directory rejects noncanonical spelling and resolves directory aliases', t => {
+  const root = runtime(t);
+  const target = path.join(root, 'target');
+  const alias = path.join(root, 'alias');
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, alias);
+  const name = 'PALANTIR_SESSION_HOST_RUNTIME_DIR';
+  setEnv(t, name, alias);
+  assert.equal(resolveSessionHostRuntimeDir(), target);
+
+  for (const invalid of [`${root}//target`, `${root}/./target`, `${root}/../target`, `${target}/`]) {
+    process.env[name] = invalid;
+    assert.throws(() => resolveSessionHostRuntimeDir(), { code: 'invalid_session_host_runtime_dir' });
+  }
+});
+
 test('unit mode starts through guarded systemctl and retries until an authenticated hello', async t => {
   const runtimeDir = runtime(t);
   const unit = 'palantir-session-host@ocr2.service';

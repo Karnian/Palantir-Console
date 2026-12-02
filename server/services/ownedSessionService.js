@@ -11,10 +11,20 @@ const KINDS = new Set(['start', 'prompt', 'tool_decision', 'question_answer', 'i
 const DELIVERY_KINDS = new Set(['prompt', 'tool_decision', 'question_answer', 'interrupt']);
 const failure = (code, status = 400) => Object.assign(new Error(code), { code, status });
 function resolveSessionHostRuntimeDir(fallback = path.resolve(process.cwd(), 'runtime', 'session-host')) {
-  const configured = process.env.PALANTIR_SESSION_HOST_RUNTIME_DIR;
-  if (configured === undefined) return fallback;
-  if (!path.isAbsolute(configured) || /\p{Cc}/u.test(configured)) throw failure('invalid_session_host_runtime_dir');
-  return configured;
+  const configured = process.env.PALANTIR_SESSION_HOST_RUNTIME_DIR ?? fallback;
+  if (typeof configured !== 'string' || !path.isAbsolute(configured) || /\p{Cc}/u.test(configured) ||
+      path.normalize(configured) !== configured || configured.split(path.sep).includes('..') ||
+      (configured.endsWith(path.sep) && configured !== path.parse(configured).root)) {
+    throw failure('invalid_session_host_runtime_dir');
+  }
+  try {
+    const canonical = fs.realpathSync(configured);
+    if (!fs.statSync(canonical).isDirectory() || /\p{Cc}/u.test(canonical)) throw failure('invalid_session_host_runtime_dir');
+    return canonical;
+  } catch (error) {
+    if (error.code === 'ENOENT') return configured;
+    throw failure('invalid_session_host_runtime_dir');
+  }
 }
 function validateKey(key) {
   if (typeof key !== 'string' || key.length > 256 || !/^rk_\d{1,16}_[a-fA-F0-9]{16,}$/.test(key)) throw failure('invalid_request_key');
