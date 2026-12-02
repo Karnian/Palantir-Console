@@ -461,7 +461,7 @@ test('manager proposal send and answer replay their existing work and question i
   const env = setup(t), posts = [];
   const base = '/api/session-hub/work/threads/chat';
   const row = { id: 'work', machine: 'local', project: 'project', provider: 'claude', session: 'session',
-    instruction: '작업 요청', stage: 'proposed' };
+    incarnation_id: 'incarnation', instruction: '작업 요청', stage: 'proposed', approval: 'reviewed-version' };
   let sent = false, answered = false;
   load(env, 'components/owned/format.js');
   load(env, 'components/ManagerWork.js', 'ManagerWorkCards');
@@ -484,11 +484,12 @@ test('manager proposal send and answer replay their existing work and question i
   env.mount(env.context.ManagerWorkCards, { thread: 'chat' });
   const button = label => [...env.root.querySelectorAll('button')].find(node => node.textContent.trim() === label);
   await tick();
-  button('이 세션에 전달').click();
+  button('승인하고 전송').click();
   await tick();
   assert.ok(env.status());
   await env.clock.advance(1000);
   assert.deepEqual(posts[1], posts[0]);
+  assert.deepEqual(JSON.parse(posts[0][1]), { approval: row.approval });
   button('허용').click();
   await tick();
   assert.ok(env.status());

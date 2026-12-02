@@ -349,10 +349,10 @@ test('held and draining gate work while an authenticated active C1 turn can cont
   const targets = await mcp(request(app).get('/api/session-hub/work/targets?project=' + project.id));
   assert.equal(targets.status, 200);
   const proposal = await mcp(request(app).post('/api/session-hub/work/proposals'))
-    .send({ project: project.id, session: target.id, incarnation: target.incarnation.id, instruction: 'delegated task' });
+    .send({ project: project.id, session: target.id, incarnation: target.incarnation.id, instruction: 'draft task' });
   assert.equal(proposal.status, 200);
-  assert.equal(proposal.body.stage, 'delivered');
-  assert.equal(delivered.length, 1);
+  assert.equal(proposal.body.stage, 'proposed');
+  assert.equal(delivered.length, 0);
   assert.deepEqual(await control('commit', id), { ok: false, error: 'not_idle' });
   assert.equal((await control('status')).state, 'draining');
   await until(() => app.deployControl.currentState() === 'accepting', 2000);
