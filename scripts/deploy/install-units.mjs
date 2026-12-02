@@ -29,7 +29,6 @@ export async function installUnits(argv, { run = runCommand, home, print = conso
   } });
   const replacements = {
     NODE: settings.node, LISTEN: settings.listen, ENV_FILE: settings.envFile, CONTROL_SOCKET: settings.controlSocket,
-    ADMIT_TIMEOUT_MS: String(settings.admitTimeoutMs),
     SESSION_HOST_UNIT: settings.shUnit, SESSION_HOST_RUNTIME_DIR: settings.shRuntime,
   };
   const units = [SOCKET, SERVICE].map(name => {

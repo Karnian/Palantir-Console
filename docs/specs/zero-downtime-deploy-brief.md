@@ -19,6 +19,7 @@
 - drain 시작 이후 들어온 새 작업 제출·오래 걸리는 조회는 503 `restarting` 을 받고, 화면이 같은 요청 키로 재시도한다(최대 수십 초 지연).
 - commit 시점에 남은 짧은 HTTP 응답은 최대 5s 기다리고, 그래도 남으면 끊길 수 있다(기록만). 클라이언트는 재시도한다.
 - 배포 도구 자체 장애 시 일부 복구는 사람이 한다(§3.4 의 자동 분기 밖).
+- 배포 도구가 새 앱을 held 상태로 남기고 중단되면 작업 요청은 계속 503 `restarting` 을 받는다. `deploy.mjs recover` 가 복구 가능한 분기를 완료하거나, 운영자가 기존 intent의 처리를 마친 뒤 held 앱에 `deploy.mjs admit` 을 실행해야 작업을 다시 받는다.
 - 교체 공백이 15s 를 넘을 수 있다(기록·경고).
 
 **유지보수 배포**(migration, SH1 갱신, 첫 전환, 프로필 밖): 짧은 중단 허용(§4).
@@ -55,8 +56,8 @@
 ### 2.5 배포 제어 상태기계 + Unix 관리 소켓
 - `PALANTIR_CONTROL_SOCKET` 설정 시만 연다(부모 디렉터리 0700, 소켓 0600). 줄 단위 JSON.
 - 상태: `held → accepting → draining → committed`, `draining → accepting`(cancel 또는 drain 기한 자동 만료).
-- 명령: `status` → `{state, bootId, gitShaFull, deployId, inflight, aborted, ready, services}` / `admit {deployId}` / `drain {deployId, deadlineMs}` / `cancel {deployId}` / `commit {deployId}`.
-- **held**: 기동 직후. health·정적 파일·부작용 없는 읽기만 응답, 그 외 작업 진입점(§2.4 의 kind 전부)은 503 `restarting`. `admit` 시 accepting. `PALANTIR_CONTROL_SOCKET` 이 설정됐는데 `PALANTIR_ADMIT_TIMEOUT_MS`(기본 300000) 동안 admit 이 없으면 스스로 accepting(배포 도구가 죽어도 영구 차단 없음). 관리 소켓 미설정(개발·테스트) 은 boot 유지보수 후 즉시 accepting.
+- 명령: `status` → `{state, bootId, gitShaFull, deployId, inflight, aborted, ready, services, dbPath}` / `admit {deployId, bootId?}` / `drain {deployId, deadlineMs}` / `cancel {deployId}` / `commit {deployId}`. 도구는 확인한 boot ID를 `admit` 에 포함하며 앱은 이 값이 현재 boot와 다르면 거절한다.
+- **held**: 기동 직후. health·정적 파일·부작용 없는 읽기만 응답하며, 그 외 작업 진입점(§2.4 의 kind 전부)은 503 `restarting`. 관리 소켓을 연 앱은 명시적인 `admit` 을 받을 때까지 held 상태를 유지한다. 관리 소켓 미설정(개발·테스트) 은 boot 유지보수 후 즉시 accepting.
 - **draining**: §2.4 kind 의 **새** 진입은 503 `restarting`. 예외: 이미 접수된 C1 턴의 handle(token·generation·turn_id)로 들어오는 MCP 호출과 그 턴의 위임 실행. 짧은 읽기는 계속 응답.
 - **commit**: `c1, work, codex_turn, owned, snapshot, answer` 가 모두 0 이 아니면 `not_idle` 로 거절(상태 유지). 0 이면: `server.close()` → SSE 3종(`/api/events`, C1 stream, owned-session stream)에 `restarting` 이벤트 후 `res.end()` → 남은 `http` 를 최대 5s 기다림 → `{committed, aborted, closedAt}` 응답. 이후 SIGTERM 은 대기 없이 종료(종료 watchdog 포함 전체 ≤ 3s 목표).
 - `/api/health` 추가 필드: `gitShaFull`, `bootId`, `listenMode`, `control`(state), `ready`. 필수 초기화 실패(설정 파싱 오류·orphan 복구 오류)는 `ready=false`, admit 거절.
@@ -79,6 +80,7 @@
 ### 3.1 실행
 - 기본은 스스로를 `systemd-run --user --unit=palantir-deploy-<deployId> --collect --property=Type=exec` 로 재실행(SSH 끊김과 무관), 로그는 journal + `deploy/history.jsonl`. `--foreground` 는 테스트·디버그용.
 - 레이아웃: `~/palantir-console`(fetch 전용 저장소), `~/.local/share/palantir/releases/<fullsha>/`(불변) + `current` symlink, `run/control.sock`, `deploy/lock.sqlite`(EXCLUSIVE), `deploy/intent.json`(drain 전 기록, 파일+디렉터리 fsync), `deploy/history.jsonl`.
+- 운영자의 `deploy.mjs admit` 은 활성 intent가 없는 경우 배포 잠금 아래 `current` 와 동일한 SHA를 실행하는 held·ready 앱의 boot를 확인한 뒤 접수를 연다. 활성 intent가 있으면 phase와 수동 복구 절차를 출력하고 중단한다. 후보나 이전 릴리스에 `admit` 을 보내기 전에 항상 intent에 `admitSentFor: {sha, bootId}` 를 기록하고 이전 시도도 보존한다.
 
 ### 3.2 unit 템플릿 `deploy/systemd/`
 - socket: `ListenStream=<HOST>:<PORT>`, `Accept=no`, `FileDescriptorName=palantir-http`, `FreeBind=yes`, `Backlog=128`, `FlushPending=no`, `TriggerLimitIntervalSec=0`.
@@ -100,20 +102,20 @@
 
 ### 3.4 중단 복구(재실행 시)
 intent·`readlink(current)`·unit 상태·`control status` 대조:
-- `draining`: 앱이 oldBootId 이면 `cancel`. → 취소.
-- `switching`/`committing`: 앱이 oldBootId 이고 committed 아님 → symlink 원복 + `cancel`. committed 이면 7 부터.
-- `restarting`/`rolling_back`: 새 boot 가 held → 8/9 판정 계속. accepting → admitted 로 정리(롤백 안 함). 미기동/failed → 9.
-- `admitted`: 정리만.
-- 그 외 조합: 상태 출력 후 사람 판단.
+- 정기 배포에서 `draining`·`switching`·`committing` 이고 기존 boot가 commit 전이면 symlink 원복 + `cancel`.
+- 후보 SHA의 앱이 accepting이면 현재 릴리스를 유지하고 `accepting_unverified` 로 정리한다.
+- 정기 배포에서 후보 unit이 실패·미기동·재시작 대기 상태이고 intent에 어떤 boot에도 admit을 보낸 기록이 없으며 후보 접수가 관측되지 않았으면 이전 코드로 돌아간다. 이전 boot가 held·ready인 것을 확인하고 admit한다.
+- 그 외 조합은 상태를 출력하고 운영자가 판단한다. 수동으로 intent 처리를 마친 뒤 정상적인 held 앱의 작업 접수는 `deploy.mjs admit` 으로 연다.
 
 ## 4. 유지보수 배포 `deploy.mjs maintenance <sha>` + runbook
 설치·스모크 → drain(기한 내 idle 아니면 중단 여부를 운영자가 결정) → `systemctl --user stop palantir-console.socket palantir-console.service` 후 둘 다 inactive 확인 → 도구가 §2.2 잠금 획득 → SQLite 온라인 백업 → `integrity_check` → 후보 migration → 잠금 해제 → current 교체 → socket·service start → held·ready → admit.
-- 복원은 **admit 전**에만: unit 정지·잠금 상태에서 현 DB 와 `-wal`/`-shm` 을 옆으로 보존 → 백업을 같은 파일시스템 임시 파일로 복사·검증·fsync → rename → dir fsync.
+- 복원은 두 unit이 정지되어 inactive이고 백업 이후 기동한 후보 또는 이전 boot에 `admit` 을 보낸 기록이 없을 때만 한다. 잠금 아래 현 DB 와 `-wal`/`-shm` 을 옆으로 보존 → 백업을 같은 파일시스템 임시 파일로 복사·검증·fsync → rename → dir fsync. 백업 이후 받은 작업은 복원하면 유실된다.
+- 이전 릴리스는 DB 복원 완료 또는 후보 migration 미시작을 intent에 기록한 뒤에만 admit한다. DB 결정을 자동으로 내릴 수 없으면 접수를 열지 않고 수동 복구를 안내한다.
 - SH1 갱신: 새 세션 시작 차단 → 활성 세션·대기 명령 0 → SH1 unit restart → 세대 확인.
 - 첫 전환: 활성 C1·Codex·SH1 0 → 구 서비스 stop → runtime 이관 → unit 설치 → `Linger=yes`·두 unit cgroup 확인 → start → admit. 구 unit 복원 절차 포함.
 
 ## 5. 테스트
-- 단위: §2.1~2.5 전 분기(문자열 PID·FDNAMES·주소·CLOEXEC / 잠금 경합·symlink·hardlink / planMigrations 4종 / 각 kind 첫 await 전 등록 / 상태기계 전이·admit 타임아웃·drain 자동 복귀·commit not_idle·SSE restarting·http 대기·aborted / held·draining 게이트와 C1 handle 예외), 화면 503 재시도·reload 지연·C1 epoch 재동기화 유지.
+- 단위: §2.1~2.5 전 분기(문자열 PID·FDNAMES·주소·CLOEXEC / 잠금 경합·symlink·hardlink / planMigrations 4종 / 각 kind 첫 await 전 등록 / 상태기계 전이·명시적 admit 전까지 held 유지·drain 자동 복귀·commit not_idle·SSE restarting·http 대기·aborted / held·draining 게이트와 C1 handle 예외), 화면 503 재시도·reload 지연·C1 epoch 재동기화 유지.
 - 배포 도구: 가짜 systemctl/git/npm/관리 소켓으로 정기 배포 전 단계, 취소, held 롤백, accepting 비롤백, 복구 분기, dry-run 무변경.
 - 통합: 부모가 TCP 소켓을 만들어 fd 3 으로 앱을 띄우는 하네스 — 동시 요청 루프(32)를 건 채 drain→commit→재기동 → 연결 거부 0, 공백 측정.
 - 실측(ocr2, 첫 전환 후): 같은 시나리오 + C1 턴 진행 중 배포.

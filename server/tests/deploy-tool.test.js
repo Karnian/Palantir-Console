@@ -49,6 +49,7 @@ async function fixture(t, options = {}) {
     assert.equal(req.headers.authorization, undefined);
     if (options.healthFails && status?.gitShaFull === newSha) return response.writeHead(503).end();
     const { gitShaFull, bootId, state: control, ready } = status ?? {};
+    if (options.swapBootDuringHeldHealth && control === 'held') status = { ...status, bootId: 'different-held-boot' };
     const reportedBoot = options.wrongBootInAcceptingHealth && gitShaFull === newSha && control === 'accepting'
       ? 'unverified-http-boot' : bootId;
     response.end(JSON.stringify({ status: 'ok', gitShaFull, bootId: reportedBoot, control, ready, listenMode: 'socket' }));
@@ -142,6 +143,15 @@ async function fixture(t, options = {}) {
           assert.deepEqual(Object.keys(message), ['cmd', 'deployId', 'bootId']);
           assert.equal(status.state, 'held');
           assert.equal(message.bootId, status.bootId);
+          const intent = JSON.parse(fs.readFileSync(settings.intent));
+          assert.deepEqual(intent.admitSentFor, {
+            sha: status.gitShaFull, bootId: status.bootId,
+          });
+          options.onAdmit?.(intent);
+          if (options.rejectAdmit) {
+            response = { error: 'injected_admit_rejection' };
+            break;
+          }
           status = { ...status, state: 'accepting', deployId: message.deployId };
           if (options.swapBootAfterAdmit) status.bootId = 'unverified-control-boot';
           response = { ok: true };
@@ -223,10 +233,6 @@ async function fixture(t, options = {}) {
       if (argv[2] === '--property=EnvironmentFiles') {
         return { stdout: options.unitEnvironment ?? `${envFile} (ignore_errors=no)\n` };
       }
-      if (argv[2] === '--timestamp=us+utc') {
-        assert.deepEqual(argv.slice(3), ['--property=ActiveEnterTimestamp', '--value', serviceUnit]);
-        return { stdout: options.activeEnterTimestamp ?? '' };
-      }
       if (argv[2] === '--all') {
         assert.equal(argv[3], '--property=ActiveState,SubState,Job');
         const active = name === serviceUnit ? unitState : socketState;
@@ -242,7 +248,9 @@ async function fixture(t, options = {}) {
       return { stdout: name === serviceUnit ? unitState : name === socketUnit ? socketState : options.sh1UnitState ?? 'inactive' };
     }
     if (action === 'reset-failed') {
-      if (options.acceptingOnReset) status = { ...status, state: 'accepting' };
+      if (options.acceptingOnReset) {
+        status = { ...(status ?? { ...old, bootId: 'candidate-reappeared', gitShaFull: newSha }), state: 'accepting' };
+      }
       return {};
     }
     if (action === 'stop') {
@@ -409,6 +417,7 @@ test('successful deploy follows the exact fake command and control sequence', as
   assert.equal(f.current(), newSha);
   assert.equal(fs.existsSync(f.settings.intent), false);
   assert.equal(f.history[0].gapMs, 10);
+  assert.deepEqual(f.history[0].admitSentFor, { sha: newSha, bootId: 'boot-1' });
   assert.equal(f.history[0].aborted, 2);
   assert.equal(f.history[0].listenOverflowsDelta, 0);
   assert.equal(f.printed.join('\n').includes(token), false);
@@ -424,6 +433,15 @@ test('a held candidate that does not pass verification rolls back and admits old
     unit('restart', serviceUnit), unit('reset-failed', serviceUnit), unit('restart', serviceUnit),
   ]);
   assert.deepEqual(ops(f).slice(-2), ['admit', 'status']);
+  assert.deepEqual(f.history[0].admitSentFor, { sha: oldSha, bootId: 'boot-2' });
+});
+
+test('a still-held candidate remains safe to roll back after the former admit timeout', async t => {
+  const f = await fixture(t, { healthFails: true });
+  assert.equal((await f.cli(deployArgs, { verifyMs: 310_000, pollMs: 100_000 })).result, 'rolled_back');
+  const restart = f.events.findLastIndex(event => event[2] === 'restart');
+  assert.deepEqual(f.events[restart - 1], ctl('status'));
+  assert.equal(f.current(), oldSha);
 });
 
 test('an accepting candidate is never rolled back', async t => {
@@ -469,6 +487,7 @@ test('install-units refuses wildcard and resolves all placeholders without leaki
   const { installUnits } = await import('../../scripts/deploy/install-units.mjs');
   const f = await fixture(t);
   const { home, envFile } = f.settings;
+  fs.appendFileSync(envFile, 'PALANTIR_ADMIT_TIMEOUT_MS=300000\n');
   const calls = [];
   const opts = { home, run: async (file, argv) => calls.push([file, ...argv]), print: msg => f.printed.push(msg) };
   for (const addr of ['0.0.0.0', '::', '0:0:0:0:0:0:0:0', '*', '']) {
@@ -486,6 +505,8 @@ test('install-units refuses wildcard and resolves all placeholders without leaki
   assert.ok(units[serviceUnit].includes(`PALANTIR_SESSION_HOST_RUNTIME_DIR=${f.settings.shRuntime}`));
   assert.ok(units[serviceUnit].includes(`EnvironmentFile=${envFile}\n`));
   assert.ok(units[serviceUnit].includes(`PALANTIR_CONTROL_SOCKET=${f.settings.controlSocket}`));
+  assert.match(units[serviceUnit], /^UnsetEnvironment=PALANTIR_ADMIT_TIMEOUT_MS$/m);
+  assert.doesNotMatch(units[serviceUnit], /^Environment=.*PALANTIR_ADMIT_TIMEOUT_MS=/m);
   assert.doesNotMatch(f.printed.join('\n'), /@[A-Z_]+@|private-env-token-fixture/);
   await installUnits(argv, opts);
   assert.deepEqual(calls, [unit('daemon-reload')]);
@@ -493,108 +514,166 @@ test('install-units refuses wildcard and resolves all placeholders without leaki
 });
 
 for (const [phase, link] of [['draining', oldSha], ['switching', oldSha], ['switching', newSha], ['committing', newSha]]) {
-  test(`recover ${phase} with old boot and current ${link === oldSha ? 'old' : 'candidate'} cancels`, async t => {
+  test(`recover ${phase} cancels the old boot before commit`, async t => {
     const f = await fixture(t);
     f.intent(phase);
     f.switchTo(link);
     f.setStatus({ ...f.old, state: 'draining', deployId: 'test-deploy' });
     assert.equal((await f.cli(['recover'])).result, 'cancelled');
     assert.equal(f.current(), oldSha);
+    assert.deepEqual(ops(f).slice(-2), ['status', 'cancel']);
     assert.ok(!f.events.some(event => event[2] === 'restart'));
-    assert.deepEqual(ops(f), ['status', 'cancel']);
   });
 }
 
-for (const phase of ['committing', 'restarting']) {
-  test('recover ' + phase + ' with a committed old boot restarts and admits', async t => {
+for (const phase of ['draining', 'committing', 'restarting', 'rolling_back', 'admitted']) {
+  test(`recover ${phase} keeps an accepting candidate on any boot`, async t => {
     const f = await fixture(t);
-    f.intent(phase, { commitStartedAt: 99_990 });
+    f.intent(phase, { admitSentFor: { sha: newSha, bootId: 'previous-candidate-boot' } });
     f.switchTo(newSha);
-    f.setStatus({ ...f.old, state: 'committed', deployId: 'test-deploy' });
-    assert.equal((await f.cli(['recover'])).result, 'deployed');
-    assert.equal(f.current(), newSha);
-    assert.equal(f.state().state, 'accepting');
-    assert.equal(f.history[0].gapEstimated, true);
-  });
-}
-
-for (const phase of ['restarting', 'rolling_back']) {
-  test(`recover ${phase} with candidate accepting retains its release`, async t => {
-    const f = await fixture(t);
-    f.intent(phase);
-    f.switchTo(newSha);
-    f.setStatus({ ...f.old, gitShaFull: newSha, state: 'accepting', bootId: 'new-boot' });
+    f.setStatus({ ...f.old, gitShaFull: newSha, state: 'accepting', bootId: 'different-boot' });
     assert.equal((await f.cli(['recover'])).result, 'accepting_unverified');
     assert.equal(f.current(), newSha);
-    assert.deepEqual(f.events, [showEnv, ctl('status')]);
+    assert.ok(f.events.every(event => event[0] === 'control' && event[1] === 'status'));
+    assert.equal(f.history[0].result, 'accepting_unverified');
     assert.equal(fs.existsSync(f.settings.intent), false);
   });
 }
 
-test('recover restarting with the ready held candidate finishes without restart', async t => {
-  const f = await fixture(t);
-  f.intent('restarting');
-  f.switchTo(newSha);
-  f.setStatus({ ...f.old, gitShaFull: newSha, state: 'held', bootId: 'new-boot' });
-  assert.equal((await f.cli(['recover'])).result, 'deployed');
-  assert.equal(f.current(), newSha);
-  assert.equal(f.state().state, 'accepting');
-  assert.ok(!f.events.some(event => event[2] === 'restart'));
-});
+for (const state of ['failed', 'inactive', 'activating']) {
+  test(`recover rolls back an unadmitted ${state} regular candidate and verifies old before admit`, async t => {
+    const f = await fixture(t);
+    f.intent('restarting');
+    f.switchTo(newSha);
+    f.setStatus(null);
+    f.setUnit(state);
+    const db = fs.readFileSync(f.settings.db);
+    assert.equal((await f.cli(['recover'])).result, 'rolled_back');
+    assert.equal(f.current(), oldSha);
+    assert.equal(f.state().gitShaFull, oldSha);
+    assert.equal(f.state().state, 'accepting');
+    assert.deepEqual(fs.readFileSync(f.settings.db), db);
+    assert.ok(f.events.some(event => event[0] === 'probe' && event[2] === 'held'));
+    assert.deepEqual(f.events.find(event => event[1] === 'admit'), ctl('admit', ['deployId', 'test-deploy'], ['bootId', 'boot-1']));
+    assert.ok(!f.events.some(event => event[2] === 'stop'));
+  });
+}
 
-test('recover restarting with failed service rolls back', async t => {
-  const f = await fixture(t);
+test('recovery keeps a candidate that reports accepting before the rollback restart', async t => {
+  const f = await fixture(t, { acceptingOnReset: true });
   f.intent('restarting');
   f.switchTo(newSha);
   f.setStatus(null);
   f.setUnit('failed');
-  assert.equal((await f.cli(['recover'])).result, 'rolled_back');
-  assert.equal(f.current(), oldSha);
-  assert.equal(f.state().state, 'accepting');
-});
-
-test('recover rolling_back completes admission for a restarted old boot', async t => {
-  const f = await fixture(t);
-  f.intent('rolling_back');
-  f.setStatus({ ...f.old, state: 'held', bootId: 'old-restarted' });
-  assert.equal((await f.cli(['recover'])).result, 'rolled_back');
-  assert.equal(f.current(), oldSha);
+  assert.equal((await f.cli(['recover'])).result, 'accepting_unverified');
+  assert.equal(f.current(), newSha);
   assert.ok(!f.events.some(event => event[2] === 'restart'));
-});
-
-test('recover admitted only cleans intent and records history once', async t => {
-  const f = await fixture(t);
-  f.switchTo(newSha);
-  f.intent('admitted', { result: 'deployed' });
-  assert.equal((await f.cli(['recover'])).result, 'deployed');
-  f.intent('admitted', { result: 'deployed' });
-  assert.equal((await f.cli(['recover'])).result, 'deployed');
-  assert.deepEqual(f.events, []);
-  assert.equal(f.history.length, 1);
+  assert.equal(f.history[0].result, 'accepting_unverified');
   assert.equal(fs.existsSync(f.settings.intent), false);
 });
 
-test('recover cannot infer rollback from a missing socket while the app unit is active', async t => {
-  const f = await fixture(t);
-  f.intent('restarting');
-  f.switchTo(newSha);
-  f.setStatus(null);
+async function assertReadOnlyRecovery(f) {
+  const before = fs.readdirSync(f.settings.deployDir).sort();
+  const intent = fs.readFileSync(f.settings.intent);
+  const db = fs.readFileSync(f.settings.db);
+  const link = fs.readlinkSync(f.settings.current);
   await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
-  assert.equal(f.current(), newSha);
-  assert.ok(fs.existsSync(f.settings.intent));
-  assert.ok(!f.events.some(event => event[2] === 'restart'));
-});
+  assert.deepEqual(fs.readdirSync(f.settings.deployDir).sort(), before);
+  assert.deepEqual(fs.readFileSync(f.settings.intent), intent);
+  assert.deepEqual(fs.readFileSync(f.settings.db), db);
+  assert.equal(fs.readlinkSync(f.settings.current), link);
+  assert.ok(f.events.every(event => event[0] === 'probe' || (event[0] === 'control' && event[1] === 'status')
+    || (event[0] === 'systemctl' && event[2] === 'show')));
+  const report = JSON.parse(f.printed.find(line => line.startsWith('{')));
+  assert.deepEqual(report.intent, JSON.parse(intent));
+  assert.equal(report.readlinkCurrent, link);
+  assert.ok(report.units[socketUnit].SubState);
+  assert.ok(report.units[serviceUnit].SubState);
+  assert.match(f.printed.join('\n'), /journalctl --user -u palantir-deploy-test-deploy/);
+  assert.match(f.printed.join('\n'), /docs\/runbook-ocr2-ops\.md#중단된-배포-수동-복구/);
+  return report;
+}
 
-test('a lost verification state after an attempted admit cannot trigger rollback', async t => {
+for (const extra of [
+  { admitSentFor: { sha: newSha, bootId: 'candidate-boot' } },
+  { admitSentFor: { sha: oldSha, bootId: 'previous-boot' },
+    previousAdmitSentFor: [{ sha: newSha, bootId: 'candidate-boot' }] },
+  { admitBootId: 'legacy-candidate-boot' }, { admitBootId: null }, { acceptingObserved: true },
+]) {
+  test('recover preserves a failing regular candidate with recorded admission evidence ' + JSON.stringify(extra), async t => {
+    const f = await fixture(t);
+    f.intent('restarting', extra);
+    f.switchTo(newSha);
+    f.setStatus(null);
+    f.setUnit('failed');
+    const report = await assertReadOnlyRecovery(f);
+    assert.equal(report.publicHealth.unavailable, 'no_responsive_active_app');
+  });
+}
+
+test('regular recovery leaves a failed candidate alone after an admit sent only to the previous release', async t => {
   const f = await fixture(t);
-  f.intent('restarting', { admitBootId: 'new-boot' });
+  const earlier = { sha: oldSha, bootId: 'prior-rollback-boot' };
+  f.intent('rolling_back', { admitSentFor: earlier });
   f.switchTo(newSha);
   f.setStatus(null);
   f.setUnit('failed');
-  await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
-  assert.equal(f.current(), newSha);
-  assert.ok(fs.existsSync(f.settings.intent));
+  await assertReadOnlyRecovery(f);
 });
+
+test('recover checks history for prior acceptance before selecting a regular rollback', async t => {
+  const f = await fixture(t);
+  f.intent('restarting');
+  fs.writeFileSync(f.settings.history, JSON.stringify({ deployId: 'test-deploy', result: 'accepting_unverified' }) + '\n');
+  f.switchTo(newSha);
+  f.setStatus(null);
+  f.setUnit('failed');
+  await assertReadOnlyRecovery(f);
+});
+
+test('recover checks history for an admit sent only to a previous boot', async t => {
+  const f = await fixture(t);
+  f.intent('restarting');
+  fs.writeFileSync(f.settings.history, JSON.stringify({ deployId: 'test-deploy', result: 'rolled_back',
+    admitSentFor: { sha: oldSha, bootId: 'already-admitted-previous' } }) + '\n');
+  f.switchTo(newSha);
+  f.setStatus(null);
+  f.setUnit('failed');
+  await assertReadOnlyRecovery(f);
+});
+
+test('recover reports a malformed intent and leaves it in place', async t => {
+  const f = await fixture(t);
+  fs.writeFileSync(f.settings.intent, 'truncated JSON');
+  await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+  assert.equal(fs.readFileSync(f.settings.intent, 'utf8'), 'truncated JSON');
+  assert.equal(fs.existsSync(f.settings.lock), false);
+  const report = JSON.parse(f.printed[0]);
+  assert.deepEqual(report.intent, { error: 'invalid_deploy_intent' });
+  assert.equal(report.units[serviceUnit].ActiveState, 'active');
+});
+
+for (const [label, phase, active, state] of [
+  ['committed old boot', 'committing', 'active', 'committed'],
+  ['held candidate', 'restarting', 'active', 'held'],
+  ['failed unit after admitted', 'admitted', 'failed', null],
+  ['missing control socket on active unit', 'restarting', 'active', null],
+  ['ordinary activation', 'restarting', 'activating', null],
+]) {
+  test('recover reports ' + label + ' without changing state', async t => {
+    const f = await fixture(t, { activatingSub: 'start' });
+    f.intent(phase);
+    f.switchTo(newSha);
+    f.setUnit(active);
+    f.setStatus(state === 'committed' ? { ...f.old, state, deployId: 'test-deploy' }
+      : state ? { ...f.old, state, gitShaFull: newSha, bootId: 'held-boot' } : null);
+    const report = await assertReadOnlyRecovery(f);
+    if (state === 'held') {
+      assert.equal(report.control.state, 'held');
+      assert.equal(report.publicHealth.bootId, 'held-boot');
+    }
+  });
+}
 
 test('maintenance backs up, migrates, and verifies candidate before admitting', async t => {
   const f = await fixture(t);
@@ -602,6 +681,7 @@ test('maintenance backs up, migrates, and verifies candidate before admitting', 
   assert.equal(result.result, 'deployed');
   assert.equal(f.current(), newSha);
   assert.equal(f.state().state, 'accepting');
+  assert.deepEqual(result.admitSentFor, { sha: newSha, bootId: 'boot-1' });
   assert.deepEqual(f.events.filter(event => ['stop', 'start', 'restart'].includes(event[2])), [
     unit('stop', socketUnit, serviceUnit), unit('start', socketUnit, serviceUnit),
   ]);
@@ -650,7 +730,7 @@ exports.createDatabase = file => {
 }
 
 test('live maintenance can restore a failed migration before starting the candidate', async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, { onAdmit(intent) { assert.equal(intent.dbRollbackDecision, 'restored'); } });
   makeMigrationFailAfterWriting(f);
   const renameSync = fs.renameSync;
   const observed = [];
@@ -672,6 +752,7 @@ test('live maintenance can restore a failed migration before starting the candid
   ]);
   assert.equal(f.current(), oldSha);
   assert.equal(f.state().state, 'accepting');
+  assert.deepEqual(result.admitSentFor, { sha: oldSha, bootId: 'boot-1' });
   assert.equal(hasCandidateMigration(f.settings.db), false);
   assert.equal(hasCandidateMigration(f.settings.db + '.before-restore-test-deploy'), true);
 });
@@ -692,8 +773,46 @@ test('live maintenance leaves the DB intact when a candidate starts but fails ve
   assert.equal(f.state(), null);
   assert.equal(hasCandidateMigration(f.settings.db), true);
   assert.ok(!fs.existsSync(f.settings.db + '.before-restore-test-deploy'));
-  assert.match(f.printed.join('\n'), /restore-db.*--confirm-before-admit/);
+  assert.match(f.printed.join('\n'), /run the locked restore block/);
   assert.equal(f.events.filter(event => event[2] === 'start').length, 1);
+  const pending = JSON.parse(fs.readFileSync(f.settings.intent));
+  assert.equal(pending.admitSentFor, undefined);
+  assert.equal(pending.dbRollbackDecision, undefined);
+});
+
+test('maintenance never records the DB as restored or admits old when the restore rename fails', async t => {
+  const f = await fixture(t);
+  makeMigrationFailAfterWriting(f);
+  const db = fs.realpathSync(f.settings.db);
+  const renameSync = fs.renameSync;
+  const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === db) throw new Error('injected restore failure');
+    return renameSync(from, to);
+  });
+  try { await assert.rejects(f.cli(['maintenance', newSha, '--foreground']), /manual_recovery_required/); }
+  finally { mock.mock.restore(); }
+  const intent = JSON.parse(fs.readFileSync(f.settings.intent));
+  assert.equal(intent.rollbackStep, 'restoring_database');
+  assert.equal(intent.dbRollbackDecision, undefined);
+  assert.equal(intent.admitSentFor, undefined);
+  assert.equal(hasCandidateMigration(f.settings.db), true);
+  assert.ok(!f.events.some(event => event[2] === 'start'));
+  assert.match(f.printed.join('\n'), /중단된-배포-수동-복구/);
+});
+
+test('maintenance records that migration never started when backup finalization fails', async t => {
+  const f = await fixture(t, { onAdmit(intent) { assert.equal(intent.dbRollbackDecision, 'migration_not_started'); } });
+  const renameSync = fs.renameSync;
+  const backup = path.join(f.settings.deployDir, 'maintenance-test-deploy.sqlite');
+  const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === backup) throw new Error('injected backup finalization failure');
+    return renameSync(from, to);
+  });
+  try { assert.equal((await f.cli(['maintenance', newSha, '--foreground'])).result, 'rolled_back'); }
+  finally { mock.mock.restore(); }
+  assert.equal(hasCandidateMigration(f.settings.db), false);
+  assert.equal(fs.existsSync(backup), false);
+  assert.deepEqual(f.history[0].admitSentFor, { sha: oldSha, bootId: 'boot-1' });
 });
 
 test('database restore retains WAL and SHM files beside the pre-restore database', async t => {
@@ -802,65 +921,35 @@ for (const command of ['deploy', 'maintenance']) {
   });
 }
 
-for (const [label, unitDetails] of [
-  ['queued stop', { [serviceUnit]: { job: 42 } }],
-  ['deactivating service', { [serviceUnit]: { active: 'deactivating', sub: 'stop-sigterm' } }],
-  ['inactive socket', { [socketUnit]: { active: 'inactive', sub: 'dead' } }],
+for (const [phase, state, appState, queued] of [
+  ['draining', 'active', 'draining', false],
+  ['maintenance_stopping', 'active', 'draining', true],
+  ['maintenance_stopping', 'deactivating', null, true],
+  ['maintenance_stopping', 'inactive', null, false],
+  ['maintenance_migrating', 'inactive', null, false],
+  ['maintenance_starting', 'active', 'held', false],
+  ['maintenance_starting', 'failed', null, false],
+  ['maintenance_starting', 'activating', null, false],
+  ['maintenance_rolling_back', 'inactive', null, false],
+  ['admitted', 'failed', null, false],
 ]) {
-  test('maintenance stopping recovery retains intent with a ' + label, async t => {
-    const f = await fixture(t, { unitDetails });
-    f.intent('maintenance_stopping', { mode: 'maintenance' });
-    f.setStatus({ ...f.old, state: 'draining', deployId: 'test-deploy' });
-    await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
-    assert.ok(fs.existsSync(f.settings.intent));
-    assert.ok(f.events.some(event => JSON.stringify(event) === JSON.stringify(details(socketUnit))));
-    assert.ok(f.events.some(event => JSON.stringify(event) === JSON.stringify(details(serviceUnit))));
-    assert.ok(!ops(f).includes('cancel'));
+  test(`maintenance recovery leaves ${phase} / ${state} intact${queued ? ' with a queued job' : ''}`, async t => {
+    const f = await fixture(t, queued ? { unitDetails: { [serviceUnit]: { job: 42 } } } : {});
+    await seedMaintenanceRollback(f, phase);
+    f.setUnit(state);
+    if (state !== 'active') f.setSocket('inactive');
+    if (['maintenance_starting', 'admitted'].includes(phase)) f.switchTo(newSha);
+    f.setStatus(appState ? { ...f.old, state: appState, deployId: 'test-deploy',
+      ...(appState === 'held' ? { gitShaFull: newSha, bootId: 'held-candidate' } : {}) } : null);
+    const report = await assertReadOnlyRecovery(f);
+    assert.equal(report.units[serviceUnit].ActiveState, state);
+    assert.equal(report.units[serviceUnit].Job, queued ? 42 : 0);
+    assert.equal(report.control?.state ?? null, appState);
+    if (appState && state === 'active') assert.equal(report.publicHealth.control, appState);
+    else assert.equal(report.publicHealth.unavailable, 'no_responsive_active_app');
+    assert.match(f.printed.join('\n'), /verify that no admit was sent to a boot started after the backup/);
   });
 }
-
-test('maintenance stopping recovery proceeds once both units are inactive', async t => {
-  const f = await fixture(t);
-  f.intent('maintenance_stopping', { mode: 'maintenance' });
-  f.setStatus(null);
-  f.setSocket('inactive');
-  f.setUnit('inactive');
-  assert.equal((await f.cli(['recover'])).result, 'deployed');
-  assert.equal(f.current(), newSha);
-});
-
-for (const rollbackStep of ['current_reverted', 'db_restored']) {
-  test('maintenance recovery does not trust an interrupted ' + rollbackStep + ' marker', async t => {
-    const f = await fixture(t);
-    await seedMaintenanceRollback(f, 'maintenance_rolling_back', { rollbackStep, databaseRestored: true });
-    const before = fs.readFileSync(f.settings.db);
-    f.setStatus(null);
-    f.setSocket('inactive');
-    f.setUnit('inactive');
-    await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
-    assert.equal(f.current(), oldSha);
-    assert.deepEqual(fs.readFileSync(f.settings.db), before);
-    assert.equal(hasCandidateMigration(f.settings.db), true);
-    assert.ok(fs.existsSync(f.settings.intent));
-    assert.ok(!f.events.some(event => event[2] === 'start'));
-  });
-}
-
-test('maintenance recovery checks the prior boot migration ledger before admitting', async t => {
-  const { databaseChecksum } = await import('../../scripts/deploy/database.mjs');
-  const f = await fixture(t);
-  const backup = path.join(f.settings.deployDir, 'maintenance-test-deploy.sqlite');
-  fs.copyFileSync(f.settings.db, backup);
-  const db = new Database(f.settings.db);
-  db.exec("INSERT INTO schema_version VALUES (2, 'unexpected')");
-  db.close();
-  f.intent('maintenance_rolling_back', { mode: 'maintenance', rollbackStep: 'starting_previous',
-    backupSha256: databaseChecksum(backup), databaseRestored: true });
-  f.setStatus({ ...f.old, bootId: 'held-old-restart', state: 'held' });
-  await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
-  assert.ok(!ops(f).includes('admit'));
-  assert.ok(!f.events.some(event => event[2] === 'stop'));
-});
 
 test('gc holds the deploy lock until worktree removal completes', async t => {
   const started = Promise.withResolvers();
@@ -890,7 +979,7 @@ for (const [label, options] of [
     const request = f.events.find(event => event[1] === 'admit');
     assert.deepEqual(request.at(-1), ['bootId', 'boot-1']);
     assert.equal(f.current(), newSha);
-    assert.equal(JSON.parse(fs.readFileSync(f.settings.intent)).admitBootId, 'boot-1');
+    assert.deepEqual(JSON.parse(fs.readFileSync(f.settings.intent)).admitSentFor, { sha: newSha, bootId: 'boot-1' });
     assert.equal(fs.existsSync(f.settings.history), false);
     assert.equal((await f.cli(['recover'])).result, 'accepting_unverified');
     assert.equal(f.current(), newSha);
@@ -905,19 +994,6 @@ test('verification timeout treats activating/auto-restart as a failed candidate'
   assert.equal((await f.cli()).result, 'rolled_back');
   assert.equal(f.current(), oldSha);
   assert.equal(f.state().state, 'accepting');
-});
-
-test('recovery leaves a restart loop or ordinary activation alone without proof', async t => {
-  for (const sub of ['auto-restart', 'start']) {
-    const f = await fixture(t, { activatingSub: sub });
-    f.intent('restarting');
-    f.switchTo(newSha);
-    f.setStatus(null);
-    f.setUnit('activating');
-    await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
-    assert.equal(f.current(), newSha);
-    assert.ok(!f.events.some(event => event[2] === 'restart'));
-  }
 });
 
 test('a changed live SH1 generation cancels and reverts current immediately before commit', async t => {
@@ -1021,114 +1097,10 @@ async function seedMaintenanceRollback(f, phase, extra = {}) {
   f.intent(phase, { mode: 'maintenance', backupSha256: databaseChecksum(backup), ...extra });
 }
 
-test('recover never restores a database after an interrupted migration with the units stopped', async t => {
-  const f = await fixture(t);
-  await seedMaintenanceRollback(f, 'maintenance_migrating');
-  const before = fs.readFileSync(f.settings.db);
-  f.setStatus(null);
-  f.setSocket('inactive');
-  f.setUnit('inactive');
-  await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
-  assert.deepEqual(fs.readFileSync(f.settings.db), before);
-  assert.equal(f.current(), oldSha);
-  assert.ok(!f.events.some(event => event[2] === 'start'));
-  assert.match(f.printed.join('\n'), /restore-db.*test-deploy/);
-});
-
-test('recover of a failed held maintenance candidate reverts code only and leaves units stopped', async t => {
-  const f = await fixture(t, { healthFails: true });
-  await seedMaintenanceRollback(f, 'maintenance_starting');
-  const before = fs.readFileSync(f.settings.db);
-  f.switchTo(newSha);
-  f.setStatus({ ...f.old, gitShaFull: newSha, bootId: 'candidate-held', state: 'held' });
-  await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
-  assert.deepEqual(fs.readFileSync(f.settings.db), before);
-  assert.equal(f.current(), oldSha);
-  assert.equal(f.state(), null);
-  assert.ok(!f.events.some(event => event[2] === 'start'));
-  assert.match(f.printed.join('\n'), /restore-db.*test-deploy/);
-});
-
-test('a migration failure during resumed maintenance leaves the DB for the operator', async t => {
-  const f = await fixture(t);
-  makeMigrationFailAfterWriting(f);
-  f.intent('maintenance_stopping', { mode: 'maintenance' });
-  f.setStatus(null);
-  f.setSocket('inactive');
-  f.setUnit('inactive');
-  await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
-  assert.equal(hasCandidateMigration(f.settings.db), true);
-  assert.match(f.printed.join('\n'), /restore-db.*test-deploy/);
-  assert.ok(!f.events.some(event => event[2] === 'start'));
-});
-
-test('recover resumes the old release if the backup already matches the database', async t => {
-  const f = await fixture(t);
-  const { databaseChecksum } = await import('../../scripts/deploy/database.mjs');
-  const backup = path.join(f.settings.deployDir, 'maintenance-test-deploy.sqlite');
-  fs.copyFileSync(f.settings.db, backup);
-  f.intent('maintenance_rolling_back', { mode: 'maintenance', rollbackStep: 'db_restored',
-    backupSha256: databaseChecksum(backup) });
-  f.setStatus(null);
-  f.setSocket('inactive');
-  f.setUnit('inactive');
-  const inode = fs.statSync(f.settings.db).ino;
-  assert.equal((await f.cli(['recover'])).result, 'rolled_back');
-  assert.equal(fs.statSync(f.settings.db).ino, inode);
-  assert.equal(f.state().state, 'accepting');
-});
-
-test('explicit restore refuses a running app and requires operator confirmation', async t => {
-  const f = await fixture(t);
-  await seedMaintenanceRollback(f, 'maintenance_rolling_back');
-  const argv = ['restore-db', 'test-deploy', '--confirm-before-admit'];
-  await assert.rejects(f.cli(argv.slice(0, 2)), /invalid_deploy_arguments/);
-  await assert.rejects(f.cli(argv), /manual_recovery_required/);
-  assert.equal(hasCandidateMigration(f.settings.db), true);
-  assert.ok(!f.events.some(event => event[2] === 'stop'));
-  f.setStatus(null);
-  f.setSocket('inactive');
-  f.setUnit('inactive');
-  assert.equal((await f.cli(argv)).result, 'rolled_back');
-  assert.equal(hasCandidateMigration(f.settings.db), false);
-  assert.equal(f.state().state, 'accepting');
-});
-
-for (const mode of ['maintenance', 'deploy']) {
-  test(mode + ' recovers a restart loop only with pre-restart activation inside the admit window', async t => {
-    for (const [label, activeEnterTimestamp, startIssuedAt, allowed] of [
-      ['older activation', 'Thu 1970-01-01 00:01:35.000000 UTC', 99_000, true],
-      ['new activation', 'Thu 1970-01-01 00:01:39.001000 UTC', 99_000, false],
-      ['expired admit window', 'Thu 1970-01-01 00:01:35.000000 UTC', 99_000, false],
-      ['missing activation history', '', 99_000, false],
-    ]) {
-      const f = await fixture(t, { activeEnterTimestamp });
-      const phase = mode === 'maintenance' ? 'maintenance_starting' : 'restarting';
-      if (mode === 'maintenance') await seedMaintenanceRollback(f, phase, { startIssuedAt });
-      else f.intent(phase, { startIssuedAt });
-      f.switchTo(newSha);
-      f.setStatus(null);
-      f.setUnit('activating');
-      const override = label === 'expired admit window' ? { now: () => 400_000, verifyMs: 0 } : {};
-      if (mode === 'deploy' && allowed) {
-        assert.equal((await f.cli(['recover'], override)).result, 'rolled_back');
-      } else {
-        await assert.rejects(f.cli(['recover'], override), /manual_recovery_required/);
-      }
-      assert.equal(f.current(), allowed ? oldSha : newSha, label);
-      if (mode === 'maintenance') {
-        assert.equal(hasCandidateMigration(f.settings.db), true, label);
-        assert.ok(!f.events.some(event => event[2] === 'start'), label);
-        assert.equal(f.events.some(event => event[2] === 'stop'), allowed, label);
-      }
-    }
-  });
-}
-
 test('recovery keeps an accepting maintenance candidate even when current had pointed back', async t => {
   const f = await fixture(t);
   await seedMaintenanceRollback(f, 'maintenance_rolling_back', {
-    admitBootId: 'admit-attempt', rollbackStep: 'current_reverted',
+    admitSentFor: { sha: newSha, bootId: 'admit-attempt' }, rollbackStep: 'current_reverted',
   });
   f.setStatus({ ...f.old, state: 'accepting', gitShaFull: newSha, bootId: 'different-boot' });
   assert.equal((await f.cli(['recover'])).result, 'accepting_unverified');
@@ -1138,3 +1110,256 @@ test('recovery keeps an accepting maintenance candidate even when current had po
   assert.equal(f.history[0].result, 'accepting_unverified');
   assert.equal(fs.existsSync(f.settings.intent), false);
 });
+
+test('restore-db is no longer a deploy subcommand', async t => {
+  const f = await fixture(t);
+  await assert.rejects(f.cli(['restore-db', 'test-deploy', '--confirm-before-admit']), /invalid_deploy_arguments/);
+  assert.deepEqual(f.events, []);
+});
+
+function manualRestoreBlock() {
+  return runbookBlocks('중단된 배포 수동 복구').find(block => block.includes('NEVER_ADMITTED'));
+}
+
+test('manual runbook checks admission evidence under the deploy lock and verifies inactive units', () => {
+  const restore = manualRestoreBlock();
+  assert.ok(restore.startsWith('set -euo pipefail\n'));
+  assert.match(restore, /NEVER_ADMITTED[\s\S]*acquireLock\(settings.lock[\s\S]*'admitSentFor'[\s\S]*'previousAdmitSentFor'[\s\S]*history.some[\s\S]*verifyBackup\(backup[\s\S]*ctl\('stop', SOCKET, SERVICE\)[\s\S]*ActiveState=inactive[\s\S]*restoreBeforeAdmit\(settings.db[\s\S]*finally \{ unlock\(\); \}/);
+});
+
+async function runManualRecoveryBlock(f, block, { inactiveCheckFailsFor = null, decision } = {}) {
+  const snippet = block.split("<<'JS'\n")[1].split('\nJS\n')[0];
+  const file = path.join(f.settings.home, 'manual-restore.mjs');
+  fs.writeFileSync(file, snippet);
+  const mockDir = path.join(f.settings.home, 'fake-tools');
+  fs.mkdirSync(mockDir);
+  const { pathToFileURL } = require('node:url');
+  const moduleUrl = name => JSON.stringify(pathToFileURL(path.resolve(__dirname, '../../scripts/deploy', name)).href);
+  for (const name of ['database.mjs', 'probes.mjs']) {
+    fs.writeFileSync(path.join(mockDir, name), `export * from ${moduleUrl(name)};\n`);
+  }
+  fs.writeFileSync(path.join(mockDir, 'common.mjs'), `
+    import assert from 'node:assert/strict';
+    import { readSettings as load } from ${moduleUrl('common.mjs')};
+    export * from ${moduleUrl('common.mjs')};
+    export const readSettings = () => load(${JSON.stringify({ home: f.settings.home, envFile: f.settings.envFile })});
+    let stopped = false;
+    export async function runCommand(file, argv) {
+      assert.equal(file, 'systemctl');
+      if (argv.includes('--property=EnvironmentFiles')) return { stdout: readSettings().envFile + ' (ignore_errors=no)' };
+      if (argv[1] === 'stop') {
+        assert.deepEqual(argv.slice(2), ['palantir-console.socket', 'palantir-console.service']);
+        stopped = true;
+        return {};
+      }
+      assert.ok(stopped);
+      assert.equal(argv[3], '--property=ActiveState,Job');
+      if (argv.at(-1) === ${JSON.stringify(inactiveCheckFailsFor)}) {
+        return { stdout: 'ActiveState=deactivating\\nJob=42\\n' };
+      }
+      return { stdout: 'ActiveState=inactive\\nJob=\\n' };
+    }
+  `);
+  const { execFile } = require('node:child_process');
+  const { promisify } = require('node:util');
+  const { assertSpawnAllowed } = require('../utils/spawnGuard');
+  assertSpawnAllowed({ command: process.execPath, source: 'manual runbook fixture' });
+  const argv = [file, path.join(mockDir, 'deploy.mjs'), 'test-deploy'];
+  if (decision !== undefined) argv.push(decision);
+  return promisify(execFile)(process.execPath, argv, { timeout: 5000 });
+}
+
+const runManualRestore = (f, options) => runManualRecoveryBlock(f, manualRestoreBlock(), options);
+const runManualFinish = (f, decision) => runManualRecoveryBlock(f,
+  runbookBlocks('중단된 배포 수동 복구').find(block => block.includes('finish_decision_required')), { decision });
+
+test('manual restore preserves the files and archives the finalized maintenance intent before standalone admission', async t => {
+  const f = await fixture(t);
+  await seedMaintenanceRollback(f, 'maintenance_starting', { dbPath: fs.realpathSync(f.settings.db) });
+  f.switchTo(newSha);
+  f.setStatus(null);
+  const original = fs.readFileSync(f.settings.db);
+  fs.writeFileSync(f.settings.db + '-wal', 'previous WAL');
+  fs.writeFileSync(f.settings.db + '-shm', 'previous SHM');
+
+  const { stdout } = await runManualRestore(f);
+  const archive = path.join(f.settings.deployDir, 'intent-manual-test-deploy.json');
+  assert.equal(stdout.trim(), archive);
+  const saved = JSON.parse(fs.readFileSync(archive));
+  assert.equal(saved.rollbackStep, 'db_restored');
+  assert.equal(saved.dbRollbackDecision, 'restored');
+  assert.equal(fs.existsSync(f.settings.intent), false);
+  assert.equal(f.current(), oldSha);
+  assert.equal(hasCandidateMigration(f.settings.db), false);
+  assert.deepEqual(fs.readFileSync(f.settings.db + '.before-restore-test-deploy'), original);
+  for (const [suffix, value] of [['-wal', 'previous WAL'], ['-shm', 'previous SHM']]) {
+    assert.equal(fs.readFileSync(f.settings.db + '.before-restore-test-deploy' + suffix, 'utf8'), value);
+  }
+  f.setStatus({ ...f.old, state: 'held', bootId: 'manually-started-previous' });
+  const result = await f.cli(['admit'], { deployId: 'standalone-admission' });
+  assert.equal(result.result, 'admitted');
+  assert.equal(result.deployId, 'standalone-admission');
+  assert.deepEqual(result.admitSentFor, { sha: oldSha, bootId: 'manually-started-previous' });
+  assert.equal(fs.existsSync(f.settings.intent), false);
+});
+
+for (const [label, evidence, inactiveCheckFailsFor, error] of [
+  ['candidate admit was sent', { admitSentFor: { sha: newSha, bootId: 'candidate' } }, null, /restore_intent_unverified/],
+  ['previous release admit was sent', { admitSentFor: { sha: oldSha, bootId: 'previous' } }, null, /restore_intent_unverified/],
+  ['an earlier boot was sent admit', { previousAdmitSentFor: [{ sha: oldSha, bootId: 'earlier' }] }, null, /restore_intent_unverified/],
+  ['socket is not inactive', {}, socketUnit, /unit_not_inactive/],
+  ['service is not inactive', {}, serviceUnit, /unit_not_inactive/],
+]) {
+  test('manual restore preserves DB and intent if ' + label, async t => {
+    const f = await fixture(t);
+    await seedMaintenanceRollback(f, 'maintenance_rolling_back', { dbPath: fs.realpathSync(f.settings.db), ...evidence });
+    f.switchTo(newSha);
+    f.setStatus(null);
+    const before = fs.readFileSync(f.settings.db);
+    const intent = fs.readFileSync(f.settings.intent);
+    await assert.rejects(runManualRestore(f, { inactiveCheckFailsFor }), error);
+    assert.deepEqual(fs.readFileSync(f.settings.db), before);
+    assert.deepEqual(fs.readFileSync(f.settings.intent), intent);
+    assert.equal(f.current(), newSha);
+  });
+}
+
+test('recover CLI exits successfully after keeping an accepting candidate', async t => {
+  const f = await fixture(t);
+  const { execFile } = require('node:child_process');
+  const { promisify } = require('node:util');
+  const { assertSpawnAllowed } = require('../utils/spawnGuard');
+  f.intent('restarting', { admitSentFor: { sha: newSha, bootId: 'former-boot' } });
+  f.switchTo(newSha);
+  f.setStatus({ ...f.old, state: 'accepting', gitShaFull: newSha, bootId: 'fresh-boot' });
+  assertSpawnAllowed({ command: process.execPath, source: 'deploy recovery CLI test' });
+  const { stdout } = await promisify(execFile)(process.execPath, [
+    path.resolve(__dirname, '../../scripts/deploy/deploy.mjs'), 'recover',
+  ], {
+    env: { ...process.env, HOME: f.settings.home, PALANTIR_DEPLOY_ENV_FILE: f.settings.envFile }, timeout: 5000,
+  });
+  assert.match(stdout, /"result":"accepting_unverified"/);
+  assert.equal(fs.existsSync(f.settings.intent), false);
+});
+
+test('operator admit opens a held ready current boot and records a standalone intent before sending', async t => {
+  const f = await fixture(t);
+  f.switchTo(newSha);
+  f.setStatus({ ...f.old, state: 'held', gitShaFull: newSha, bootId: 'held-current' });
+  const result = await f.cli(['admit']);
+  assert.deepEqual(f.events, [
+    showEnv, ctl('status'), ['probe', '/api/health', 'held'], ctl('status'),
+    ctl('admit', ['deployId', 'test-deploy'], ['bootId', 'held-current']),
+    ctl('status'), ['probe', '/api/health', 'accepting'],
+  ]);
+  assert.equal(result.result, 'admitted');
+  assert.equal(f.state().state, 'accepting');
+  assert.deepEqual(f.history[0].admitSentFor, { sha: newSha, bootId: 'held-current' });
+  assert.equal(fs.existsSync(f.settings.intent), false);
+  assert.equal(f.current(), newSha);
+});
+
+for (const [label, state, ready, matchCurrent, error] of [
+  ['accepting', 'accepting', true, true, /admit_not_held_ready/],
+  ['unready', 'held', false, true, /admit_not_held_ready/],
+  ['SHA mismatch', 'held', true, false, /admit_current_mismatch/],
+]) {
+  test('operator admit refuses ' + label, async t => {
+    const f = await fixture(t);
+    f.switchTo(newSha);
+    f.setStatus({ ...f.old, state, ready, gitShaFull: matchCurrent ? newSha : oldSha });
+    await assert.rejects(f.cli(['admit']), error);
+    assert.deepEqual(ops(f), ['status']);
+    assert.equal(fs.existsSync(f.settings.intent), false);
+    assert.equal(fs.existsSync(f.settings.history), false);
+  });
+}
+
+test('operator admit refuses a boot replaced after the public health check', async t => {
+  const f = await fixture(t, { swapBootDuringHeldHealth: true });
+  f.switchTo(newSha);
+  f.setStatus({ ...f.old, state: 'held', gitShaFull: newSha, bootId: 'replaced-boot' });
+  await assert.rejects(f.cli(['admit']), /admit_boot_changed/);
+  assert.deepEqual(ops(f), ['status', 'status']);
+  assert.equal(fs.existsSync(f.settings.intent), false);
+});
+
+test('operator admit refuses a malformed intent even without a readable environment file', async t => {
+  const f = await fixture(t);
+  const { execFile } = require('node:child_process');
+  const { promisify } = require('node:util');
+  const { assertSpawnAllowed } = require('../utils/spawnGuard');
+  fs.writeFileSync(f.settings.intent, 'truncated JSON');
+  assertSpawnAllowed({ command: process.execPath, source: 'deploy admit CLI test' });
+  await assert.rejects(promisify(execFile)(process.execPath, [
+    path.resolve(__dirname, '../../scripts/deploy/deploy.mjs'), 'admit',
+  ], {
+    env: { ...process.env, HOME: f.settings.home,
+      PALANTIR_DEPLOY_ENV_FILE: path.join(f.settings.home, 'missing.env') }, timeout: 5000,
+  }), error => {
+    assert.equal(error.code, 1);
+    assert.match(error.stderr, /admit_pending_intent/);
+    assert.match(error.stdout, /"phase":"unknown"/);
+    assert.match(error.stdout, /중단된-배포-수동-복구/);
+    return true;
+  });
+  assert.equal(fs.readFileSync(f.settings.intent, 'utf8'), 'truncated JSON');
+  assert.equal(fs.existsSync(f.settings.lock), false);
+  assert.deepEqual(f.events, []);
+});
+
+test('a failed standalone admit must be resolved before admitting a replacement boot', async t => {
+  const options = { rejectAdmit: true };
+  const f = await fixture(t, options);
+  f.switchTo(newSha);
+  f.setStatus({ ...f.old, state: 'held', gitShaFull: newSha, bootId: 'first-boot' });
+  await assert.rejects(f.cli(['admit']), /manual_recovery_required/);
+  const first = { sha: newSha, bootId: 'first-boot' };
+  const saved = fs.readFileSync(f.settings.intent, 'utf8');
+  assert.deepEqual(JSON.parse(saved).admitSentFor, first);
+
+  options.rejectAdmit = false;
+  f.setStatus({ ...f.state(), bootId: 'second-boot' });
+  await assert.rejects(f.cli(['admit']), /admit_pending_intent/);
+  assert.equal(fs.readFileSync(f.settings.intent, 'utf8'), saved);
+  assert.equal(ops(f).filter(cmd => cmd === 'admit').length, 1);
+
+  const { stdout } = await runManualFinish(f, 'FINISH');
+  assert.deepEqual(JSON.parse(fs.readFileSync(stdout.trim(), 'utf8')).admitSentFor, first);
+  const result = await f.cli(['admit'], { deployId: 'retry-admit' });
+  assert.equal(result.result, 'admitted');
+  assert.deepEqual(result.admitSentFor, { sha: newSha, bootId: 'second-boot' });
+});
+
+test('manual finish refuses to archive a maintenance rollback with only the old restore breadcrumb', async t => {
+  const f = await fixture(t);
+  await seedMaintenanceRollback(f, 'maintenance_rolling_back', { rollbackStep: 'db_restored' });
+  f.setStatus({ ...f.old, state: 'held', bootId: 'held-previous' });
+  const saved = fs.readFileSync(f.settings.intent, 'utf8');
+  await assert.rejects(runManualFinish(f, 'RESTORED'), /maintenance_db_decision_unverified/);
+  assert.equal(fs.readFileSync(f.settings.intent, 'utf8'), saved);
+  assert.ok(hasCandidateMigration(f.settings.db));
+  assert.deepEqual(f.events, []);
+});
+
+for (const [mode, phase] of [['deploy', 'restarting'], ['maintenance', 'maintenance_rolling_back'], ['admit', 'admitting']]) {
+  test('operator admit refuses without touching a pending ' + mode + ' intent', async t => {
+    const f = await fixture(t);
+    f.intent(phase, { mode });
+    f.switchTo(newSha);
+    f.setStatus({ ...f.old, state: 'held', gitShaFull: newSha, bootId: 'held-current' });
+    const saved = fs.readFileSync(f.settings.intent);
+    const dbBefore = fs.readFileSync(f.settings.db);
+    const entries = fs.readdirSync(f.settings.deployDir).sort();
+    await assert.rejects(f.cli(['admit']), /admit_pending_intent/);
+    assert.deepEqual(f.events, []);
+    assert.deepEqual(fs.readFileSync(f.settings.intent), saved);
+    assert.deepEqual(fs.readFileSync(f.settings.db), dbBefore);
+    assert.deepEqual(fs.readdirSync(f.settings.deployDir).sort(), entries);
+    assert.equal(f.current(), newSha);
+    assert.equal(f.state().state, 'held');
+    const output = f.printed.join('\n');
+    assert.match(output, new RegExp(phase));
+    assert.match(output, /docs\/runbook-ocr2-ops\.md#중단된-배포-수동-복구/);
+  });
+}
