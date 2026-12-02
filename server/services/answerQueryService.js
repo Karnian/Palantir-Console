@@ -60,7 +60,12 @@ function createAnswerQueryService(options = {}) {
       return Object.fromEntries(FIELDS.map(key => [key, envelope[key]]));
     } catch (error) {
       if (error.code === 'reap_failed' || run.reaping && await run.reaping.then(() => false, () => true)) {
-        locked.set(machineId, { pgid: run.pgid, release: run.pgid ? inflight.track('reaping') : null });
+        const group = { pgid: run.pgid };
+        locked.set(machineId, group);
+        if (run.pgid) group.release = inflight.retainProcessGroup(run.pgid, {
+          kill: options.reapOptions?.kill,
+          onRelease: () => { if (locked.get(machineId) === group) locked.delete(machineId); },
+        });
         (options.warn || console.warn)('reap_failed');
       }
       return status('unavailable', 'exec_failed');

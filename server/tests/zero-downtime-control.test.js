@@ -430,30 +430,70 @@ test('commit waits for owned legacy runs and delivering schedules', async t => {
   assert.equal((await control('commit', id)).committed, true);
 });
 
-test('a retained snapshot PGID remains tracked after its task settles', async t => {
+for (const probe of ['status', 'commit']) {
+  test(`control ${probe} releases a retained snapshot group once it exits`, async t => {
+    const child = Object.assign(fakeChild(), { pid: 43210 });
+    const started = Promise.withResolvers();
+    let alive = true;
+    let lastSignal;
+    t.after(() => { alive = false; });
+    const { app, control } = await controlledApp(t, { snapshotRefreshServiceOptions: {
+      env: { PALANTIR_SNAPSHOT_REFRESH_MS: '0',
+        PALANTIR_SNAPSHOT_TARGETS: '[{"name":"alpha","machineId":"alpha","kind":"local"}]' },
+      scriptPath: path.join(__dirname, 'fixtures/bin/fake-snapshot-refresh.cjs'),
+      spawn() { started.resolve(); return child; },
+      reapOptions: { termMs: 1, reapMs: 5, pollMs: 1, kill(pgid, signal) {
+        assert.equal(pgid, -43210);
+        lastSignal = signal;
+        throw Object.assign(new Error('fixture'), { code: alive ? 'EPERM' : 'ESRCH' });
+      } },
+    } });
+    const id = { deployId: 'reaping' };
+    await control('admit', id);
+    const service = app.snapshotRefreshService;
+    service.refresh();
+    await started.promise;
+    child.emit('exit', 7);
+    await service.settled();
+    const counts = (await control('status')).inflight;
+    assert.equal(counts.snapshot, 0);
+    assert.equal(counts.reaping, 1);
+    assert.equal(service.state().targets[0].locked, true);
+    await control('drain', { ...id, deadlineMs: Date.now() + 5000 });
+    assert.deepEqual(await control('commit', id), { ok: false, error: 'not_idle' });
+
+    alive = false;
+    lastSignal = undefined;
+    if (probe === 'status') assert.equal((await control('status')).inflight.reaping, 0);
+    assert.equal((await control('commit', id)).committed, true);
+    assert.equal(lastSignal, 0);
+    assert.equal(service.state().targets[0].locked, false);
+  });
+}
+
+test('the retained answer group is re-probed while control is idle', async t => {
   const inflight = createInflight();
-  const fx = fixture(t);
-  const child = Object.assign(fakeChild(), { pid: 43210 });
+  const child = Object.assign(fakeChild(), { pid: 43211 });
   const started = Promise.withResolvers();
   let alive = true;
-  const service = createSnapshotRefreshService({ inflight, observeState: fx.state,
-    env: { PALANTIR_SNAPSHOT_REFRESH_MS: '0',
-      PALANTIR_SNAPSHOT_TARGETS: '[{"name":"alpha","machineId":"alpha","kind":"local"}]' },
-    scriptPath: path.join(__dirname, 'fixtures/bin/fake-snapshot-refresh.cjs'),
+  let rechecked = false;
+  t.after(() => { alive = false; });
+  const fx = answerFixture(t, 'ok', { inflight,
     spawn() { started.resolve(); return child; },
-    reapOptions: { termMs: 1, reapMs: 5, pollMs: 1, kill() {
+    reapOptions: { termMs: 1, reapMs: 5, pollMs: 1, kill(pgid, signal) {
+      assert.equal(pgid, -43211);
+      if (!alive && signal === 0) rechecked = true;
       throw Object.assign(new Error('fixture'), { code: alive ? 'EPERM' : 'ESRCH' });
     } },
   });
-  t.after(() => { alive = false; return service.shutdown(); });
-  service.refresh();
+  const answer = fx.service.query(fx.query());
   await started.promise;
   child.emit('exit', 7);
-  await service.settled();
-  assert.equal(inflight.counts().snapshot, 0);
+  child.emit('close', 7);
+  assert.equal((await answer).reason, 'exec_failed');
   assert.equal(inflight.counts().reaping, 1);
   alive = false;
-  await service.shutdown();
+  await until(() => rechecked);
   assert.equal(inflight.counts().reaping, 0);
 });
 

@@ -3,10 +3,13 @@
 const WORK_KINDS = Object.freeze(['c1', 'work', 'codex_turn', 'owned', 'snapshot', 'answer',
   'agent_runs', 'schedules', 'reaping']);
 const SSE_PATHS = new Set(['/api/events', '/api/session-hub/chat/stream', '/api/owned-sessions/stream']);
+const REAP_POLL_MS = 250;
 
 function createInflight() {
   const counts = Object.fromEntries([...WORK_KINDS, 'http'].map(kind => [kind, 0]));
   const observed = new Map();
+  const retainedGroups = new Set();
+  let reapTimer;
   let aborted = 0;
   const responses = new Map();
   const streams = new Set();
@@ -27,6 +30,35 @@ function createInflight() {
     const release = track(kind);
     try { return await operation(); }
     finally { release(); }
+  }
+
+  function probeRetainedGroups() {
+    for (const group of retainedGroups) {
+      try { group.kill(-group.pgid, 0); }
+      catch (err) {
+        // ESRCH proves absence. EPERM and unexpected probe failures do not.
+        if (err.code === 'ESRCH') group.release();
+      }
+    }
+  }
+
+  function retainProcessGroup(pgid, { kill = process.kill, onRelease } = {}) {
+    const releaseCount = track('reaping');
+    const group = { pgid, kill, release() {
+      if (!retainedGroups.delete(group)) return;
+      releaseCount();
+      if (!retainedGroups.size) {
+        clearInterval(reapTimer);
+        reapTimer = undefined;
+      }
+      onRelease?.();
+    } };
+    retainedGroups.add(group);
+    if (!reapTimer) {
+      reapTimer = setInterval(probeRetainedGroups, REAP_POLL_MS);
+      reapTimer.unref();
+    }
+    return group.release;
   }
 
   function http(req, res, next) {
@@ -89,12 +121,13 @@ function createInflight() {
   }
 
   function snapshot() {
+    probeRetainedGroups();
     const result = { ...counts };
     for (const [kind, readCount] of observed) result[kind] += readCount();
     return result;
   }
 
-  return { track, run, observe, http, endStreams, waitForHttp, counts: snapshot, aborted: () => aborted };
+  return { track, run, observe, retainProcessGroup, http, endStreams, waitForHttp, counts: snapshot, aborted: () => aborted };
 }
 
 module.exports = { createInflight, WORK_KINDS };
