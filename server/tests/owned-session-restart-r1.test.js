@@ -4,10 +4,11 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { shortTempBase } = require('./helpers/short-temp-base');
 const { createOwnedSessionService } = require('../services/ownedSessionService');
 const { startHost } = require('../sessionHost/hostProcess');
 function harness(t, { fail = false, history = true } = {}) {
-  const dir = fs.mkdtempSync('/private/tmp/owned-r1-');
+  const dir = fs.mkdtempSync(path.join(shortTempBase(), 'owned-r1-'));
   if (history) fs.writeFileSync(path.join(dir, 'host.db'), 'history');
   let now = 0, online = false, launches = 0, held = false, onDisconnect;
   const scheduled = new Map(); let id = 0;
@@ -60,7 +61,7 @@ test('R1 failed startup is diagnosed, throttled, and one manual reconnect bypass
 });
 test('R1 DB symlink is not history and host refuses it before lock or recover', async t => {
   const h = harness(t, { history: false });
-  const other = fs.mkdtempSync('/private/tmp/owned-other-');
+  const other = fs.mkdtempSync(path.join(shortTempBase(), 'owned-other-'));
   t.after(() => fs.rmSync(other, { recursive: true, force: true }));
   const target = path.join(other, 'host.db'); fs.writeFileSync(target, 'untouched');
   fs.symlinkSync(target, path.join(h.dir, 'host.db'));
@@ -84,7 +85,7 @@ test('R1 manual reconnect cannot bypass a held lock', async t => {
 
 test('R1 canonical runtime keeps lock and DB together, rejecting aliases and non-files before recovery', async t => {
   const { inspectHostRuntime } = require('../sessionHost/launcher');
-  const dir = fs.mkdtempSync('/private/tmp/owned-r1-path-');
+  const dir = fs.mkdtempSync(path.join(shortTempBase(), 'owned-r1-path-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const runtime = path.join(dir, 'real'); fs.mkdirSync(runtime);
   const alias = path.join(dir, 'alias'); fs.symlinkSync(runtime, alias);

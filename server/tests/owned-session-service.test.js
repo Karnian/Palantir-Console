@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { shortTempBase } = require('./helpers/short-temp-base');
 const { fixture } = require('./helpers/session-host-fixture');
 const { createOwnedSessionService, lockStatus } = require('../services/ownedSessionService');
 const { acquireLock } = require('../sessionHost/lock');
@@ -217,7 +218,7 @@ test('abandon reaches the live host and never starts an absent host', async t =>
 
 for (const method of ['list', 'snapshot', 'lookup', 'transcript', 'chunk']) {
   test('S1-e2 history recovers read: ' + method, async t => {
-    const dir = fs.mkdtempSync('/private/tmp/sh1-e2-unit-');
+    const dir = fs.mkdtempSync(path.join(shortTempBase(), 'sh1-e2-unit-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     fs.writeFileSync(path.join(dir, 'host.db'), 'history');
     const b = bridge(t, { runtimeDir: dir }); b.online = false;
@@ -231,7 +232,7 @@ for (const method of ['list', 'snapshot', 'lookup', 'transcript', 'chunk']) {
   });
 }
 test('S1-e2 history startup is single flight and failure has diagnostics', async t => {
-  const dir = fs.mkdtempSync('/private/tmp/sh1-e2-unit-');
+  const dir = fs.mkdtempSync(path.join(shortTempBase(), 'sh1-e2-unit-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.writeFileSync(path.join(dir, 'host.db'), 'history');
   const h = bridge(t, { runtimeDir: dir }); h.online = false;
@@ -243,7 +244,7 @@ test('S1-e2 history startup is single flight and failure has diagnostics', async
     diagnostics: { code: 'host_start_failed', next_retry_at: broken.f.time + 1000 } });
 });
 test('S1-e2 SSE recovery only runs on scheduled polls', async t => {
-  const dir = fs.mkdtempSync('/private/tmp/sh1-e2-unit-');
+  const dir = fs.mkdtempSync(path.join(shortTempBase(), 'sh1-e2-unit-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.writeFileSync(path.join(dir, 'host.db'), 'history');
   const h = bridge(t, { runtimeDir: dir }); h.online = false;

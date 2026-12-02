@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { shortTempBase } = require('./helpers/short-temp-base');
 const express = require('express');
 const { once } = require('node:events');
 const { spawn } = require('node:child_process');
@@ -13,7 +14,7 @@ const { poll, key } = require('./helpers/session-host-process');
 const entry = path.join(__dirname, 'helpers/owned-session-host-main.cjs');
 for (const history of [false, true]) {
   test('S1-e2 GET snapshot after host crash, history=' + history, { timeout: 20000 }, async t => {
-    const dir = fs.mkdtempSync('/private/tmp/owned-read-');
+    const dir = fs.mkdtempSync(path.join(shortTempBase(), 'owned-read-'));
     const children = []; const clients = [];
     let server; let service; let launches = 0;
     t.after(async () => {
