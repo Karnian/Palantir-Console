@@ -7,19 +7,23 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { createLinuxIdentityProbe } = require('../sessionHost/linuxIdentity');
 
-function fixture(t) {
+function fixture(t, { executableName } = {}) {
   const proc = fs.mkdtempSync(path.join(os.tmpdir(), 'palantir-proc-'));
   t.after(() => fs.rmSync(proc, { recursive: true, force: true }));
   const id = randomUUID(), bootId = randomUUID();
   const boot = path.join(proc, 'sys/kernel/random/boot_id');
   fs.mkdirSync(path.dirname(boot), { recursive: true });
   fs.writeFileSync(boot, bootId);
-  const exe = fs.realpathSync(process.execPath);
-  function add(pid, ppid, marker = id, executable = exe) {
+  const exe = executableName ?
+    path.join(fs.realpathSync(proc), executableName) : fs.realpathSync(process.execPath);
+  if (executableName) fs.writeFileSync(exe, '');
+  function add(pid, ppid, marker = id, executable = exe, comm = 'name ) space') {
     const dir = path.join(proc, String(pid));
     fs.mkdirSync(dir);
     const fields = ['S', ppid, ...Array(17).fill('0'), '9812'];
-    fs.writeFileSync(path.join(dir, 'stat'), pid + ' (name with ) space) ' + fields.join(' '));
+    fs.writeFileSync(path.join(dir, 'stat'), Buffer.concat([
+      Buffer.from(`${pid} (`), Buffer.from(comm), Buffer.from(`) ${fields.join(' ')}`),
+    ]));
     fs.writeFileSync(path.join(dir, 'environ'), 'PALANTIR_OWNED_INCARNATION=' + marker + '\0');
     fs.symlinkSync(executable, path.join(dir, 'exe'));
     return dir;
@@ -69,10 +73,8 @@ test('Linux probes count and skip unrelated permission errors while finding mark
   add(child, process.pid);
   add(grandchild, child, id, '/worker');
   const unreadableEnv = add(child + 2, 1, randomUUID());
-  const unreadableExe = add(child + 3, 1);
   failRead(t, 'readFileSync', path.join(unreadableEnv, 'environ'), 'EACCES');
-  failRead(t, 'readlinkSync', path.join(unreadableExe, 'exe'), 'EPERM');
-  const diagnostics = { skippedUnreadable: 2 };
+  const diagnostics = { skippedUnreadable: 1 };
   assert.deepEqual(probe.findMarked(id), {
     status: 'ok', pids: [{ pid: child, startedAt: startTime }], diagnostics,
   });
@@ -80,6 +82,27 @@ test('Linux probes count and skip unrelated permission errors while finding mark
     status: 'ok', pids: [{ pid: grandchild, startedAt: startTime }], diagnostics,
   });
 });
+
+test('Linux probes fail closed for a possible orphan with a matching truncated comm', (t) => {
+  const { id, add, probe } = fixture(t, { executableName: 'worker) abcdefé-tail' });
+  // Linux stores 15 bytes of comm. Here the last byte cuts a UTF-8 character.
+  const orphan = add(process.pid + 1, 1, id, undefined, Buffer.from('worker) abcdef\xc3', 'latin1'));
+  failRead(t, 'readFileSync', path.join(orphan, 'environ'), 'EACCES');
+  const failed = { status: 'query_failed', diagnostics: { skippedUnreadable: 0 } };
+  assert.deepEqual(probe.findMarked(id), failed);
+  assert.deepEqual(probe.listMarkedDescendants(id), failed);
+});
+
+for (const code of ['EPERM', 'ENOENT']) {
+  test(`Linux probes fail closed when a matching marker's exe read returns ${code}`, (t) => {
+    const { id, add, probe } = fixture(t);
+    const orphan = add(process.pid + 1, 1);
+    failRead(t, 'readlinkSync', path.join(orphan, 'exe'), code);
+    const failed = { status: 'query_failed', diagnostics: { skippedUnreadable: 0 } };
+    assert.deepEqual(probe.findMarked(id), failed);
+    assert.deepEqual(probe.listMarkedDescendants(id), failed);
+  });
+}
 
 for (const [file, method, code] of [
   ['environ', 'readFileSync', 'EACCES'],

@@ -1,5 +1,6 @@
 'use strict';
 const fs = require('node:fs');
+const path = require('node:path');
 const { validId } = require('./spawnEnv');
 
 // Linux exposes process identity, executable and environment as separate kernel records.
@@ -13,16 +14,23 @@ function createLinuxIdentityProbe({
   const roots = new Map();
   const failed = () => ({ status: 'query_failed' });
   const absent = (err) => ['ENOENT', 'ESRCH'].includes(err.code);
+  const denied = (err) => ['EACCES', 'EPERM'].includes(err.code);
+  // Linux TASK_COMM_LEN is 16 bytes including the trailing NUL.
+  const pinnedComm = typeof pinnedPath === 'string'
+    ? Buffer.from(path.basename(pinnedPath)).subarray(0, 15).toString('utf8') : '';
   function readStat(pid) {
     if (!Number.isSafeInteger(pid) || pid <= 0) throw Error('invalid_pid');
     const stat = fs.readFileSync(proc + '/' + pid + '/stat', 'utf8');
+    const prefix = pid + ' (';
+    const endComm = stat.lastIndexOf(') ');
     const fields = stat
-      .slice(stat.lastIndexOf(') ') + 2)
+      .slice(endComm + 2)
       .trim()
       .split(' ');
-    if (!stat.startsWith(pid + ' (') || !/^\d+$/.test(fields[1]) || !/^\d+$/.test(fields[19]))
+    if (!stat.startsWith(prefix) || endComm < prefix.length || !/^\d+$/.test(fields[1]) || !/^\d+$/.test(fields[19]))
       throw Error('invalid_stat');
-    return { pid, ppid: Number(fields[1]), startTicks: fields[19], zombie: fields[0] === 'Z' };
+    const comm = stat.slice(prefix.length, endComm);
+    return { pid, comm, ppid: Number(fields[1]), startTicks: fields[19], zombie: fields[0] === 'Z' };
   }
   function readBootId() {
     const boot = fs.readFileSync(proc + '/sys/kernel/random/boot_id', 'utf8').trim();
@@ -49,15 +57,15 @@ function createLinuxIdentityProbe({
     }
     return false;
   }
-  function markedExecutable(dir, id) {
+  function hasMarker(dir, id) {
     const marker = 'PALANTIR_OWNED_INCARNATION=';
     const env = fs
       .readFileSync(dir + '/environ', 'utf8')
       .split('\0')
       .filter((s) => s.startsWith(marker));
-    if (!env.includes(marker + id)) return null;
+    if (!env.includes(marker + id)) return false;
     if (env.length !== 1) throw Error('ambiguous_marker');
-    return fs.readlinkSync(dir + '/exe');
+    return true;
   }
   function marked(id, diagnostics) {
     if (!validId(id)) throw Error('invalid_id');
@@ -81,20 +89,26 @@ function createLinuxIdentityProbe({
       const dir = proc + '/' + entry.pid;
       try {
         if (fs.statSync(dir).uid !== uid) continue;
-        let exe;
         try {
-          exe = markedExecutable(dir, id);
+          if (!hasMarker(dir, id)) continue;
         } catch (err) {
-          // Non-dumpable processes can deny these reads even for the same UID.
-          // An unreadable descendant could be owned, so fail closed for it.
-          if (!['EACCES', 'EPERM'].includes(err.code) || isDescendant(entry, processes)) throw err;
-          // Do not apply a stale ancestry record to a reused or reparented PID.
+          // A descendant or an orphan with the pinned executable's comm could be owned.
+          if (!denied(err) || !pinnedComm || entry.comm === pinnedComm || isDescendant(entry, processes)) throw err;
+          // Verify that the process record used to classify this PID is still current.
           const current = readStat(entry.pid);
-          if (current.startTicks !== entry.startTicks || current.ppid !== entry.ppid) throw Error('process_changed');
+          if (current.startTicks !== entry.startTicks || current.ppid !== entry.ppid || current.comm !== entry.comm) {
+            throw Error('process_changed');
+          }
           diagnostics.skippedUnreadable++;
           continue;
         }
-        if (exe === null) continue;
+        let exe;
+        try {
+          exe = fs.readlinkSync(dir + '/exe');
+        } catch {
+          // The marker matched, so even a missing executable leaves identity unresolved.
+          throw Error('executable_unreadable');
+        }
         const startedAt = boot + '/' + entry.startTicks;
         if (startTime(entry.pid) !== startedAt) throw Error('process_changed');
         matches.push({ pid: entry.pid, ppid: entry.ppid, startedAt, exe });
