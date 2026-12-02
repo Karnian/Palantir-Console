@@ -75,6 +75,20 @@ test('CSP header no longer references cdn.jsdelivr.net', async (t) => {
   assert.match(csp, /connect-src 'self'(;|$| )/);
 });
 
+test('HTML and API responses prohibit framing even when the API rejects the request', async t => {
+  const app = await createTestApp(t);
+  const client = request(app);
+  const responses = await Promise.all([
+    client.get('/').expect(200),
+    client.get('/api/health').expect(200),
+    client.post('/api/auth/login').type('json').send('{').expect(400),
+  ]);
+  for (const res of responses) {
+    assert.match(res.headers['content-security-policy'] || '', /(?:^|;\s*)frame-ancestors 'none'(?:;|$)/);
+    assert.equal(res.headers['x-frame-options'], 'DENY');
+  }
+});
+
 // ---- Token disabled: open mode ----
 
 test('no PALANTIR_TOKEN → /api/tasks is reachable without auth', async (t) => {
