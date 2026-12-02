@@ -202,6 +202,7 @@ function createSnapshotRefreshService(options = {}) {
   const reap = run => reapCliRun(run, options.reapOptions);
   const cancel = cancelCliRun;
   function start(entry) {
+    if (options.deployControl && !options.deployControl.acceptsWork()) return;
     if (entry.running || entry.locked || closed) return entry.task;
     const target = entry.target;
     const machineId = expectedMachineId(target);
@@ -226,6 +227,7 @@ function createSnapshotRefreshService(options = {}) {
     return entry.task;
   }
   function refresh(names) {
+    options.deployControl?.assertAccepting();
     if (closed) throw fail('snapshot_refresh_closed', 409);
     reconcile();
     if (!enabled || !entries.length) throw fail(code || 'snapshot_targets_unset', 503);
@@ -258,7 +260,7 @@ function createSnapshotRefreshService(options = {}) {
     }, intervalMs);
     timer.unref?.();
   }
-  return { state, refresh, shutdown, settled: () => Promise.allSettled([...entries, ...retired].map(entry => entry.task)) };
+  return { state, refresh, shutdown, configValid, started: enabled, settled: () => Promise.allSettled([...entries, ...retired].map(entry => entry.task)) };
 }
 
 module.exports = { createSnapshotRefreshService };

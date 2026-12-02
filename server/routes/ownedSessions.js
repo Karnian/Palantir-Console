@@ -3,20 +3,21 @@ const express = require('express');
 const { requireSessionHubCookie } = require('../middleware/sessionHubCookie');
 const { MAX_BODY_BYTES, validateIncarnation } = require('../services/ownedSessionService');
 const invalid = code => Object.assign(new Error(code), { code, status: 400 });
-function createOwnedSessionsRouter({ service }) {
+function createOwnedSessionsRouter({ service, deployControl }) {
   const router = express.Router();
   router.use(requireSessionHubCookie);
   router.use(express.json({ limit: MAX_BODY_BYTES }));
-  const handle = operation => async (req, res, next) => {
+  const handle = (operation, mutates = false) => async (req, res, next) => {
     try {
+      if (mutates) deployControl?.assertAccepting();
       const value = await operation(req);
       const status = value?.found === false ? 404 : value?.acceptance === 'rejected' && value.code === 'fingerprint_conflict' ? 409 : 200;
       res.status(status).json(value);
     } catch (error) { next(error); }
   };
   router.get('/', handle(() => service.list()));
-  router.post('/reconnect', handle(() => service.reconnect()));
-  router.post('/requests/:request_key/abandon', handle(req => service.abandon(req.params.request_key)));
+  router.post('/reconnect', handle(() => service.reconnect(), true));
+  router.post('/requests/:request_key/abandon', handle(req => service.abandon(req.params.request_key), true));
   router.get('/requests/:request_key', handle(req => service.lookup(req.params.request_key)));
   router.get('/stream', (req, res, next) => {
     const since = Number(req.query.since);
@@ -64,13 +65,13 @@ function createOwnedSessionsRouter({ service }) {
   router.post('/settings-preview', handle(req => {
     if (req.body?.node_id !== undefined && req.body.node_id !== 'local') throw invalid('local_node_required');
     return service.settingsPreview(req.body?.cwd);
-  }));
+  }, true));
   router.post('/start', handle(req => {
     const body = req.body || {};
     if (body.confirmed_settings !== true) throw invalid('settings_confirmation_required');
     return service.submit({ kind: 'start', request_key: body.request_key, cwd: body.cwd,
       confirmed_settings: body.confirmed_settings, ...(body.node_id !== undefined ? { node_id: body.node_id } : {}) });
-  }));
+  }, true));
   for (const [route, kind] of [['prompt', 'prompt'], ['tool-decision', 'tool_decision'], ['question-answer', 'question_answer'],
     ['interrupt', 'interrupt'], ['stop', 'stop'], ['resume', 'resume'], ['close', 'close'], ['handoff', 'handoff']]) {
     router.post(`/:id/${route}`, handle(req => {
@@ -97,9 +98,9 @@ function createOwnedSessionsRouter({ service }) {
         }
       }
       return service.submit(request);
-    }));
+    }, true));
   }
-  router.delete('/:id', handle(req => service.submit({ kind: 'delete', session_id: req.params.id, request_key: req.body?.request_key })));
+  router.delete('/:id', handle(req => service.submit({ kind: 'delete', session_id: req.params.id, request_key: req.body?.request_key }), true));
   router.use((req, res) => res.status(404).json({ error: 'not_found', reason: 'not_found' }));
   router.use((error, req, res, next) => {
     if (res.headersSent) return next(error);

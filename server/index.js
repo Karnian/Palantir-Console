@@ -83,6 +83,9 @@ try {
   app = createApp({
     ...buildActorTokenAppOptions({ env: process.env, actorTokenBootstrap }),
     database,
+    listenMode,
+    controlSocket: process.env.PALANTIR_CONTROL_SOCKET,
+    admitTimeoutMs: Number(process.env.PALANTIR_ADMIT_TIMEOUT_MS ?? 300_000),
   });
 } catch (err) {
   database?.close();
@@ -125,13 +128,18 @@ server.on('error', (err) => {
   console.error(`[boot] listen failed on ${host}:${port}: ${code}`);
   process.exit(1);
 });
-server.once('listening', () => {
+server.once('listening', async () => {
   if (expectedListen) {
     const actual = server.address();
     if (actual?.address !== expectedListen.address || actual.port !== expectedListen.port) {
       console.error('[boot] socket_activation_address_mismatch');
       process.exit(1);
     }
+  }
+  try { await app.deployControl.listen(server, app.deployStatusInfo); }
+  catch (err) {
+    console.error('[boot] control socket failed:', err.message);
+    process.exit(1);
   }
   const address = server.address();
   const display = ['0.0.0.0', '::'].includes(address.address) ? 'localhost'
@@ -149,17 +157,20 @@ async function gracefulShutdown(signal) {
   // Watchdog FIRST: installed before any await so a hung in-flight distill drain
   // (or a rejecting app.shutdown) can never block exit (Codex BLOCKER).
   const configuredWatchdogMs = Number(process.env.PALANTIR_SHUTDOWN_WATCHDOG_MS);
-  const shutdownWatchdogMs = Number.isFinite(configuredWatchdogMs) && configuredWatchdogMs > 0
+  const watchdogMs = Number.isFinite(configuredWatchdogMs) && configuredWatchdogMs > 0
     ? configuredWatchdogMs
     : 20000;
+  const committed = app.deployControl.currentState() === 'committed';
+  const shutdownWatchdogMs = committed ? Math.min(2500, watchdogMs) : watchdogMs;
   const watchdog = setTimeout(() => {
     console.warn('[shutdown] Forcing exit after timeout');
-    process.exit(1);
+    process.exit(committed ? 0 : 1);
   }, shutdownWatchdogMs);
   watchdog.unref();
   // Refuse new connections BEFORE the (possibly slow) async cleanup, so requests
   // don't arrive against torn-down services / a closing DB (Codex SERIOUS).
-  server.close(() => console.log('[shutdown] HTTP server closed'));
+  app.deployControl.close();
+  if (!committed) server.close(() => console.log('[shutdown] HTTP server closed'));
   // PR5b: app.shutdown() may return a promise (waits for an in-flight distill
   // drain before closing the DB).
   try {

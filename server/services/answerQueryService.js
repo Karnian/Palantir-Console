@@ -75,7 +75,8 @@ function createAnswerQueryService(options = {}) {
       }
     }
   }
-  function query({ machineId, sessionKey, instructionId, rev }) {
+  function query({ machineId, sessionKey, instructionId, rev }, checkTurn) {
+    options.deployControl?.assertAccepting(checkTurn);
     const startedAt = +new Date(clock());
     for (const [machine, until] of cooling) if (startedAt >= until) cooling.delete(machine);
     if (!closed && cooling.has(machineId)) throw fail('answer_busy', 429);

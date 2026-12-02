@@ -39,6 +39,10 @@ function sessionHubArgv(configPath, { answers = false, managerWork = false } = {
 
 function createSessionHubService(options = {}) {
   const inflight = options.inflight ?? createInflight();
+  const trackC1 = (operation) => inflight.run('c1', () => {
+    options.deployControl?.assertAccepting();
+    return operation();
+  });
   const answers = options.answers === true;
   const managerWork = options.managerWork === true;
   const io = options.fs || fsp;
@@ -586,6 +590,7 @@ function createSessionHubService(options = {}) {
     return startPromise;
   }
   function message(payload) {
+    options.deployControl?.assertAccepting();
     const releaseInflight = inflight.track('c1');
     let handedOff = false;
     return serialize(async () => {
@@ -902,8 +907,9 @@ function createSessionHubService(options = {}) {
   }
   function shutdown() { return close({ shutdown: true }); }
   ensureBootCleanup().catch(() => {});
-  return { start: () => inflight.run('c1', start), message, stop: () => inflight.run('c1', stop),
-    close, shutdown, newThread, deleteThread,
+  return { start: () => trackC1(start), message, stop: () => trackC1(stop),
+    close, shutdown,
+    newThread: () => trackC1(newThread), deleteThread: id => trackC1(() => deleteThread(id)),
     captureHubTurn, recordReturnedKeys, answerBinding, reserveAnswer, completeAnswer,
     listThreads: () => store.list(), messages: (id, query) => store.messages(id, query),
     getMessage: (id, mid) => store.get(id, mid),

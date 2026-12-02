@@ -27,7 +27,7 @@ function providerFor(session, choice) {
 }
 const terminal = new Set(['finished', 'failed']);
 function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.now, codexLaunch, codexIdentityProbe,
-  inflight = createInflight() }) {
+  inflight = createInflight(), deployControl }) {
   if (
     !peers ||
     typeof peers !== 'object' ||
@@ -367,6 +367,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
         try {
           return await endpoint.call(command);
         } catch (err) {
+          if (err.code === 'invalid_operation') throw err;
           if (
             ['target_changed', 'invalid_cwd', 'project_binding_changed', 'invalid_request_key'].includes(
               err.code
@@ -596,24 +597,29 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     });
     return execute(thread, row.id);
   }
-  const trackWork = fn => (...args) => inflight.run('work', () => fn(...args));
+  const trackWork = (fn, turnArg) => (...args) => {
+    return inflight.run('work', () => {
+      deployControl?.assertAccepting(args[turnArg]);
+      return fn(...args);
+    });
+  };
   return {
     shutdown: codex.shutdown,
     targets,
-    sessions,
-    directConversation,
+    sessions: trackWork(sessions, 2),
+    directConversation: trackWork(directConversation),
     directFollowup: trackWork(directFollowup),
-    directEventText,
+    directEventText: trackWork(directEventText),
     resolveDirectTurn: trackWork(resolveDirectTurn),
-    propose: trackWork(propose),
+    propose: trackWork(propose, 2),
     list,
-    inspect: trackWork(inspect),
-    execute: trackWork(execute),
-    preview,
+    inspect: trackWork(inspect, 2),
+    execute: trackWork(execute, 3),
+    preview: trackWork(preview),
     answer: trackWork(answer),
-    conversation,
+    conversation: trackWork(conversation),
     followup: trackWork(followup),
-    eventText,
+    eventText: trackWork(eventText),
     resolveWorkTurn: trackWork(resolveWorkTurn),
   };
 }

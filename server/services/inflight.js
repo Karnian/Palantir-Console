@@ -6,6 +6,10 @@ const SSE_PATHS = new Set(['/api/events', '/api/session-hub/chat/stream', '/api/
 function createInflight() {
   const counts = Object.fromEntries([...WORK_KINDS, 'http'].map(kind => [kind, 0]));
   let aborted = 0;
+  const responses = new Map();
+  const streams = new Set();
+  let httpIdle;
+  let closingStreams = false;
 
   function track(kind) {
     counts[kind]++;
@@ -25,18 +29,60 @@ function createInflight() {
 
   function http(req, res, next) {
     if (['GET', 'HEAD'].includes(req.method) && SSE_PATHS.has(req.path.toLowerCase().replace(/\/$/, ''))) {
+      if (closingStreams) {
+        res.setHeader('Connection', 'close');
+        return res.status(503).json({ error: 'restarting', reason: 'restarting' });
+      }
+      streams.add(res);
+      res.once('close', () => streams.delete(res));
+      res.once('finish', () => streams.delete(res));
       return next();
     }
     const release = track('http');
-    res.once('finish', release);
-    res.once('close', () => {
-      if (!res.writableFinished) aborted++;
+    const settle = (interrupted) => {
+      if (!responses.delete(res)) return;
+      if (interrupted) aborted++;
       release();
-    });
+      if (responses.size === 0) httpIdle?.();
+    };
+    responses.set(res, settle);
+    res.once('finish', () => settle(false));
+    res.once('close', () => settle(!res.writableFinished));
     next();
   }
 
-  return { track, run, http, counts: () => ({ ...counts }), aborted: () => aborted };
+  function endStreams() {
+    closingStreams = true;
+    for (const res of streams) {
+      if (res.destroyed || res.writableEnded) continue;
+      if (res.headersSent && String(res.getHeader('Content-Type')).includes('text/event-stream')) {
+        res.end('event: restarting\ndata: {"reason":"restarting"}\n\n');
+      } else if (!res.headersSent) {
+        res.setHeader('Connection', 'close');
+        res.status(503).json({ error: 'restarting', reason: 'restarting' });
+      }
+    }
+  }
+
+  async function waitForHttp(timeoutMs) {
+    if (!responses.size) return;
+    let timer;
+    try {
+      await new Promise(resolve => {
+        httpIdle = resolve;
+        timer = setTimeout(resolve, timeoutMs);
+      });
+    } finally {
+      clearTimeout(timer);
+      httpIdle = undefined;
+    }
+    for (const [res, settle] of responses) {
+      settle(!res.writableFinished);
+      res.destroy();
+    }
+  }
+
+  return { track, run, http, endStreams, waitForHttp, counts: () => ({ ...counts }), aborted: () => aborted };
 }
 
 module.exports = { createInflight, WORK_KINDS };

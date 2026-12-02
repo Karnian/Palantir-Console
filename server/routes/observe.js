@@ -7,7 +7,7 @@ const { isSafeId, isSafeInstructionId } = require('../services/observeSnapshotPo
 const snapshotStore = require('../services/observeSnapshotStore');
 const { assertSameOrigin } = require('../utils/sameOrigin');
 
-const ERROR_STATUS = Object.freeze({
+const ERROR_STATUS = Object.freeze({ restarting: 503,
   observe_off: 404,
   answers_off: 404,
   invalid_query: 400,
@@ -42,7 +42,7 @@ function requireResult(result) {
   return result;
 }
 
-function createObserveRouter({ state, store = snapshotStore, answers = true, answerService, parseJson }) {
+function createObserveRouter({ state, store = snapshotStore, answers = true, answerService, parseJson, deployControl }) {
   const router = express.Router();
   router.use(function observeCookieOnly(req, res, next) {
     if (Object.hasOwn(req.headers, 'authorization') || req.auth?.method !== 'cookie') {
@@ -59,6 +59,7 @@ function createObserveRouter({ state, store = snapshotStore, answers = true, ans
     if (req.auth?.method !== 'cookie') throw new ForbiddenError('cookie auth required');
     if (req.method !== 'GET') { res.set('Allow', 'GET'); throw new AppError('method_not_allowed', 405); }
     if (!answers) throw new AppError('answers_off', 404);
+    deployControl?.assertAccepting();
     assertSameOrigin(req);
     if (req.headers['sec-fetch-site'] === 'cross-site') throw new ForbiddenError('cross-origin read blocked');
     const separator = req.originalUrl.indexOf('?');

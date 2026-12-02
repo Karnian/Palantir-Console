@@ -90,7 +90,7 @@ function statusOnly(value) {
 }
 function createOwnedSessionService({ runtimeDir = resolveSessionHostRuntimeDir(),
   createClient = launcher.createClient, ensureHost = launcher.ensureHost, diagnose = () => lockStatus(runtimeDir),
-  timers = globalThis, pollMs = POLL_MS, clock = Date.now, inflight = createInflight() } = {}) {
+  timers = globalThis, pollMs = POLL_MS, clock = Date.now, inflight = createInflight(), deployControl } = {}) {
   const client = createClient({ runtimeDir, onDisconnect: disconnected });
   const cache = new Map();
   const deletedSessions = new Set();
@@ -226,7 +226,9 @@ function createOwnedSessionService({ runtimeDir = resolveSessionHostRuntimeDir()
   }
   async function writable(readOnly = false, manual = false) {
     try { return await connect(); } catch {
-      if (closed || diagnose().held) throw failure('host_unreachable', 503);
+      if (closed || (readOnly && deployControl && !deployControl.acceptsWork()) || diagnose().held) {
+        throw failure('host_unreachable', 503);
+      }
       const runtime = history();
       if (!runtime) throw failure('invalid_host_storage', 503);
       if (readOnly && !runtime.history) throw failure('host_unreachable', 503);

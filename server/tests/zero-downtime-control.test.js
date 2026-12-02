@@ -185,3 +185,176 @@ test('HTTP tracks until finish or abort and excludes all three SSE paths', () =>
   assert.equal(calls, 5);
   assert.equal(inflight.aborted(), 1);
 });
+
+const fs = require('node:fs');
+const http = require('node:http');
+const { once } = require('node:events');
+const { controlRequest, health, startApp } = require('./fixtures/zero-downtime');
+const { COOKIE, request } = require('./helpers/session-hub-fixture.cjs');
+const restartingBody = { error: 'restarting', reason: 'restarting' };
+
+async function controlledApp(t, extra = {}) {
+  const fx = fixture(t);
+  const socketPath = path.join(testDirectory(t), 'control.sock');
+  const app = fx.app({ controlSocket: socketPath, ...extra });
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => { app.deployControl.close(); server.closeAllConnections(); server.close(); });
+  await once(server, 'listening');
+  await app.deployControl.listen(server, app.deployStatusInfo);
+  const control = (cmd, fields) => controlRequest(socketPath, cmd, fields);
+  await until(() => app.deployControl.isReady());
+  return { app, server, control, port: server.address().port };
+}
+
+test('held and draining gate work while an authenticated active C1 turn can continue', async t => {
+  const c1 = serviceFixture(t);
+  const { app, port, control } = await controlledApp(t, {
+    managerWorkEnabled: true, sessionHubServiceOptions: { ...c1.options, store: undefined },
+  });
+  const status = await control('status');
+  assert.equal(status.state, 'held');
+  assert.deepEqual(await control('admit', { deployId: 'test', bootId: 'wrong' }),
+    { ok: false, error: 'boot_mismatch' });
+  assert.equal((await health(port)).control, 'held');
+  const expectGated = async () => {
+    for (const url of ['/api/session-hub/chat/start', '/api/session-hub/chat/message',
+      '/api/session-hub/chat/stop', '/api/owned-sessions/start', '/api/session-hub/snapshots/refresh',
+      '/api/session-hub/work/threads/thread/id/send']) {
+      const res = await request(app).post(url).set('Cookie', COOKIE).set('Origin', 'http://localhost').send({});
+      assert.equal(res.status, 503, url);
+      assert.deepEqual(res.body, restartingBody);
+    }
+    const answer = await request(app).get('/api/observe/answers').set('Cookie', COOKIE);
+    assert.equal(answer.status, 503);
+    assert.deepEqual(answer.body, restartingBody);
+    const inspect = await request(app).get('/api/session-hub/work/threads/thread/id').set('Cookie', COOKIE);
+    assert.equal(inspect.status, 503);
+    assert.deepEqual(inspect.body, restartingBody);
+  };
+  await expectGated();
+  assert.deepEqual(await control('admit', { deployId: 'test', bootId: status.bootId }), { ok: true });
+  const c1Start = await request(app).post('/api/session-hub/chat/start').set('Cookie', COOKIE).set('Origin', 'http://localhost');
+  assert.equal(c1Start.status, 200);
+  const user = request(app).post('/api/session-hub/chat/message').set('Cookie', COOKIE).set('Origin', 'http://localhost');
+  assert.equal((await user.send({ thread_id: c1Start.body.thread_id, request_id: 'c1', text: 'task' })).status, 200);
+  const realHub = app.services.sessionHubService || app.sessionHubService;
+  const token = realHub.current();
+  const id = { deployId: 'next' };
+  assert.deepEqual(await control('drain', { ...id, deadlineMs: Date.now() + 450 }), { ok: true });
+  await expectGated();
+  assert.equal((await request(app).get('/api/session-hub/work/targets?project=missing')
+    .set('Authorization', 'Bearer ' + token)).body.error, 'project_unavailable');
+  assert.deepEqual(await control('commit', id), { ok: false, error: 'not_idle' });
+  assert.equal((await control('status')).state, 'draining');
+  await until(() => app.deployControl.currentState() === 'accepting');
+  assert.equal((await health(port)).control, 'accepting');
+  assert.deepEqual(await control('drain', { ...id, deadlineMs: Date.now() + 1000 }), { ok: true });
+  assert.deepEqual(await control('cancel', { deployId: 'other' }), { ok: false, error: 'deploy_mismatch' });
+  assert.deepEqual(await control('cancel', id), { ok: true });
+});
+
+test('index reports control metadata, enforces socket permissions and admits on timeout', async t => {
+  const root = testDirectory(t);
+  const socketPath = path.join(root, 'run', 'control.sock');
+  const app = startApp(t, { root, env: {
+    PALANTIR_CONTROL_SOCKET: socketPath, PALANTIR_ADMIT_TIMEOUT_MS: '300',
+  } });
+  const output = await app.waitFor(/Palantir Console running at http:\/\/127\.0\.0\.1:\d+/);
+  const port = Number(output.match(/127\.0\.0\.1:(\d+)/g).at(-1).split(':')[1]);
+  const status = await controlRequest(socketPath, 'status');
+  assert.equal(status.state, 'held');
+  assert.equal(status.ready, true);
+  assert.equal(status.dbPath, fs.realpathSync(path.join(root, 'app.db')));
+  assert.equal(status.deployId, null);
+  assert.equal(status.aborted, 0);
+  assert.match(status.gitShaFull, /^[0-9a-f]{40}$/);
+  assert.deepEqual(status.services, {
+    agentApi: false, operatorScheduler: false, memoryDistill: false, sessionHub: false,
+    managerWork: false, snapshotRefresh: false, answers: false,
+  });
+  assert.equal(fs.statSync(path.dirname(socketPath)).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(socketPath).mode & 0o777, 0o600);
+  const response = await health(port);
+  for (const key of ['bootId', 'gitShaFull', 'ready']) assert.equal(response[key], status[key]);
+  assert.equal(response.listenMode, 'direct');
+  assert.equal(response.control, 'held');
+  await until(() => Date.now() > 0 && fs.existsSync(socketPath));
+  await new Promise(resolve => setTimeout(resolve, 320));
+  assert.equal((await controlRequest(socketPath, 'status')).state, 'accepting');
+});
+
+test('invalid configuration leaves health unready and refuses admission', async t => {
+  const root = testDirectory(t);
+  const socketPath = path.join(root, 'control.sock');
+  const app = startApp(t, { root, env: {
+    PALANTIR_CONTROL_SOCKET: socketPath, PALANTIR_ADMIT_TIMEOUT_MS: '20', PALANTIR_SNAPSHOT_TARGETS: 'invalid',
+  } });
+  await app.waitFor(/Palantir Console running/);
+  assert.equal((await controlRequest(socketPath, 'status')).ready, false);
+  assert.deepEqual(await controlRequest(socketPath, 'admit', { deployId: 'test' }), { ok: false, error: 'not_ready' });
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal((await controlRequest(socketPath, 'status')).state, 'held');
+});
+
+function getResponse(port, url) {
+  const response = Promise.withResolvers();
+  const finished = Promise.withResolvers();
+  const req = http.get({ port, host: '127.0.0.1', path: url, agent: false, headers: { cookie: COOKIE } }, res => {
+    response.resolve(res);
+    let data = '';
+    res.setEncoding('utf8');
+    res.on('data', chunk => { data += chunk; });
+    res.once('error', finished.resolve);
+    res.once('end', () => finished.resolve(data));
+  });
+  req.once('error', err => { response.resolve(null); finished.resolve(err); });
+  return { req, response: response.promise, finished: finished.promise };
+}
+
+for (const abort of [false, true]) {
+  test(`commit closes listener and streams and ${abort ? 'aborts HTTP at 5s' : 'waits for a response'}`, async t => {
+    const { app, server, port, control } = await controlledApp(t);
+    const id = { deployId: 'switch' };
+    await control('admit', id);
+    const streams = await Promise.all(['/api/events', '/api/session-hub/chat/stream', '/api/owned-sessions/stream?since=0']
+      .map(async url => {
+        const stream = getResponse(port, url);
+        t.after(() => stream.req.destroy());
+        assert.equal((await stream.response).statusCode, 200, url);
+        return stream;
+      }));
+    const entered = Promise.withResolvers();
+    const body = Promise.withResolvers();
+    // Hold a request after the first middleware, before its response finishes.
+    server.prependListener('request', req => {
+      if (req.url === '/test-slow') req.url = '/api/health';
+    });
+    const dispatch = server.listeners('request').at(-1);
+    server.removeListener('request', dispatch);
+    server.on('request', (req, res) => {
+      if (req.url !== '/api/health') return dispatch(req, res);
+      return app.router.stack[0].handle(req, res, () => {
+        entered.resolve();
+        body.promise.then(() => res.end('done'));
+      });
+    });
+    const slow = getResponse(port, '/test-slow');
+    t.after(() => slow.req.destroy());
+    await entered.promise;
+    await control('drain', { ...id, deadlineMs: Date.now() + 10_000 });
+    assert.equal((await control('status')).inflight.http, 1);
+    const start = Date.now();
+    const committing = control('commit', id);
+    for (const stream of streams) assert.match(await stream.finished, /event: restarting\n/);
+    assert.equal(server.listening, false);
+    assert.equal((await control('status')).inflight.http, 1);
+    if (!abort) body.resolve();
+    const result = await committing;
+    assert.equal(result.committed, true);
+    assert.equal(result.aborted, abort ? 1 : 0);
+    assert.ok(result.closedAt >= start);
+    const completion = await slow.finished;
+    if (abort) { assert.ok(completion instanceof Error); assert.ok(Date.now() - start >= 4900); }
+    else assert.equal(completion, 'done');
+  });
+}

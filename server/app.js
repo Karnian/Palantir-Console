@@ -1,5 +1,6 @@
 const express = require('express');
 const { createInflight } = require('./services/inflight');
+const { createDeployControl, restarting } = require('./services/deployControl');
 const path = require('path');
 const os = require('os');
 const { randomUUID } = require('node:crypto');
@@ -131,7 +132,7 @@ const { sanitizeMessage, ForbiddenError } = require('./utils/errors');
 
 function readGitSha() {
   try {
-    const result = spawnSync('git', ['rev-parse', '--short', 'HEAD'], {
+    const result = spawnSync('git', ['rev-parse', 'HEAD'], {
       cwd: path.join(__dirname, '..'),
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -145,9 +146,11 @@ function readGitSha() {
   }
 }
 
+const gitShaFull = readGitSha();
 const BOOT_INFO = Object.freeze({
   packageVersion: packageJson.version || null,
-  gitSha: readGitSha(),
+  gitSha: gitShaFull?.slice(0, 7) ?? null,
+  gitShaFull,
   startedAt: new Date().toISOString(),
   bootId: randomUUID(),
 });
@@ -1092,7 +1095,9 @@ function createApp(options = {}) {
   const app = express();
   const inflight = createInflight();
   app.use(inflight.http);
-  app.inflight = inflight;
+  const control = createDeployControl({ socketPath: options.controlSocket, admitTimeoutMs: options.admitTimeoutMs, inflight });
+  app.deployControl = control;
+  let bootConfigValid = true;
   app.bootInfo = BOOT_INFO;
   // supertest 7.2.2 calls app.listen(0) and then app.address() on the original
   // app object. Express apps do not expose server.address(), so keep a narrow
@@ -1206,15 +1211,16 @@ function createApp(options = {}) {
   const registry = require('./services/fleetSnapshotRegistry').createFleetSnapshotRegistry(db);
   const observeState = Object.freeze({ ...sealedObserve, hiddenMachines: registry.hidden, machineLabels: registry.labels });
   const snapshotRefreshService = createSnapshotRefreshService({
-    registry, ...options.snapshotRefreshServiceOptions, observeState, inflight,
+    registry, ...options.snapshotRefreshServiceOptions, observeState, inflight, deployControl: control,
   });
   app.snapshotRefreshService = snapshotRefreshService;
+  bootConfigValid &&= snapshotRefreshService.configValid;
   const sessionAnswers = options.sessionAnswers === undefined
     ? process.env.PALANTIR_SESSION_ANSWERS !== '0' : options.sessionAnswers === true;
   const sessionHubAnswers = sessionAnswers && (options.sessionHubAnswers === undefined
     ? process.env.PALANTIR_SESSION_HUB_ANSWERS !== '0' : options.sessionHubAnswers === true);
   const answerQueryService = sessionAnswers ? (options.answerQueryService || createAnswerQueryService({
-    registry, ...options.answerQueryServiceOptions, observeState, store: options.observeSnapshotStore, inflight,
+    registry, ...options.answerQueryServiceOptions, observeState, store: options.observeSnapshotStore, inflight, deployControl: control,
   })) : null;
   app.answerQueryService = answerQueryService;
   const managerWorkEnabled = options.managerWorkEnabled ?? process.env.PALANTIR_MANAGER_WORK === '1';
@@ -1226,7 +1232,7 @@ function createApp(options = {}) {
       return `http://${host.includes(':') ? `[${host}]` : host}:${address.port}`;
     },
     ...options.sessionHubServiceOptions,
-    answers: sessionHubAnswers, managerWork: managerWorkEnabled, inflight,
+    answers: sessionHubAnswers, managerWork: managerWorkEnabled, inflight, deployControl: control,
     store: options.sessionHubServiceOptions?.store || createAssistantStore(db),
     ...(options.sessionHubManagedPaths ? { managedPaths: options.sessionHubManagedPaths } : {}),
     ...(options.sessionHubResolveClaudeBinary ? { resolveBinary: options.sessionHubResolveClaudeBinary } : {}),
@@ -1618,8 +1624,9 @@ function createApp(options = {}) {
     runningStaleMs: options.operatorSchedulerRunningStaleMs
       ?? (Number.parseInt(process.env.PALANTIR_OPERATOR_SCHEDULER_RUNNING_STALE_MS, 10) || undefined),
   });
-  const operatorSchedulerEnabled = options.operatorSchedulerEnabled ?? !process.env.NODE_TEST_CONTEXT;
-  if (operatorSchedulerEnabled) operatorScheduler.start();
+  const operatorSchedulerEnabled = options.operatorSchedulerEnabled
+    ?? (!process.env.NODE_TEST_CONTEXT && process.env.PALANTIR_OPERATOR_SCHEDULER !== '0');
+  const operatorSchedulerStarted = operatorSchedulerEnabled && !!operatorScheduler.start();
   // v3 Phase 2+: whenever a manager slot (top or Operator) is cleared
   // — by explicit stop, liveness probe, or rotation — drop any lingering
   // parent-notice queue entries keyed by the dying run id so they cannot
@@ -1861,7 +1868,7 @@ function createApp(options = {}) {
     return res.status(404).json({ error: 'answers_off', reason: 'answers_off' });
   });
   app.use('/api/observe', createObserveOffGate(observeState));
-  app.use(createSessionHubTokenGate(sessionHubTokenProvider));
+  app.use(createSessionHubTokenGate(sessionHubTokenProvider, control, sessionHubService));
   app.use('/api/observe', (req, res, next) => {
     if (!Object.hasOwn(req.headers, 'authorization')) return next();
     const header = req.headers.authorization;
@@ -1914,6 +1921,10 @@ function createApp(options = {}) {
       version: '2.0.0',
       packageVersion: BOOT_INFO.packageVersion,
       gitSha: BOOT_INFO.gitSha,
+      gitShaFull: BOOT_INFO.gitShaFull,
+      listenMode: options.listenMode ?? 'direct',
+      control: control.currentState(),
+      ready: control.isReady(),
       startedAt: BOOT_INFO.startedAt,
       bootId: BOOT_INFO.bootId,
       sessionHubActive,
@@ -1967,20 +1978,33 @@ function createApp(options = {}) {
     },
   });
   app.use('/api', auth);
+  if (options.controlSocket) app.use('/api', (req, res, next) => {
+    const state = control.currentState();
+    if (state === 'committed' || state === 'held' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+      return restarting(res);
+    }
+    next();
+  });
   const ownedSessionService = options.ownedSessionService || createOwnedSessionService({
-    runtimeDir: resolveSessionHostRuntimeDir(), ...options.ownedSessionServiceOptions, inflight,
+    runtimeDir: resolveSessionHostRuntimeDir(), ...options.ownedSessionServiceOptions, inflight, deployControl: control,
   });
   app.ownedSessionService = ownedSessionService;
-  app.use('/api/owned-sessions', createOwnedSessionsRouter({ service: ownedSessionService }));
+  app.use('/api/owned-sessions', createOwnedSessionsRouter({ service: ownedSessionService, deployControl: control }));
   app.use('/api/session-hub/snapshots', createSnapshotRefreshRouter({ service: snapshotRefreshService }));
   let managerWork;
   if (sessionHubService) {
     if (managerWorkEnabled) {
       const { createManagerWork } = require('./services/managerWork');
       const { createManagerWorkRouter } = require('./routes/managerWork');
-      const peers = options.managerWorkPeers ?? JSON.parse(process.env.PALANTIR_MANAGER_PEERS || '{}');
-      managerWork = createManagerWork({ db, nodeService, owned: ownedSessionService, peers, inflight });
-      app.use('/api/session-hub/work', createManagerWorkRouter({ work: managerWork, hub: sessionHubService }));
+      try {
+        const peers = options.managerWorkPeers ?? JSON.parse(process.env.PALANTIR_MANAGER_PEERS || '{}');
+        managerWork = createManagerWork({ db, nodeService, owned: ownedSessionService, peers, inflight, deployControl: control });
+        app.use('/api/session-hub/work', createManagerWorkRouter({ work: managerWork, hub: sessionHubService }));
+      } catch (err) {
+        if (!options.controlSocket || !(err instanceof SyntaxError || err.code === 'invalid_manager_peers')) throw err;
+        bootConfigValid = false;
+        console.warn('[boot] invalid_manager_peers');
+      }
     }
     app.use('/api/session-hub/chat', createSessionHubChatRouter({ service: sessionHubService }));
     app.use('/api/session-hub/memory', createSessionHubMemoryRouter({
@@ -1991,11 +2015,11 @@ function createApp(options = {}) {
   app.use('/api/session-hub', createSessionHubRouter({
     state: observeState, store: options.observeSnapshotStore, provider: sessionHubTokenProvider,
     clock: options.sessionHubClock, history: sessionHubService,
-    answers: sessionHubAnswers, answerService: answerQueryService, hub: sessionHubService,
+    answers: sessionHubAnswers, answerService: answerQueryService, hub: sessionHubService, deployControl: control,
   }));
   app.use('/api/session-hub', sessionHubErrorHandler);
   app.use('/api/observe', createObserveRouter({ state: observeState, store: options.observeSnapshotStore,
-    answers: sessionAnswers, answerService: answerQueryService, parseJson }));
+    answers: sessionAnswers, answerService: answerQueryService, parseJson, deployControl: control }));
   app.use('/api/observe', observeErrorHandler);
   app.use('/api/agent-context', createAgentContextRouter({
     goalFeatureActive,
@@ -2095,9 +2119,9 @@ function createApp(options = {}) {
   // (→running) any seeded queued rows, hit the P0 spawn guard, and corrupt
   // them to failed/retry. Tests that exercise boot drain pass forceBootDrain.
   const shouldBootDrain = options.forceBootDrain || !process.env.NODE_TEST_CONTEXT;
-  const recovered = lifecycleService.recoverOrphanSessions();
-  Promise.resolve(recovered)
+  Promise.resolve(lifecycleService.recoverOrphanSessions())
     .then((sessions) => {
+      if (bootConfigValid) control.markReady();
       // Recovery completion is the boot readiness boundary. Open first so the
       // async drain below and direct API dispatch share the same admission rule.
       lifecycleService.openAdmission();
@@ -2201,6 +2225,20 @@ function createApp(options = {}) {
   // algorithm. Production callers have no reason to reach for it.
   app.managerRegistry = managerRegistry;
   app.closeDb = closeDb;
+  app.deployStatusInfo = {
+    bootId: BOOT_INFO.bootId,
+    gitShaFull: BOOT_INFO.gitShaFull,
+    dbPath: options.database?.dbPath ?? null,
+    services: {
+      agentApi: actorTokenPolicy.capabilitiesEnabled,
+      operatorScheduler: operatorSchedulerStarted,
+      memoryDistill: !!memoryDistillScheduler,
+      sessionHub: !!sessionHubService,
+      managerWork: !!managerWork,
+      snapshotRefresh: snapshotRefreshService.started,
+      answers: !!(observeState.on && answerQueryService && bootConfigValid),
+    },
+  };
   // R2-B.2: tests need direct service access to craft run rows with a
   // worktree_path without spinning up the full tmux/adapter pipeline.
   // Production callers have no reason to touch these, but exposing them

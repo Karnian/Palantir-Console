@@ -84,3 +84,37 @@ function startApp(t, { root, listener, env, setup = '', setListenPid = listenPid
 }
 
 module.exports = { inheritedListener, startApp, testDirectory };
+
+function controlRequest(socketPath, cmd, fields = {}) {
+  return new Promise((resolve, reject) => {
+    const socket = require('node:net').createConnection(socketPath);
+    let data = '';
+    socket.setEncoding('utf8');
+    socket.once('connect', () => socket.write(JSON.stringify({ cmd, ...fields }) + '\n'));
+    socket.once('error', reject);
+    socket.setTimeout(7500, () => socket.destroy(new Error('control timeout')));
+    socket.on('data', chunk => { data += chunk; });
+    socket.once('end', () => {
+      try { resolve(JSON.parse(data)); } catch (error) { reject(error); }
+    });
+  });
+}
+
+function health(port) {
+  return new Promise((resolve, reject) => {
+    const req = require('node:http').get({ host: '127.0.0.1', port, path: '/api/health', agent: false }, res => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', chunk => { body += chunk; });
+      res.on('error', reject);
+      res.on('end', () => {
+        try { resolve({ statusCode: res.statusCode, ...JSON.parse(body) }); }
+        catch (error) { reject(error); }
+      });
+    });
+    req.on('error', reject);
+    req.setTimeout(8000, () => req.destroy(new Error('health timeout')));
+  });
+}
+
+Object.assign(module.exports, { controlRequest, health });
