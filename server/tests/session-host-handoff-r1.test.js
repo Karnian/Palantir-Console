@@ -104,8 +104,14 @@ test('R1 close-time tampering and blocked retry cannot publish a command', t => 
   assert.equal(f.core.submit(f.req('handoff')).state, 'done');
 });
 
+function shellSkip(shell) {
+  try { fs.accessSync(shell, fs.constants.X_OK); return false; }
+  catch { return `${shell} is unavailable`; }
+}
+// Ubuntu runners may omit zsh. Run the same cases wherever it is executable.
 for (const shell of ['/bin/sh', '/bin/bash', '/bin/zsh']) {
-  for (const empty of [false, true]) test(`R1 independent pollution and optional expansions ${shell} empty=${empty}`, t => {
+  const skip = shell === '/bin/zsh' && shellSkip(shell);
+  for (const empty of [false, true]) test(`R1 independent pollution and optional expansions ${shell} empty=${empty}`, { skip }, t => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-r1 ' $ `-"));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const executablePath = nativeExecutable;
