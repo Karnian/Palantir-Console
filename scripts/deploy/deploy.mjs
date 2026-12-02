@@ -16,7 +16,7 @@ import { createControlClient, healthProbe, listenOverflows, shGeneration, WORK_K
 import { candidateGeneration, installedReleases, resolveCandidate, withRelease } from './releases.mjs';
 
 const script = fileURLToPath(import.meta.url);
-const phases = new Set(['draining', 'switching', 'committing', 'restarting', 'rolling_back', 'admitted',
+const phases = new Set(['draining', 'switching', 'committing', 'restarting', 'rolling_back', 'admitting', 'admitted',
   'maintenance_stopping', 'maintenance_migrating', 'maintenance_starting', 'maintenance_rolling_back']);
 const states = new Set(['held', 'accepting', 'draining', 'committed']);
 const SYSTEMCTL_TIMEOUT_MS = 70_000;
@@ -29,6 +29,15 @@ const unavailableUnit = unit => (['inactive', 'failed'].includes(unit.active) &&
 const cancelPhases = new Set(['draining', 'switching', 'committing']);
 const rollbackPhases = new Set(['restarting', 'rolling_back']);
 
+const validAdmitTarget = item => SHA.test(item?.sha ?? '') && typeof item.bootId === 'string' && item.bootId.length > 0;
+const previousAdmits = intent => intent.previousAdmitSentFor ?? [];
+
+function admitWasSent(intent, sha) {
+  // Older intents have no SHA for the attempted admission, so the target is unknown.
+  if (Object.hasOwn(intent, 'admitBootId')) return true;
+  return [intent.admitSentFor, ...previousAdmits(intent)].some(item => item && (sha === undefined || item.sha === sha));
+}
+
 function readIntent(settings) {
   let intent;
   try { intent = JSON.parse(fs.readFileSync(settings.intent, 'utf8')); }
@@ -37,7 +46,10 @@ function readIntent(settings) {
     fail('invalid_deploy_intent');
   }
   if (!idPattern.test(intent?.deployId ?? '') || !phases.has(intent.phase) || !SHA.test(intent.to ?? '')
-    || (intent.from === null ? intent.mode !== 'maintenance' : !SHA.test(intent.from ?? ''))) fail('invalid_deploy_intent');
+    || (intent.from === null ? intent.mode !== 'maintenance' : !SHA.test(intent.from ?? ''))
+    || (Object.hasOwn(intent, 'admitSentFor') && !validAdmitTarget(intent.admitSentFor))
+    || (Object.hasOwn(intent, 'previousAdmitSentFor') && (!Array.isArray(intent.previousAdmitSentFor)
+      || !intent.previousAdmitSentFor.every(validAdmitTarget)))) fail('invalid_deploy_intent');
   return intent;
 }
 
@@ -167,6 +179,8 @@ class Deployment {
         ? Math.max(0, intent.openedAt - intent.closedAt) : null,
       gapEstimated: Boolean(intent.gapEstimated), aborted: intent.aborted ?? null,
       listenOverflowsDelta, finishedAt: new Date(this.now()).toISOString(),
+      ...(intent.admitSentFor ? { admitSentFor: intent.admitSentFor } : {}),
+      ...(previousAdmits(intent).length ? { previousAdmitSentFor: previousAdmits(intent) } : {}),
       ...(intent.mode === 'maintenance' && fs.existsSync(this.backupPath(intent)) ? { backup: this.backupPath(intent) } : {}),
     };
     const entries = this.history();
@@ -210,7 +224,7 @@ class Deployment {
     this.print('if [ -f "$deploy_root/history.jsonl" ]; then tail -n 20 "$deploy_root/history.jsonl"; fi');
     this.print(`Compare intent.json and history.jsonl with the journal before choosing a release. Follow ${sections}.`);
     if (intent.mode === 'maintenance') {
-      this.print(`For DB restore, first establish that the candidate never admitted work. Then run the locked restore block in ${sections}.`);
+      this.print(`For DB restore, verify that no admit was sent to a boot started after the backup. Then run the locked restore block in ${sections}.`);
     }
   }
 
@@ -310,21 +324,27 @@ class Deployment {
   }
 
   async admit(intent, status, result, { recovery = false } = {}) {
-    if (intent.admitBootId && intent.admitBootId !== status.bootId) this.manual(intent, status);
-    this.mark(intent, intent.phase, { admitBootId: status.bootId });
+    const target = { sha: status.gitShaFull, bootId: status.bootId };
+    const prior = intent.admitSentFor;
+    const fields = { admitSentFor: target };
+    if (prior && (prior.sha !== target.sha || prior.bootId !== target.bootId)) {
+      fields.previousAdmitSentFor = [...previousAdmits(intent), prior];
+    }
+    this.mark(intent, intent.phase, fields);
     try { await this.control('admit', { deployId: intent.deployId, bootId: status.bootId }); }
     catch { /* A lost reply still requires confirmation of this exact boot. */ }
-    return this.confirmAdmission(intent, status.gitShaFull, result, { recovery });
+    return this.confirmAdmission(intent, result, { recovery });
   }
 
-  async confirmAdmission(intent, sha, result, { recovery = false } = {}) {
+  async confirmAdmission(intent, result, { recovery = false } = {}) {
     let latest;
     try { latest = await this.status(); }
     catch {
       if (recovery) return this.reportManualRecovery(intent);
       this.manual(intent);
     }
-    if (latest.bootId !== intent.admitBootId || latest.gitShaFull !== sha || latest.state !== 'accepting'
+    const target = intent.admitSentFor;
+    if (latest.bootId !== target.bootId || latest.gitShaFull !== target.sha || latest.state !== 'accepting'
       || !latest.ready || !this.dbAgrees(latest) || !await this.confirmedHealth(latest, 'accepting', 1500)) {
       if (recovery) {
         if (this.candidateAccepting(intent, latest)) return this.finishAcceptingRecovery(intent);
@@ -336,6 +356,26 @@ class Deployment {
     return this.finish(intent, result);
   }
 
+  async operatorAdmit(pending, deployId) {
+    const sha = currentRelease(this.settings);
+    const status = await this.status();
+    if (!sha || status.gitShaFull !== sha) fail('admit_current_mismatch');
+    if (status.state !== 'held' || !status.ready) fail('admit_not_held_ready');
+    if (pending && sha !== pending.to && sha !== pending.from) fail('admit_intent_mismatch');
+    if (!this.dbAgrees(status) || (pending?.dbPath && pending.dbPath !== this.settings.db)) fail('db_path_unverified');
+    if (!await this.confirmedHealth(status, 'held', 1500)) fail('admit_health_unverified');
+    const latest = await this.status();
+    if (currentRelease(this.settings) !== sha || latest.bootId !== status.bootId || latest.gitShaFull !== sha
+      || latest.state !== 'held' || !latest.ready || !this.dbAgrees(latest)) fail('admit_boot_changed');
+
+    const intent = pending ?? {
+      phase: 'admitting', mode: 'admit', deployId, from: sha, to: sha, oldBootId: null,
+      dbPath: this.settings.db, overflowBefore: this.overflows(),
+    };
+    const result = !pending || pending.mode === 'admit' ? 'admitted' : sha === pending.to ? 'deployed' : 'rolled_back';
+    return this.admit(intent, latest, result);
+  }
+
   alreadyAccepting(intent, result) {
     this.mark(intent, 'admitted', { result, openedAt: this.now(), gapEstimated: true });
     return this.finish(intent, result);
@@ -345,29 +385,8 @@ class Deployment {
     return status?.gitShaFull === intent.to && status.state === 'accepting';
   }
 
-  startFields() {
-    return { startIssuedAt: this.now(), admitTimeoutMs: this.settings.admitTimeoutMs };
-  }
-
-  insideAdmitWindow(intent) {
-    if (!Number.isFinite(intent.startIssuedAt)) return false;
-    const timeout = Math.min(this.settings.admitTimeoutMs, intent.admitTimeoutMs ?? this.settings.admitTimeoutMs);
-    const elapsed = this.now() - intent.startIssuedAt;
-    return elapsed >= 0 && elapsed < timeout;
-  }
-
-  async neverAccepted(intent, unit, status) {
-    if (status) return status.gitShaFull === intent.to && status.bootId !== intent.oldBootId && status.state === 'held';
-    if (intent.admitBootId || !unavailableUnit(unit) || !this.insideAdmitWindow(intent)) return false;
-    // A missing or reset systemd timestamp isn't evidence. Require a recorded
-    // activation older than this restart and still be inside the admit window.
-    let stdout;
-    try {
-      ({ stdout } = await this.systemctl('show', '--timestamp=us+utc', '--property=ActiveEnterTimestamp', '--value', SERVICE));
-    } catch { return false; }
-    const match = /^[A-Za-z]{3} (\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d\.\d{6}) UTC$/.exec(stdout.trim());
-    const activeAt = match ? Date.parse(`${match[1]}T${match[2]}Z`) : NaN;
-    return activeAt < intent.startIssuedAt && this.insideAdmitWindow(intent);
+  heldCandidate(intent, status) {
+    return status?.gitShaFull === intent.to && status.bootId !== intent.oldBootId && status.state === 'held';
   }
 
   async rollbackGate(intent, { beforeRestart = false, recovery = false } = {}) {
@@ -393,15 +412,8 @@ class Deployment {
     }
     if (beforeRestart && this.isOld(intent, status) && status.state === 'committed'
       && status.deployId === intent.deployId) return { status };
-    if (status?.gitShaFull === intent.to && status.bootId !== intent.oldBootId && status.state === 'held'
-      && (!intent.admitBootId || intent.admitBootId === status.bootId)) {
-      // Leave room for the durable rollback write and systemd dispatch before
-      // the app's own admit timer can expire.
-      if (Number.isFinite(intent.startIssuedAt)
-        && this.now() - intent.startIssuedAt + 5000 >= this.settings.admitTimeoutMs) this.manual(intent, status, unit);
-      return { status };
-    }
-    if (!status && !intent.admitBootId && unavailableUnit(unit)) return { status };
+    if (this.heldCandidate(intent, status)) return { status };
+    if (!status && unavailableUnit(unit) && !admitWasSent(intent, intent.to) && !intent.acceptingObserved) return { status };
     this.manual(intent, status, unit);
   }
 
@@ -421,7 +433,7 @@ class Deployment {
 
   async restart(intent) {
     if (currentRelease(this.settings) !== intent.to) this.manual(intent, await this.availableStatus());
-    this.mark(intent, 'restarting', this.startFields());
+    this.mark(intent, 'restarting');
     try { await this.systemctl('restart', SERVICE); }
     catch { /* The observed unit and boot state determine whether rollback is allowed. */ }
     return this.verify(intent);
@@ -439,16 +451,14 @@ class Deployment {
 
   async verifyRollback(intent, { recovery = false } = {}) {
     const old = await this.waitCandidate(intent, intent.from);
-    if (old.accepting && !recovery) return intent.admitBootId
-      ? this.confirmAdmission(intent, intent.from, 'rolled_back') : this.alreadyAccepting(intent, 'rolled_back');
     if (old.held) return this.admit(intent, old.status, 'rolled_back', { recovery });
     if (recovery) return this.reportManualRecovery(intent);
     this.manual(intent, old.status);
   }
 
   acceptingCandidate(intent) {
-    return intent.admitBootId
-      ? this.confirmAdmission(intent, intent.to, 'deployed') : this.alreadyAccepting(intent, 'accepting_unverified');
+    return intent.admitSentFor?.sha === intent.to
+      ? this.confirmAdmission(intent, 'deployed') : this.alreadyAccepting(intent, 'accepting_unverified');
   }
 
   finishAcceptingRecovery(intent) {
@@ -532,7 +542,7 @@ class Deployment {
       if (intent.phase === 'maintenance_migrating') return this.restoreMaintenance(intent);
       throw error;
     }
-    this.mark(intent, 'maintenance_starting', this.startFields());
+    this.mark(intent, 'maintenance_starting');
     switchRelease(this.settings, intent.to);
     await this.start();
     return this.verify(intent);
@@ -555,13 +565,8 @@ class Deployment {
     const unit = await this.unitDetails(SERVICE);
     const status = await this.availableStatus();
     if (this.candidateAccepting(intent, status)) return this.acceptingCandidate(intent);
-    if (!await this.neverAccepted(intent, unit, status)) this.manual(intent, status, unit);
-    if (!status) {
-      const latest = await this.availableStatus();
-      if (this.candidateAccepting(intent, latest)) return this.acceptingCandidate(intent);
-      if (latest ? !await this.neverAccepted(intent, unit, latest)
-        : !this.insideAdmitWindow(intent)) this.manual(intent, latest, unit);
-    }
+    if (admitWasSent(intent) || intent.acceptingObserved
+      || (status ? !this.heldCandidate(intent, status) : !unavailableUnit(unit))) this.manual(intent, status, unit);
     try { await this.stop(); }
     catch (error) {
       this.print(safeError(error));
@@ -575,7 +580,8 @@ class Deployment {
   async restoreMaintenance(intent) {
     const current = currentRelease(this.settings);
     const status = await this.availableStatus();
-    if (status || !await this.stopped() || (current !== intent.from && current !== intent.to)
+    if (admitWasSent(intent) || intent.acceptingObserved || status || !await this.stopped()
+      || (current !== intent.from && current !== intent.to)
       || (intent.dbPath && intent.dbPath !== this.settings.db)) this.manual(intent, status);
     try { verifyBackup(this.backupPath(intent), intent.backupSha256); }
     catch (error) {
@@ -654,7 +660,7 @@ class Deployment {
         }
         action = 'cancel';
       } else if (rollbackPhases.has(intent.phase) && current === intent.to && !status
-        && !Object.hasOwn(intent, 'admitBootId') && !intent.acceptingObserved) {
+        && !admitWasSent(intent, intent.to) && !intent.acceptingObserved) {
         try {
           if (this.history().some(entry => entry.deployId === intent.deployId
             && ['deployed', 'accepting_unverified'].includes(entry.result))) return this.reportManualRecovery(intent);
@@ -736,7 +742,7 @@ function parseCommand(argv) {
   } catch { fail('invalid_deploy_arguments'); }
   const { values, positionals: [command, sha, ...extra] } = parsed;
   const mutating = ['deploy', 'maintenance'].includes(command);
-  if (extra.length || (mutating ? !sha : sha || !['status', 'recover', 'gc'].includes(command))
+  if (extra.length || (mutating ? !sha : sha || !['status', 'recover', 'gc', 'admit'].includes(command))
     || (command !== 'deploy' && (values['dry-run'] || values['no-install'] || values['codex-wait'] !== undefined))
     || (!mutating && values.foreground)) fail('invalid_deploy_arguments');
   if (mutating && !/^[a-fA-F0-9]{7,40}$/.test(sha)) fail('invalid_candidate_sha');
@@ -796,6 +802,10 @@ export async function deployCli(argv, deps = {}) {
       return result;
     }
     if (command === 'gc') return await ctx.gc(pending);
+    if (command === 'admit') {
+      await ctx.verifyUnitEnvironment();
+      return await ctx.operatorAdmit(pending, deployId);
+    }
     if (mutating) await ctx.verifyUnitEnvironment();
     if (pending) await ctx.recover(pending);
 
@@ -831,7 +841,7 @@ export async function deployCli(argv, deps = {}) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   process.umask(0o077);
   deployCli(process.argv.slice(2)).then(result => {
-    if (process.argv[2] !== 'recover' && ['cancelled', 'drain_deadline', 'drain_cancelled', 'drain_rejected', 'not_idle', 'commit_rejected',
+    if (!['recover', 'admit'].includes(process.argv[2]) && ['cancelled', 'drain_deadline', 'drain_cancelled', 'drain_rejected', 'not_idle', 'commit_rejected',
       'rolled_back', 'first_cutover_rolled_back', 'accepting_unverified', 'recovery_required'].includes(result.result)) process.exitCode = 1;
     if (['scheduled', 'nothing_to_recover'].includes(result.result)) console.log(JSON.stringify(result));
   }, error => {

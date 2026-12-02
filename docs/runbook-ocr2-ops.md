@@ -23,7 +23,7 @@
 - `ocr1` — `kind:"ssh"`, `host:"ocrusr@ocr1"`, `remoteNode`(ocr1 의 Node 22+ 절대경로), `orcaBin`(ocr1 Orca 절대경로). ocr2 의 전용 키로 접속하며 ocr1 `authorized_keys` 에는 ocr2 에서만 쓰도록 출발지를 제한해 두었다. 개발 세션이 도는 곳이 ocr1 이다.
 - `ocr2` — `kind:"local"`, `orcaBin`(ocr2 Orca 절대경로).
 
-공개 리스너는 `palantir-console.socket`이 소유한다. 앱 서비스는 `current`에서 기동하고 `EnvironmentFile`로 위 설정을 읽는다. 앱과 SH1은 각각 별도 user service이며 둘 다 `KillMode=mixed`, `TimeoutStopSec=60`, `UMask=0077`을 사용한다. 앱은 실패하면 3초 뒤 재기동한다.
+공개 리스너는 `palantir-console.socket`이 소유한다. 앱 서비스는 `current`에서 기동하고 `EnvironmentFile`로 위 설정을 읽는다. 앱과 SH1은 각각 별도 user service이며 둘 다 `KillMode=mixed`, `TimeoutStopSec=60`, `UMask=0077`을 사용한다. 앱은 실패하면 3초 뒤 재기동한다. 최신 unit 템플릿은 기존 환경 파일에 남은 `PALANTIR_ADMIT_TIMEOUT_MS`를 앱에 전달하지 않는다.
 
 ## 상태 확인
 ```sh
@@ -66,6 +66,7 @@ drain은 접수된 C1 턴, 매니저 위임 제출·조회, Codex 턴, SH1 명�
 - commit 시 남은 짧은 HTTP 응답은 최대 5초 기다린다. 그 뒤에도 남으면 연결이 끊길 수 있고 클라이언트가 재시도한다.
 - 리스너는 교체 중 연결을 대기열에 받는다. 교체 공백 목표는 15초 이내이며 초과할 수 있다. `history.jsonl`에 공백(ms), 끊긴 응답 수, Linux `ListenOverflows` 증감을 남긴다.
 - 도구가 중간에 종료되면 `status`로 현재 릴리스·unit·제어 상태·intent를 확인한 뒤 `recover`를 실행한다. `manual_recovery_required`면 [중단된 배포 수동 복구](#중단된-배포-수동-복구)를 따른다.
+- 새 앱이 held에 남으면 복구에서 접수를 열거나 운영자가 `admit`을 실행할 때까지 새 작업에는 503 `restarting`을 응답한다.
 
 ```sh
 "$node" "$tool" status
@@ -122,7 +123,7 @@ JS
 
 ### 중단된 배포 수동 복구
 
-`recover`가 자동으로 처리하는 경우는 세 가지다. 정기 배포에서 기존 boot가 commit 전이면 drain을 취소한다. 후보가 accepting이면 boot ID와 관계없이 후보를 유지하고 `accepting_unverified`를 기록한다. 정기 배포에서 후보 unit이 실패·미기동·재시작 대기 상태이고 intent에 admit 시도나 후보 접수 기록이 없으면 이전 코드로 돌아가 held 상태를 확인한 뒤 admit한다. 유지보수 중단에서 후보의 accepting을 확인한 경우에는 기록만 정리한다.
+`recover`가 자동으로 처리하는 경우는 세 가지다. 정기 배포에서 기존 boot가 commit 전이면 drain을 취소한다. 후보가 accepting이면 boot ID와 관계없이 후보를 유지하고 `accepting_unverified`를 기록한다. 정기 배포에서 후보 unit이 실패·미기동·재시작 대기 상태이고 후보에 대한 admit 송신이나 접수 기록이 없으면 이전 코드로 돌아가 held 상태를 확인한 뒤 admit한다. 유지보수 중단에서 후보의 accepting을 확인한 경우에는 기록만 정리한다.
 
 그 밖의 경우 `recover`가 출력한 intent, `current` 링크, 두 unit의 `ActiveState`·`SubState`·`Job`, 관리 소켓 상태와 공개 health를 확인한다. 서비스가 응답하지 않으면 health 연결이 앱을 새로 기동시킬 수 있어 출력을 생략한다. 아래 `deploy_id`에는 intent의 `deployId`를 입력한다.
 
@@ -139,9 +140,19 @@ if [ -f "$deploy_root/history.jsonl" ]; then
 fi
 ```
 
-정기 배포는 DB를 보존한다. 기존 boot가 committed이면 배포 기록의 승인 SHA와 `current`를 대조하고 어느 릴리스를 띄울지 결정한다. 기존 요청이 마무리된 것을 확인했고 `current`가 운영자가 선택한 릴리스를 가리키면 `systemctl --user restart palantir-console.service`로 기동한다. held 앱이 있으면 관리 상태와 공개 health에서 같은 SHA·boot ID와 ready를 확인한다. 이미 accepting이거나 기존 요청의 처리 여부가 불분명하면 재기동 전에 journal을 확인한다. 후보가 정상적으로 accepting이면 다시 `recover`를 실행해 intent를 정리한다.
+정기 배포는 DB를 보존한다. 기존 boot가 committed이면 배포 기록의 승인 SHA와 `current`를 대조하고 어느 릴리스를 띄울지 결정한다. 기존 요청이 마무리된 것을 확인했고 `current`가 운영자가 선택한 릴리스를 가리키면 `systemctl --user restart palantir-console.service`로 기동한다. 이미 accepting이거나 기존 요청의 처리 여부가 불분명하면 재기동 전에 journal을 확인한다. 후보가 정상적으로 accepting이면 다시 `recover`를 실행해 intent를 정리한다.
 
-**유지보수 DB 복원.** 후보가 작업 접수를 열지 않았음이 확인된 경우에만 아래 블록을 실행한다. `intent.json`의 `admitBootId`·`acceptingObserved`, 같은 deploy ID의 `history.jsonl`, 후보 boot의 journal과 관리 상태를 함께 확인한다. 접수했거나 증거가 불충분하면 현재 DB를 보존한다. 아래 명령은 `deploy/lock.sqlite`에 배포 도구와 같은 SQLite 배타 잠금을 잡은 뒤, 두 unit을 중지하고 inactive 및 대기 job 0을 확인한다. DB owner 잠금 아래 기존 DB와 WAL/SHM을 보존하고, SQLite 온라인 백업을 DB와 같은 파일시스템의 임시 파일로 복사해 `integrity_check`·fsync를 거쳐 rename한다. 복원 중에는 다른 터미널에서 unit을 시작하지 않는다.
+held 앱의 작업 접수를 열기로 결정했다면 아래 명령을 실행한다. 도구는 배포 잠금 아래 `current`와 동일한 SHA, held·ready, 공개 health와 일치하는 boot ID를 확인한다. `admit`을 보내기 전에 intent의 `admitSentFor`에 SHA와 boot ID를 기록한다.
+
+```bash
+set -euo pipefail
+node="$HOME/.local/opt/node/v22.23.4/bin/node"
+tool="$HOME/.local/share/palantir/deploy/tooling/scripts/deploy/deploy.mjs"
+"$node" "$tool" status
+"$node" "$tool" admit
+```
+
+**유지보수 DB 복원.** 백업 이후 기동한 앱에 `admit`을 보낸 기록이 없고 두 unit이 중지되어 inactive임을 확인한 경우에만 복원한다. 후보와 복원 뒤 다시 띄운 이전 릴리스 모두 확인한다. `intent.json`의 `admitSentFor`·`previousAdmitSentFor`·`acceptingObserved`, 같은 deploy ID의 `history.jsonl`, 각 boot의 journal과 관리 상태를 대조한다. 이 배포의 admit 단계는 백업 뒤에만 시작되므로 송신 기록이 하나라도 있거나 접수 여부가 불확실하면 복원하지 않는다. 백업 이후 받은 작업이 유실될 수 있다. 아래 명령은 `deploy/lock.sqlite`에 SQLite 배타 잠금을 잡고 두 unit을 중지한 뒤 inactive 및 대기 job 0을 확인한다. DB owner 잠금 아래 기존 DB와 WAL/SHM을 보존하고, SQLite 온라인 백업을 DB와 같은 파일시스템의 임시 파일로 복사해 `integrity_check`·fsync를 거쳐 rename한다. 복원 중에는 다른 터미널에서 unit을 시작하지 않는다.
 
 ```bash
 set -euo pipefail
@@ -149,7 +160,7 @@ umask 077
 node="$HOME/.local/opt/node/v22.23.4/bin/node"
 tool="$HOME/.local/share/palantir/deploy/tooling/scripts/deploy/deploy.mjs"
 read -r deploy_id
-read -r confirmation  # 후보가 한 번도 작업을 받지 않았음이 확인되면 NEVER_ADMITTED 입력
+read -r confirmation  # 백업 이후 각 boot가 작업을 받지 않았음이 확인되면 NEVER_ADMITTED 입력
 test "$confirmation" = NEVER_ADMITTED
 "$node" --input-type=module - "$tool" "$deploy_id" <<'JS'
 import fs from 'node:fs';
@@ -159,7 +170,7 @@ import { pathToFileURL } from 'node:url';
 
 const [tool, deployId] = process.argv.slice(2);
 const load = name => import(pathToFileURL(path.join(path.dirname(tool), name)));
-const { readSettings, runCommand, syncDirectory, SERVICE, SOCKET, SHA } = await load('common.mjs');
+const { atomicWrite, readSettings, runCommand, syncDirectory, SERVICE, SOCKET, SHA } = await load('common.mjs');
 const { acquireLock, canonicalDb, restoreBeforeAdmit, verifyBackup } = await load('database.mjs');
 const { createControlClient } = await load('probes.mjs');
 if (!/^[a-zA-Z0-9-]{1,80}$/.test(deployId)) throw new Error('invalid_deploy_id');
@@ -170,7 +181,8 @@ try {
   const history = fs.existsSync(settings.history)
     ? fs.readFileSync(settings.history, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
   if (intent.mode !== 'maintenance' || intent.deployId !== deployId || intent.phase === 'admitted'
-    || intent.admitBootId || intent.acceptingObserved || history.some(row => row.deployId === deployId)
+    || Object.hasOwn(intent, 'admitSentFor') || Object.hasOwn(intent, 'previousAdmitSentFor')
+    || Object.hasOwn(intent, 'admitBootId') || intent.acceptingObserved || history.some(row => row.deployId === deployId)
     || !SHA.test(intent.to) || (intent.from !== null && !SHA.test(intent.from))) throw new Error('restore_intent_unverified');
 
   const ctl = (...argv) => runCommand('systemctl', ['--user', ...argv]);
@@ -196,7 +208,9 @@ try {
     if (error.message !== 'control_unavailable') throw error;
     return null;
   });
-  if (running && (running.gitShaFull !== intent.to || running.state !== 'held')) throw new Error('app_may_have_admitted');
+  if (running && (running.state !== 'held' || ![intent.to, intent.from].includes(running.gitShaFull))) {
+    throw new Error('app_may_have_admitted');
+  }
   await ctl('stop', SOCKET, SERVICE);
   for (const unit of [SOCKET, SERVICE]) {
     const { stdout } = await ctl('show', '--all', '--property=ActiveState,Job', unit);
@@ -217,16 +231,22 @@ try {
   }
   syncDirectory(settings.root);
   restoreBeforeAdmit(settings.db, backup, deployId, { expectedChecksum: intent.backupSha256 });
-  fs.linkSync(settings.intent, archive);
-  syncDirectory(settings.deployDir);
-  fs.unlinkSync(settings.intent);
-  syncDirectory(settings.deployDir);
-  console.log(archive);
+  if (target) {
+    atomicWrite(settings.intent, JSON.stringify({ ...intent, phase: 'maintenance_rolling_back',
+      rollbackStep: 'db_restored' }) + '\n');
+    console.log(settings.intent);
+  } else {
+    fs.linkSync(settings.intent, archive);
+    syncDirectory(settings.deployDir);
+    fs.unlinkSync(settings.intent);
+    syncDirectory(settings.deployDir);
+    console.log(archive);
+  }
 } finally { unlock(); }
 JS
 ```
 
-복원에 성공하면 intent 사본 경로가 출력된다. 두 unit은 중지 상태로 남는다. 이전 socket 릴리스를 복구하는 경우에는 `current`가 이전 SHA를 가리키는지 확인한 뒤 `systemctl --user start palantir-console.socket palantir-console.service`를 실행한다. 이전 앱의 SHA·boot ID·ready를 확인한 뒤 작업 접수를 연다. 첫 전환의 구 direct unit은 아래 복원 절차를 따른다.
+복원에 성공하면 두 unit은 중지 상태로 남는다. 이전 socket 릴리스를 복구하는 경우에는 `current`가 이전 SHA를 가리키는지 확인한 뒤 `systemctl --user start palantir-console.socket palantir-console.service`를 실행한다. 이전 앱의 SHA·boot ID·ready를 확인하고 `"$node" "$tool" admit`으로 작업 접수를 연다. 유지보수 intent는 이전 앱에 대한 송신 기록을 남길 때까지 보존한다. 첫 전환에서는 intent 사본 경로가 출력되며, 구 direct unit은 아래 복원 절차를 따른다.
 
 **정기 배포에서 이전 릴리스를 수동 복구한 뒤 intent 보관.** 이전 앱이 정상적으로 accepting이 된 뒤 아래 명령으로 사본을 남긴다. 이 명령은 서비스와 DB를 건드리지 않는다.
 

@@ -55,10 +55,6 @@ export function readSettings({ home = homedir(), envFile = process.env.PALANTIR_
   const shUnit = overrides.shUnit ?? env.PALANTIR_SESSION_HOST_UNIT ?? 'palantir-session-host.service';
   const node = overrides.node ?? env.PALANTIR_DEPLOY_NODE ?? path.join(home, '.local/opt/node/v22.23.4/bin/node');
   const db = env.PALANTIR_DB;
-  const admitTimeoutMs = Number(env.PALANTIR_ADMIT_TIMEOUT_MS ?? 300_000);
-  if (!Number.isInteger(admitTimeoutMs) || admitTimeoutMs < 1 || admitTimeoutMs > 2_147_483_647) {
-    fail('invalid_admit_timeout');
-  }
   if ([envFile, controlSocket, shRuntime, node, ...(db ? [db] : [])].some(file =>
     !path.isAbsolute(file) || /[\u0000-\u001f\u007f"\\%$]/.test(file))) fail('invalid_deploy_path');
   if (!/^[A-Za-z0-9_.@-]+\.service$/.test(shUnit) || shUnit === SERVICE) fail('invalid_session_host_unit');
@@ -69,7 +65,7 @@ export function readSettings({ home = homedir(), envFile = process.env.PALANTIR_
     || (env.PALANTIR_SESSION_HOST_RUNTIME_DIR !== undefined && env.PALANTIR_SESSION_HOST_RUNTIME_DIR !== shRuntime)) {
     fail('conflicting_unit_environment');
   }
-  return { home, envFile, env, root, deployDir, host, port, listen, controlSocket, shRuntime, shUnit, node, db, admitTimeoutMs,
+  return { home, envFile, env, root, deployDir, host, port, listen, controlSocket, shRuntime, shUnit, node, db,
     repo: path.join(home, 'palantir-console'), releases: path.join(root, 'releases'), current: path.join(root, 'current'),
     lock: path.join(deployDir, 'lock.sqlite'), intent: path.join(deployDir, 'intent.json'),
     history: path.join(deployDir, 'history.jsonl') };

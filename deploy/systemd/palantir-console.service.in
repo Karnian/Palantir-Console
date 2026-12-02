@@ -10,10 +10,10 @@ WorkingDirectory=%h/.local/share/palantir/current
 ExecStart="@NODE@" server/index.js
 Environment="PALANTIR_LISTEN_MODE=socket" "PALANTIR_EXPECT_LISTEN=@LISTEN@"
 Environment="PALANTIR_CONTROL_SOCKET=@CONTROL_SOCKET@"
-Environment="PALANTIR_ADMIT_TIMEOUT_MS=@ADMIT_TIMEOUT_MS@"
 Environment="PALANTIR_SESSION_HOST_UNIT=@SESSION_HOST_UNIT@"
 Environment="PALANTIR_SESSION_HOST_RUNTIME_DIR=@SESSION_HOST_RUNTIME_DIR@"
 EnvironmentFile=@ENV_FILE@
+UnsetEnvironment=PALANTIR_ADMIT_TIMEOUT_MS
 UMask=0077
 KillMode=mixed
 TimeoutStopSec=60
