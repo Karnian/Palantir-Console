@@ -223,6 +223,10 @@ async function fixture(t, options = {}) {
       if (argv[2] === '--property=EnvironmentFiles') {
         return { stdout: options.unitEnvironment ?? `${envFile} (ignore_errors=no)\n` };
       }
+      if (argv[2] === '--timestamp=us+utc') {
+        assert.deepEqual(argv.slice(3), ['--property=ActiveEnterTimestamp', '--value', serviceUnit]);
+        return { stdout: options.activeEnterTimestamp ?? '' };
+      }
       if (argv[2] === '--all') {
         assert.equal(argv[3], '--property=ActiveState,SubState,Job');
         const active = name === serviceUnit ? unitState : socketState;
@@ -522,7 +526,7 @@ for (const phase of ['restarting', 'rolling_back']) {
     f.setStatus({ ...f.old, gitShaFull: newSha, state: 'accepting', bootId: 'new-boot' });
     assert.equal((await f.cli(['recover'])).result, 'accepting_unverified');
     assert.equal(f.current(), newSha);
-    assert.deepEqual(f.events, [showEnv, details(serviceUnit), ctl('status')]);
+    assert.deepEqual(f.events, [showEnv, ctl('status')]);
     assert.equal(fs.existsSync(f.settings.intent), false);
   });
 }
@@ -635,14 +639,25 @@ function hasCandidateMigration(file) {
   } finally { db.close(); }
 }
 
-test('maintenance restores database only before admit and preserves previous database', async t => {
-  const f = await fixture(t, { healthFails: true });
+function makeMigrationFailAfterWriting(f) {
+  fs.appendFileSync(path.join(f.release(newSha), 'server/db/database.js'), `
+const create = exports.createDatabase;
+exports.createDatabase = file => {
+  const database = create(file);
+  return { ...database, migrate() { database.migrate(); throw new Error('failed migration'); } };
+};
+`);
+}
+
+test('live maintenance can restore a failed migration before starting the candidate', async t => {
+  const f = await fixture(t);
+  makeMigrationFailAfterWriting(f);
   const renameSync = fs.renameSync;
   const observed = [];
   const db = fs.realpathSync(f.settings.db);
   const mock = t.mock.method(fs, 'renameSync', (from, to) => {
     if (to === db) {
-      observed.push([f.current(), ...f.events.slice(-3)]);
+      observed.push([f.current(), ...f.events.slice(-2)]);
       assert.equal(f.state(), null);
     }
     return renameSync(from, to);
@@ -651,7 +666,10 @@ test('maintenance restores database only before admit and preserves previous dat
   try { result = await f.cli(['maintenance', newSha, '--foreground']); }
   finally { mock.mock.restore(); }
   assert.equal(result.result, 'rolled_back');
-  assert.deepEqual(observed, [[oldSha, unit('stop', socketUnit, serviceUnit), details(socketUnit), details(serviceUnit)]]);
+  assert.deepEqual(observed, [[oldSha, details(socketUnit), details(serviceUnit)]]);
+  assert.deepEqual(f.events.filter(event => ['stop', 'start'].includes(event[2])), [
+    unit('stop', socketUnit, serviceUnit), unit('start', socketUnit, serviceUnit),
+  ]);
   assert.equal(f.current(), oldSha);
   assert.equal(f.state().state, 'accepting');
   assert.equal(hasCandidateMigration(f.settings.db), false);
@@ -665,6 +683,17 @@ test('maintenance keeps migrations on a candidate already accepting', async t =>
   assert.equal(f.current(), newSha);
   assert.equal(hasCandidateMigration(f.settings.db), true);
   assert.ok(!fs.existsSync(f.settings.db + '.before-restore-test-deploy'));
+});
+
+test('live maintenance leaves the DB intact when a candidate starts but fails verification', async t => {
+  const f = await fixture(t, { healthFails: true });
+  await assert.rejects(f.cli(['maintenance', newSha, '--foreground']), /manual_recovery_required/);
+  assert.equal(f.current(), oldSha);
+  assert.equal(f.state(), null);
+  assert.equal(hasCandidateMigration(f.settings.db), true);
+  assert.ok(!fs.existsSync(f.settings.db + '.before-restore-test-deploy'));
+  assert.match(f.printed.join('\n'), /restore-db.*--confirm-before-admit/);
+  assert.equal(f.events.filter(event => event[2] === 'start').length, 1);
 });
 
 test('database restore retains WAL and SHM files beside the pre-restore database', async t => {
@@ -689,14 +718,13 @@ for (const sharedCgroup of [false, true]) {
     f.setStatus(null);
     f.setUnit('inactive');
     f.setSocket('inactive');
-    const result = await f.cli(['maintenance', newSha, '--foreground']);
     if (sharedCgroup) {
-      assert.equal(result.result, 'first_cutover_rolled_back');
+      await assert.rejects(f.cli(['maintenance', newSha, '--foreground']), /manual_recovery_required/);
       assert.equal(fs.existsSync(f.settings.current), false);
-      assert.equal(hasCandidateMigration(f.settings.db), false);
+      assert.equal(hasCandidateMigration(f.settings.db), true);
       assert.ok(!ops(f).includes('admit'));
     } else {
-      assert.equal(result.result, 'deployed');
+      assert.equal((await f.cli(['maintenance', newSha, '--foreground'])).result, 'deployed');
       assert.equal(f.state().state, 'accepting');
       assert.equal(f.current(), newSha);
     }
@@ -801,31 +829,20 @@ test('maintenance stopping recovery proceeds once both units are inactive', asyn
   assert.equal(f.current(), newSha);
 });
 
-for (const interruptedStep of ['current_reverted', 'db_restored']) {
-  test('maintenance recovery rechecks DB after a crash before ' + interruptedStep, async t => {
-    const f = await fixture(t, { healthFails: true });
-    const dbFile = fs.realpathSync(f.settings.db);
-    const renameSync = fs.renameSync;
-    const mock = t.mock.method(fs, 'renameSync', (from, to) => {
-      const revertsCurrent = to === f.settings.current && path.basename(fs.readlinkSync(from)) === oldSha;
-      if ((interruptedStep === 'current_reverted' && revertsCurrent)
-        || (interruptedStep === 'db_restored' && to === dbFile)) {
-        assert.equal(JSON.parse(fs.readFileSync(f.settings.intent)).rollbackStep, interruptedStep);
-        throw new Error('interrupted rollback');
-      }
-      return renameSync(from, to);
-    });
-    try { await assert.rejects(f.cli(['maintenance', newSha, '--foreground'])); }
-    finally { mock.mock.restore(); }
-    const saved = JSON.parse(fs.readFileSync(f.settings.intent));
-    assert.equal(saved.rollbackStep, interruptedStep);
-    assert.match(saved.backupSha256, /^[a-f0-9]{64}$/);
-    assert.equal(hasCandidateMigration(dbFile), true);
-    // Simulate a stale flag persisted by the older tool.
-    fs.writeFileSync(f.settings.intent, JSON.stringify({ ...saved, databaseRestored: true }));
-    assert.equal((await f.cli(['recover'])).result, 'rolled_back');
+for (const rollbackStep of ['current_reverted', 'db_restored']) {
+  test('maintenance recovery does not trust an interrupted ' + rollbackStep + ' marker', async t => {
+    const f = await fixture(t);
+    await seedMaintenanceRollback(f, 'maintenance_rolling_back', { rollbackStep, databaseRestored: true });
+    const before = fs.readFileSync(f.settings.db);
+    f.setStatus(null);
+    f.setSocket('inactive');
+    f.setUnit('inactive');
+    await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
     assert.equal(f.current(), oldSha);
-    assert.equal(hasCandidateMigration(dbFile), false);
+    assert.deepEqual(fs.readFileSync(f.settings.db), before);
+    assert.equal(hasCandidateMigration(f.settings.db), true);
+    assert.ok(fs.existsSync(f.settings.intent));
+    assert.ok(!f.events.some(event => event[2] === 'start'));
   });
 }
 
@@ -875,7 +892,10 @@ for (const [label, options] of [
     assert.equal(f.current(), newSha);
     assert.equal(JSON.parse(fs.readFileSync(f.settings.intent)).admitBootId, 'boot-1');
     assert.equal(fs.existsSync(f.settings.history), false);
-    await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+    assert.equal((await f.cli(['recover'])).result, 'accepting_unverified');
+    assert.equal(f.current(), newSha);
+    assert.equal(fs.existsSync(f.settings.intent), false);
+    assert.equal(f.history[0].result, 'accepting_unverified');
     assert.equal(f.events.filter(event => event[2] === 'restart').length, 1);
   });
 }
@@ -887,19 +907,16 @@ test('verification timeout treats activating/auto-restart as a failed candidate'
   assert.equal(f.state().state, 'accepting');
 });
 
-test('recovery rolls back a restart loop but leaves an ordinary activation alone', async t => {
+test('recovery leaves a restart loop or ordinary activation alone without proof', async t => {
   for (const sub of ['auto-restart', 'start']) {
     const f = await fixture(t, { activatingSub: sub });
     f.intent('restarting');
     f.switchTo(newSha);
     f.setStatus(null);
     f.setUnit('activating');
-    if (sub === 'auto-restart') assert.equal((await f.cli(['recover'])).result, 'rolled_back');
-    else {
-      await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
-      assert.equal(f.current(), newSha);
-      assert.ok(!f.events.some(event => event[2] === 'restart'));
-    }
+    await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+    assert.equal(f.current(), newSha);
+    assert.ok(!f.events.some(event => event[2] === 'restart'));
   }
 });
 
@@ -992,4 +1009,132 @@ test('emergency runbook backs up only an inactive service and checks integrity b
   assert.equal(healthy.code, 0);
   assert.match(healthy.output, /git checkout -q/);
   assert.match(healthy.output, /npm ci[\s\S]*systemctl --user start/);
+});
+
+async function seedMaintenanceRollback(f, phase, extra = {}) {
+  const { databaseChecksum } = await import('../../scripts/deploy/database.mjs');
+  const backup = path.join(f.settings.deployDir, 'maintenance-test-deploy.sqlite');
+  fs.copyFileSync(f.settings.db, backup);
+  const db = new Database(f.settings.db);
+  db.exec("CREATE TABLE candidate_migration (id INTEGER); INSERT INTO schema_version VALUES (2, 'candidate')");
+  db.close();
+  f.intent(phase, { mode: 'maintenance', backupSha256: databaseChecksum(backup), ...extra });
+}
+
+test('recover never restores a database after an interrupted migration with the units stopped', async t => {
+  const f = await fixture(t);
+  await seedMaintenanceRollback(f, 'maintenance_migrating');
+  const before = fs.readFileSync(f.settings.db);
+  f.setStatus(null);
+  f.setSocket('inactive');
+  f.setUnit('inactive');
+  await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+  assert.deepEqual(fs.readFileSync(f.settings.db), before);
+  assert.equal(f.current(), oldSha);
+  assert.ok(!f.events.some(event => event[2] === 'start'));
+  assert.match(f.printed.join('\n'), /restore-db.*test-deploy/);
+});
+
+test('recover of a failed held maintenance candidate reverts code only and leaves units stopped', async t => {
+  const f = await fixture(t, { healthFails: true });
+  await seedMaintenanceRollback(f, 'maintenance_starting');
+  const before = fs.readFileSync(f.settings.db);
+  f.switchTo(newSha);
+  f.setStatus({ ...f.old, gitShaFull: newSha, bootId: 'candidate-held', state: 'held' });
+  await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+  assert.deepEqual(fs.readFileSync(f.settings.db), before);
+  assert.equal(f.current(), oldSha);
+  assert.equal(f.state(), null);
+  assert.ok(!f.events.some(event => event[2] === 'start'));
+  assert.match(f.printed.join('\n'), /restore-db.*test-deploy/);
+});
+
+test('a migration failure during resumed maintenance leaves the DB for the operator', async t => {
+  const f = await fixture(t);
+  makeMigrationFailAfterWriting(f);
+  f.intent('maintenance_stopping', { mode: 'maintenance' });
+  f.setStatus(null);
+  f.setSocket('inactive');
+  f.setUnit('inactive');
+  await assert.rejects(f.cli(['recover']), /manual_recovery_required/);
+  assert.equal(hasCandidateMigration(f.settings.db), true);
+  assert.match(f.printed.join('\n'), /restore-db.*test-deploy/);
+  assert.ok(!f.events.some(event => event[2] === 'start'));
+});
+
+test('recover resumes the old release if the backup already matches the database', async t => {
+  const f = await fixture(t);
+  const { databaseChecksum } = await import('../../scripts/deploy/database.mjs');
+  const backup = path.join(f.settings.deployDir, 'maintenance-test-deploy.sqlite');
+  fs.copyFileSync(f.settings.db, backup);
+  f.intent('maintenance_rolling_back', { mode: 'maintenance', rollbackStep: 'db_restored',
+    backupSha256: databaseChecksum(backup) });
+  f.setStatus(null);
+  f.setSocket('inactive');
+  f.setUnit('inactive');
+  const inode = fs.statSync(f.settings.db).ino;
+  assert.equal((await f.cli(['recover'])).result, 'rolled_back');
+  assert.equal(fs.statSync(f.settings.db).ino, inode);
+  assert.equal(f.state().state, 'accepting');
+});
+
+test('explicit restore refuses a running app and requires operator confirmation', async t => {
+  const f = await fixture(t);
+  await seedMaintenanceRollback(f, 'maintenance_rolling_back');
+  const argv = ['restore-db', 'test-deploy', '--confirm-before-admit'];
+  await assert.rejects(f.cli(argv.slice(0, 2)), /invalid_deploy_arguments/);
+  await assert.rejects(f.cli(argv), /manual_recovery_required/);
+  assert.equal(hasCandidateMigration(f.settings.db), true);
+  assert.ok(!f.events.some(event => event[2] === 'stop'));
+  f.setStatus(null);
+  f.setSocket('inactive');
+  f.setUnit('inactive');
+  assert.equal((await f.cli(argv)).result, 'rolled_back');
+  assert.equal(hasCandidateMigration(f.settings.db), false);
+  assert.equal(f.state().state, 'accepting');
+});
+
+for (const mode of ['maintenance', 'deploy']) {
+  test(mode + ' recovers a restart loop only with pre-restart activation inside the admit window', async t => {
+    for (const [label, activeEnterTimestamp, startIssuedAt, allowed] of [
+      ['older activation', 'Thu 1970-01-01 00:01:35.000000 UTC', 99_000, true],
+      ['new activation', 'Thu 1970-01-01 00:01:39.001000 UTC', 99_000, false],
+      ['expired admit window', 'Thu 1970-01-01 00:01:35.000000 UTC', 99_000, false],
+      ['missing activation history', '', 99_000, false],
+    ]) {
+      const f = await fixture(t, { activeEnterTimestamp });
+      const phase = mode === 'maintenance' ? 'maintenance_starting' : 'restarting';
+      if (mode === 'maintenance') await seedMaintenanceRollback(f, phase, { startIssuedAt });
+      else f.intent(phase, { startIssuedAt });
+      f.switchTo(newSha);
+      f.setStatus(null);
+      f.setUnit('activating');
+      const override = label === 'expired admit window' ? { now: () => 400_000, verifyMs: 0 } : {};
+      if (mode === 'deploy' && allowed) {
+        assert.equal((await f.cli(['recover'], override)).result, 'rolled_back');
+      } else {
+        await assert.rejects(f.cli(['recover'], override), /manual_recovery_required/);
+      }
+      assert.equal(f.current(), allowed ? oldSha : newSha, label);
+      if (mode === 'maintenance') {
+        assert.equal(hasCandidateMigration(f.settings.db), true, label);
+        assert.ok(!f.events.some(event => event[2] === 'start'), label);
+        assert.equal(f.events.some(event => event[2] === 'stop'), allowed, label);
+      }
+    }
+  });
+}
+
+test('recovery keeps an accepting maintenance candidate even when current had pointed back', async t => {
+  const f = await fixture(t);
+  await seedMaintenanceRollback(f, 'maintenance_rolling_back', {
+    admitBootId: 'admit-attempt', rollbackStep: 'current_reverted',
+  });
+  f.setStatus({ ...f.old, state: 'accepting', gitShaFull: newSha, bootId: 'different-boot' });
+  assert.equal((await f.cli(['recover'])).result, 'accepting_unverified');
+  assert.equal(f.current(), newSha);
+  assert.equal(hasCandidateMigration(f.settings.db), true);
+  assert.ok(!f.events.some(event => ['stop', 'start', 'restart'].includes(event[2])));
+  assert.equal(f.history[0].result, 'accepting_unverified');
+  assert.equal(fs.existsSync(f.settings.intent), false);
 });

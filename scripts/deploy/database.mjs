@@ -87,6 +87,10 @@ export function verifyBackup(file, expectedChecksum) {
   integrityCheck(file);
 }
 
+export function databaseMatchesBackup(file, expectedChecksum) {
+  return !fs.existsSync(file + '-wal') && !fs.existsSync(file + '-shm') && databaseChecksum(file) === expectedChecksum;
+}
+
 export function sameMigrationState(file, backupPath) {
   const read = filePath => {
     const db = new DatabaseSync(filePath, { readOnly: true });
@@ -128,8 +132,7 @@ export function restoreBeforeAdmit(file, backupPath, deployId, { expectedChecksu
   try {
     if (expectedChecksum !== undefined) {
       verifyBackup(backupPath, expectedChecksum);
-      if (!fs.existsSync(dbPath + '-wal') && !fs.existsSync(dbPath + '-shm')
-        && databaseChecksum(dbPath) === expectedChecksum) return;
+      if (databaseMatchesBackup(dbPath, expectedChecksum)) return;
     }
     fs.rmSync(tmp, { force: true });
     fs.copyFileSync(backupPath, tmp, fs.constants.COPYFILE_EXCL);

@@ -91,7 +91,9 @@ read -r SHA
 "$node" "$tool" maintenance "$SHA" --foreground
 ```
 
-설치·스모크 후 작업을 drain한다. 도구는 unit의 `EnvironmentFile`, 파일의 `PALANTIR_DB`, 실행 중인 앱의 관리 소켓이 보고하는 DB 경로가 일치해야 진행한다. 기한에 걸리면 배포가 취소된다. 운영자가 기존 작업을 더 기다릴지, 작업별 절차로 중단할지 결정한 뒤 다시 실행한다. 소켓과 앱 서비스를 둘 다 중지하고 inactive를 확인한 뒤 DB owner lock을 잡는다. SQLite 온라인 백업과 `integrity_check`를 거쳐 후보 migration을 적용하고, 새 앱을 검증한 뒤 작업 접수를 연다. 백업은 `deploy/maintenance-<deployId>.sqlite`에 남는다. admit 전 실패 시 도구가 DB를 복원할 수 있으며 교체 전 DB와 WAL/SHM은 `.before-restore-<deployId>` 이름으로 보존한다. accepting 이후에는 이전 백업을 운영 DB에 덮어쓰지 않는다.
+설치·스모크 후 작업을 drain한다. 도구는 unit의 `EnvironmentFile`, 파일의 `PALANTIR_DB`, 실행 중인 앱의 관리 소켓이 보고하는 DB 경로가 일치해야 진행한다. 기한에 걸리면 배포가 취소된다. 운영자가 기존 작업을 더 기다릴지, 작업별 절차로 중단할지 결정한 뒤 다시 실행한다. 소켓과 앱 서비스를 둘 다 중지하고 inactive를 확인한 뒤 DB owner lock을 잡는다. SQLite 온라인 백업과 `integrity_check`를 거쳐 후보 migration을 적용하고, 새 앱을 검증한 뒤 작업 접수를 연다. 백업은 `deploy/maintenance-<deployId>.sqlite`에 남는다.
+
+자동 DB 복원은 같은 유지보수 실행에서 배포 잠금을 계속 보유한 채 후보 앱을 시작하기 전에 migration이 실패했을 때만 한다. DB 복원을 기다리는 `recover`에서 후보가 작업을 받지 않았음이 확인되면 두 unit을 중지하고 코드 링크를 되돌린다. journal과 관리 상태에서 후보가 작업을 받지 않았음을 운영자가 확인한 경우에만 두 unit을 중지하고 출력된 `restore-db … --confirm-before-admit` 명령을 실행한다. 이 명령은 두 unit이 inactive인지와 백업 체크섬을 확인한 뒤 DB를 복원한다. 교체 전 DB와 WAL/SHM은 `.before-restore-<deployId>` 이름으로 보존한다. 후보가 작업을 받았거나 접수 여부를 확인할 수 없으면 현재 DB를 유지하고 운영 판단을 거친다.
 
 SH1 갱신은 같은 유지보수 창에서 따로 한다. 새 관리형 세션 시작을 막고 활성 세션·대기 명령이 모두 0인지 확인한다. 새 고정 checkout을 설치하고 SH1 unit의 `ExecStart` 경로를 갱신한 뒤 다음 순서로 확인한다. 마지막 명령은 실제 handshake 세대와 고정 checkout의 기대 세대를 비교한다.
 
@@ -232,7 +234,7 @@ systemctl --user enable palantir-console.socket
 
 소켓은 도구가 후보 `current`를 만든 뒤에 기동한다. 위 검사를 모두 통과한 뒤에만 부팅 시 소켓이 시작되도록 등록한다. tailnet 클라이언트에서 공개 health의 동일 SHA·boot ID와 `listenMode=socket`을 확인한다.
 
-**구 unit 복원.** 첫 전환이 작업 접수를 열기 전에 실패한 경우에만 사용한다. intent가 남아 있으면 `"$node" "$tool" status`로 상태를 확인한다. `recover`는 전환을 이어서 완료하거나 롤백할 수 있다. migration 단계까지 진행했다면 `first_cutover_rolled_back`으로 DB 복원이 끝났는지 먼저 확인한다. `current` 또는 intent가 남아 있거나 앱이 이미 accepting이면 여기서 멈추고 유지보수로 후속 조치를 계획한다. 아래 입력에는 앞서 출력한 구 unit 사본 디렉터리를 넣는다.
+**구 unit 복원.** 첫 전환이 작업 접수를 열기 전에 실패한 경우에만 사용한다. intent가 남아 있으면 `"$node" "$tool" status`로 상태를 확인한다. DB 복원이 필요하면 위 유지보수 절차에 따라 운영자가 출력된 복원 명령을 실행한다. migration 단계까지 진행했다면 `first_cutover_rolled_back`으로 DB 복원이 끝났는지 먼저 확인한다. `current` 또는 intent가 남아 있거나 앱이 이미 accepting이면 여기서 멈추고 유지보수로 후속 조치를 계획한다. 아래 입력에는 앞서 출력한 구 unit 사본 디렉터리를 넣는다.
 
 ```bash
 set -euo pipefail
