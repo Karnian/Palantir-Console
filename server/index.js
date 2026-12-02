@@ -77,11 +77,12 @@ if (staleTmuxArtifacts.prompts || staleTmuxArtifacts.capabilities) {
 const port = process.env.PORT || 4177;
 const dbPath = process.env.PALANTIR_DB || require('node:path').join(__dirname, 'palantir.db');
 const controlSocket = process.env.PALANTIR_CONTROL_SOCKET;
+const ownedDatabase = listenMode === 'socket' || Boolean(controlSocket) || process.env.PALANTIR_DB_OWNER_LOCK === '1';
 let database;
 let app;
 try {
-  if (dbPath === ':memory:' && controlSocket) throw new Error('invalid_database_path');
-  database = dbPath === ':memory:' ? createDatabase(dbPath) : openOwnedDatabase(dbPath);
+  if (dbPath === ':memory:' && ownedDatabase) throw new Error('invalid_database_path');
+  database = ownedDatabase ? openOwnedDatabase(dbPath) : createDatabase(dbPath);
   app = createApp({
     ...buildActorTokenAppOptions({ env: process.env, actorTokenBootstrap }),
     database,
@@ -136,6 +137,11 @@ server.once('listening', async () => {
       console.error('[boot] socket_activation_address_mismatch');
       process.exit(1);
     }
+  }
+  if (!expectedListen && !controlSocket) {
+    const display = host === '0.0.0.0' || host === '::' ? 'localhost' : host;
+    console.log(`Palantir Console running at http://${display}:${port}`);
+    return;
   }
   try { await app.deployControl.listen(server, app.deployStatusInfo); }
   catch (err) {
