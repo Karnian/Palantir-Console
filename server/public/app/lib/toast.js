@@ -54,7 +54,6 @@ export function ToastContainer() {
   const toasts = useToasts();
   const [restarting, setRestarting] = useState(false);
   useEffect(() => subscribeRestarting(setRestarting), []);
-  if (!toasts.length && !restarting) return null;
   return html`
     <div class="toast-container" role="status" aria-live="polite">
       ${toasts.map(t => html`

@@ -175,6 +175,7 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
   const scrollRef = useRef(null);
   const atBottom = useRef(true);
   const retry = useRef(null);
+  const unconfirmed = useRef(null);
   const paging = useRef(null);
   const currentThread = useRef(null);
   const alive = useRef(false);
@@ -190,19 +191,22 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
   const connection = useRef({ generation: 0, source: null, synchronizing: false });
   const resynchronize = useRef(null);
   const controller = useRef(null);
+  const messageController = useRef(null);
   const messagesEnd = useRef(null);
   const pending = useRef(null);
   const composing = useRef(false);
-  const markMessagePending = (request, active) => {
-    if (request) setSubmissionPending('c1:' + request.request_id, active);
+  const clearUnconfirmed = () => {
+    if (unconfirmed.current) setSubmissionPending('c1:' + unconfirmed.current.message.request_id, false);
+    unconfirmed.current = null;
   };
   const clearRetry = () => {
-    markMessagePending(retry.current, false);
+    clearUnconfirmed();
     retry.current = null;
   };
   const finishAction = lock => {
     if (pending.current !== lock) return;
     pending.current = null;
+    if (!alive.current) return;
     setBusy(false);
     setLocalTransition('');
   };
@@ -227,8 +231,9 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
   useEffect(() => {
     alive.current = true;
     controller.current = new AbortController();
+    messageController.current = new AbortController();
     const link = connection.current;
-    let retryTimer;
+    let retryTimer, earlySnapshot;
     const current = generation => alive.current && generation === link.generation;
     const openStream = generation => {
       if (!current(generation)) return;
@@ -240,7 +245,11 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
       });
       source.addEventListener('snapshot', event => {
         if (!active()) return;
-        try { applySnapshot(JSON.parse(event.data)); }
+        try {
+          const value = JSON.parse(event.data);
+          if (link.synchronizing) earlySnapshot = value;
+          else applySnapshot(value);
+        }
         catch { if (current(generation)) setError('대화를 읽지 못했습니다.'); }
       });
       source.onopen = () => { if (active()) setError(''); };
@@ -262,7 +271,15 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
         if (!current(generation)) return;
         if (!validSnapshot(value)) throw new Error('invalid_snapshot');
         applySnapshot(value, undefined, true);
+        const unsettled = unconfirmed.current;
+        if (!pending.current && unsettled && unsettled.sentEpoch !== epoch.current
+            && unsettled.inputGeneration === inputGeneration.current) {
+          pending.current = unsettled;
+          setBusy(true);
+        }
         link.synchronizing = false; setSynchronizing(false); setError('');
+        if (earlySnapshot?.epoch === value.epoch) applySnapshot(earlySnapshot);
+        earlySnapshot = null;
         if (!link.source) openStream(generation);
       } catch {
         if (!current(generation)) return;
@@ -274,6 +291,7 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
       if (!alive.current || link.synchronizing) return;
       link.synchronizing = true; setSynchronizing(true);
       const generation = ++link.generation;
+      earlySnapshot = null;
       link.source?.close(); link.source = null;
       controller.current.abort(); controller.current = new AbortController();
       if (!pending.current?.message) finishAction(pending.current);
@@ -284,11 +302,10 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
     };
     const cancelMessage = () => {
       const lock = pending.current;
-      if (lock?.message) {
-        lock.controller.abort();
-        finishAction(lock);
-      }
-      markMessagePending(retry.current, false);
+      messageController.current.abort();
+      if (alive.current) messageController.current = new AbortController();
+      if (lock?.message) finishAction(lock);
+      clearUnconfirmed();
     };
     window.addEventListener('hashchange', cancelMessage);
     window.addEventListener('pagehide', cancelMessage);
@@ -313,6 +330,7 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
     const generation = connection.current.generation;
     lock.generation = generation;
     const sentEpoch = epoch.current;
+    lock.sentEpoch = sentEpoch;
     const current = () => alive.current && pending.current === lock
       && generation === connection.current.generation && !lock.controller.signal.aborted;
     const requestedAt = applied.current;
@@ -333,7 +351,7 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
       } else setSendNotice(uncertainNotice);
     } catch (error) {
       if (!current()) return;
-      if (error.status >= 400 && error.status < 500 || isRestarting(error)) markMessagePending(lock.message, false);
+      if (error.status >= 400 && error.status < 500) clearUnconfirmed();
       setError(isRestarting(error) ? '배포가 끝난 뒤 다시 시도해 주세요.'
         : sessionHubErrorText(error.data?.error || error.code || error.message));
     } finally {
@@ -354,29 +372,45 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
       void sendPendingMessage(lock);
       return;
     }
-    if (state.state !== 'idle' || state.disabled) return;
+    if (state.disabled || state.state === 'closed' || state.state.startsWith('error')) {
+      finishAction(lock);
+      setSendNotice(uncertainNotice);
+      return;
+    }
+    if (state.state !== 'idle' || lock.startedGeneration === generation) return;
     // C1 starts lazily. Wait for admission with a read before issuing one
     // start for the new boot, then let its snapshot drive the keyed resend.
     let stopped = false, timer;
-    const current = () => !stopped && alive.current && pending.current === lock
+    lock.admissionDeadline ??= Date.now() + Math.max(0, 60000 - lock.budget.waited);
+    const ownsLock = () => alive.current && pending.current === lock
       && connection.current.generation === generation && !connection.current.synchronizing;
     const startWhenAdmitted = async () => {
       let health;
-      try { health = await apiFetch('/api/health', { signal: lock.controller.signal }); }
+      try { health = await apiFetch('/api/health', { signal: lock.controller.signal, cache: 'no-store' }); }
       catch { /* The new server may still be starting. */ }
-      if (!current()) return;
+      if (stopped || !ownsLock()) return;
       if (health?.control !== 'accepting') {
-        timer = setTimeout(startWhenAdmitted, 1000);
+        if (Date.now() < lock.admissionDeadline) timer = setTimeout(startWhenAdmitted, 1000);
+        else {
+          finishAction(lock);
+          setSendNotice(uncertainNotice);
+        }
         return;
       }
+      lock.startedGeneration = generation;
       const requestedAt = applied.current;
       try {
         const value = await apiFetch('/api/session-hub/chat/start', {
           method: 'POST', body: '{}', signal: lock.controller.signal, allowAppForbidden: true
         });
-        if (current()) applySnapshot(value, requestedAt);
+        if (!ownsLock()) return;
+        applySnapshot(value, requestedAt);
+        if (ownsLock() && value.state === 'idle') {
+          finishAction(lock);
+          setSendNotice(uncertainNotice);
+        }
       } catch (error) {
-        if (!current()) return;
+        if (!ownsLock()) return;
         setError(isRestarting(error) ? '배포가 끝난 뒤 다시 시도해 주세요.'
           : sessionHubErrorText(error.data?.error || error.code || error.message));
         finishAction(lock);
@@ -431,10 +465,11 @@ export function SessionHubChat({ panel, onOpenSession, onRevisionMismatch, draft
         } else retry.current = { ...retry.current, thread_id: thread };
         lock.message = retry.current;
         lock.body = JSON.stringify(lock.message);
-        lock.controller = new AbortController();
+        lock.controller = messageController.current;
         lock.inputGeneration = requestedInputGeneration;
         lock.budget = { waited: 0, delay: 1000 };
-        markMessagePending(lock.message, true);
+        unconfirmed.current = lock;
+        setSubmissionPending('c1:' + lock.message.request_id, true);
         void sendPendingMessage(lock);
         return;
       }

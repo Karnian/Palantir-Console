@@ -150,7 +150,10 @@ export function useOwnedSessions(sessionId, { timers = globalThis, retryMs = 100
         markLost();
         stream.close();
         source = null;
-        reconnectTimer = timers.setTimeout(() => { if (current()) connect(); }, retryMs);
+        reconnectTimer = timers.setTimeout(() => {
+          reconnectTimer = undefined;
+          if (current()) connect();
+        }, retryMs);
       };
       stream.addEventListener('restarting', () => {
         if (!activeStream()) return;
@@ -159,7 +162,7 @@ export function useOwnedSessions(sessionId, { timers = globalThis, retryMs = 100
       });
       stream.addEventListener('error', () => {
         if (!activeStream()) return;
-        if (restarting && stream.readyState === EventSource.CLOSED) reconnect();
+        if (restarting && stream.readyState === EventSource.CLOSED && stream.readyState !== undefined) reconnect();
         else markLost();
       });
       stream.addEventListener('host_unreachable', frame => {
@@ -211,6 +214,7 @@ export function useOwnedSessions(sessionId, { timers = globalThis, retryMs = 100
       });
     };
     const refresh = async (resubscribe = false, manual = false) => {
+      if (reconnectTimer !== undefined) return;
       if (manual) {
         definitiveSyncError.current = false;
         setSyncError(null);

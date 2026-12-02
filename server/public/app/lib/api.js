@@ -86,12 +86,23 @@ export async function apiFetch(url, opts = {}) {
   }
   const signal = fetchOptions.signal;
   try {
+    const waitRemaining = (budget.retryAt ?? 0) - Date.now();
+    if (waitRemaining > 0 && retryController) {
+      signal.throwIfAborted();
+      hideNotice = showRestarting();
+      await waitForRetry(waitRemaining, signal);
+    }
+    if (restartRetry?.canRetry?.() === false) throw new DOMException('Superseded request', 'AbortError');
     for (;;) {
       signal?.throwIfAborted();
       try {
         return await fetchJson(url, fetchOptions);
       } catch (error) {
-        if (signal?.aborted || !isRestarting(error)) throw error;
+        // Once a keyed chain encounters drain, keep its budget through a
+        // transport interruption during the handoff as well.
+        const interruptedHandoff = restartRetry && budget.waited > 0 && error instanceof TypeError;
+        if (signal?.aborted || (!isRestarting(error) && !interruptedHandoff)
+            || restartRetry?.canRetry?.() === false) throw error;
         hideNotice ??= showRestarting();
         if (!restartRetry || budget.waited >= 60000) {
           setTimeout(hideNotice, 5000);
@@ -99,6 +110,7 @@ export async function apiFetch(url, opts = {}) {
           throw error;
         }
         const delay = Math.min(budget.delay, 60000 - budget.waited);
+        budget.retryAt = Date.now() + delay;
         budget.waited += delay;
         budget.delay = Math.min(budget.delay * 2, 8000);
         await waitForRetry(delay, signal);
@@ -180,7 +192,7 @@ async function fetchJson(url, opts) {
     // Preserve status + parsed body so callers can map specific failures to
     // friendly messages (e.g. ProjectsView 409/400/502 warm errors,
     // repoPreflightMessage reason codes). Message stays backward-compatible.
-    const err = new Error(data.error || `Request failed: ${res.status}`);
+    const err = new Error(data?.error || `Request failed: ${res.status}`);
     err.status = res.status;
     err.data = data;
     if (data && data.reason !== undefined) err.reason = data.reason;

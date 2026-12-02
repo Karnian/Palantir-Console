@@ -17,6 +17,7 @@ const post = (address, body, options) =>
 const instructionLimit = 8000;
 const resolveWarning = '작업이 일부 실행됐거나 원격 기기에서 아직 실행 중일 수 있습니다. 이 지시는 다시 보내지 않습니다. 종료된 것으로 처리할까요?';
 const checkingReceipt = '전달 확인 중 — 다시 보내도 같은 요청으로 처리합니다';
+const unconfirmedWorkAnswers = new Map();
 const collapsedEventText = '긴 세션 기록 · 일부 생략';
 const connectionError = '기기에서 상태를 확인하지 못했습니다. 연결 후 다시 확인하세요.';
 const transportCodes = new Set(['host_unreachable', 'peer_unavailable', 'node_unreachable', 'connection_lost',
@@ -205,14 +206,30 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
     lateDeadline = useRef(null);
   const address = url(thread, work.id);
   const sendKey = 'work:send:' + address;
-  const answerKey = question => 'work:answer:' + address + ':' + question;
-  const unconfirmedAnswer = useRef(null);
+  const setAnswerPending = (question, active) => {
+    const questions = unconfirmedWorkAnswers.get(address) || new Set();
+    if (active) questions.add(question);
+    else questions.delete(question);
+    if (questions.size) unconfirmedWorkAnswers.set(address, questions);
+    else unconfirmedWorkAnswers.delete(address);
+    setSubmissionPending('work:answer:' + address + ':' + question, active);
+  };
+  const settleAnswers = questions => {
+    if (!Array.isArray(questions)) return;
+    for (const question of unconfirmedWorkAnswers.get(address) || []) {
+      if (!questions.some(item => item.id === question)) setAnswerPending(question, false);
+    }
+  };
   const resultUpdated = waitingForClaudeResult(live?.work) && work.stage === 'finished' && !waitingForClaudeResult(work);
   const row = live && work.outcome !== 'outcome_resolved' && !resultUpdated &&
     stageOrder.indexOf(live.work.stage) >= stageOrder.indexOf(work.stage) ? live.work : work;
   const canPreview = !row.session && ['proposed', 'starting'].includes(row.stage);
   const lateResult = waitingForClaudeResult(row);
   const pollable = pollsStage(row.stage) || lateResult;
+  useEffect(() => {
+    if (!['starting', 'sending', 'proposed'].includes(row.stage)) setSubmissionPending(sendKey, false);
+    if (row.stage === 'finished' || row.stage === 'failed') settleAnswers([]);
+  }, [address, row.stage]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -241,12 +258,8 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
         if (!pending.current) {
           const next = await apiFetch(address);
           if (!closed && version === epoch.current) {
-            setSubmissionPending(sendKey, ['starting', 'sending'].includes(next.work.stage));
-            if (unconfirmedAnswer.current && Array.isArray(next.questions)
-                && !next.questions.some(question => question.id === unconfirmedAnswer.current)) {
-              setSubmissionPending(answerKey(unconfirmedAnswer.current), false);
-              unconfirmedAnswer.current = null;
-            }
+            if (!['starting', 'sending'].includes(next.work.stage)) setSubmissionPending(sendKey, false);
+            settleAnswers(next.questions);
             setLive(next);
             setPollError('');
             if (waitingForClaudeResult(next.work)) rememberDeadline(next.work.outcome_unknown_age_ms);
@@ -282,17 +295,15 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
       setPreview(null);
       setConfirmed(false);
     }
+    let received = false;
     try {
       // Proposal sends are keyed by work and phase, answers by work and question.
       let result = await post(address + '/' + name, body, {
         signal: controller.signal, restartRetry: name === 'send' || name === 'answer'
       });
+      received = true;
       if (name === 'send') setSubmissionPending(sendKey, ['starting', 'sending'].includes(result.work.stage));
-      if (name === 'answer') {
-        const unknown = result.acceptance === 'acceptance_unknown';
-        setSubmissionPending(answerKey(body.question), unknown);
-        unconfirmedAnswer.current = unknown ? body.question : null;
-      }
+      if (name === 'answer') setAnswerPending(body.question, result.acceptance === 'acceptance_unknown');
       if (name === 'answer' && mounted.current && version === epoch.current)
         result = await apiFetch(address);
       if (!mounted.current || version !== epoch.current) return;
@@ -304,12 +315,9 @@ function WorkCard({ thread, work, readOnly, onOpen }) {
         setConfirmed(false);
       }
     } catch (err) {
-      if (isTransport(err)) {
+      if (!received && (isTransport(err) || err.name === 'AbortError')) {
         if (name === 'send') setSubmissionPending(sendKey, true);
-        if (name === 'answer') {
-          setSubmissionPending(answerKey(body.question), true);
-          unconfirmedAnswer.current = body.question;
-        }
+        if (name === 'answer') setAnswerPending(body.question, true);
       }
       if (mounted.current && version === epoch.current) {
         if (errorCode(err) === 'settings_confirmation_required') {

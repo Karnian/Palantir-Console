@@ -279,7 +279,8 @@ test('an owned restarting frame refreshes state and transcript while keeping a k
   const env = setup(t), reads = [], posts = [];
   for (const name of ['format', 'state', 'client', 'pending', 'useOwnedSessions']) env.loadComponent('owned/' + name);
   let owned;
-  const App = () => { owned = env.context.useOwnedSessions('session'); return null; };
+  const timers = { setTimeout: env.context.setTimeout, clearTimeout: env.context.clearTimeout };
+  const App = () => { owned = env.context.useOwnedSessions('session', { timers }); return null; };
   env.context.fetch = async (url, options) => {
     if (options.method === 'POST') {
       posts.push(options.body);
@@ -314,5 +315,105 @@ test('an owned restarting frame refreshes state and transcript while keeping a k
   assert.equal(posts.length, 2);
   assert.ok(JSON.parse(posts[0]).request_key);
   assert.equal(posts[1], posts[0]);
+  assert.equal(env.context.hasPendingSubmissions(), false);
+});
+
+test('a new idle C1 waits for admission, starts once, and then resends the pending request', async t => {
+  const env = setup(t), posts = [];
+  loadChat(env);
+  let state = snapshot('old'), control = 'held', settleOld;
+  env.context.fetch = async (url, options) => {
+    if (url === '/api/health') return response({ control });
+    if (options.method === 'POST') posts.push([url, options.body]);
+    if (url.endsWith('/start')) state = snapshot('new', 1);
+    if (url.endsWith('/message') && state.epoch === 'old') {
+      return new Promise(resolve => { settleOld = resolve; });
+    }
+    return response(state);
+  };
+  env.mount(env.context.SessionHubChat);
+  await tick();
+  const input = await sendChat(env, '배포 후 이어서 보낼 질문');
+  state = snapshot('new', 0, 'idle');
+  env.streams[0].emit('restarting', { reason: 'restarting' });
+  await env.clock.advance(1000);
+  assert.equal(posts.length, 1);
+  assert.equal(input.value, '배포 후 이어서 보낼 질문');
+  control = 'accepting';
+  await env.clock.advance(1000);
+  assert.deepEqual(posts.map(([url]) => url.split('/').at(-1)), ['message', 'start', 'message']);
+  assert.equal(posts[2][1], posts[0][1]);
+  settleOld(response(snapshot('old', 10)));
+  await tick();
+  assert.equal(input.value, '');
+  assert.equal(env.context.hasPendingSubmissions(), false);
+});
+
+test('manager proposal send and answer replay their existing work and question identities', async t => {
+  const env = setup(t), posts = [];
+  const base = '/api/session-hub/work/threads/chat';
+  const row = { id: 'work', machine: 'local', project: 'project', provider: 'claude', session: 'session',
+    instruction: '작업 요청', stage: 'proposed' };
+  let sent = false, answered = false;
+  load(env, 'components/owned/format.js');
+  load(env, 'components/ManagerWork.js', 'ManagerWorkCards');
+  env.context.fetch = async (url, options) => {
+    if (url === base) return response({ work: [row] });
+    const work = { ...row, stage: sent ? 'delivered' : 'proposed' };
+    if (url === base + '/work') {
+      const questions = answered ? [] : [{ id: 'q1', tool: 'Bash', input: '{}' }];
+      return response({ work, questions });
+    }
+    posts.push([url, options.body]);
+    if (posts.filter(([address]) => address === url).length === 1) return restarting();
+    if (url.endsWith('/send')) {
+      sent = true;
+      return response({ work: { ...work, stage: 'delivered' } });
+    }
+    answered = true;
+    return response({ acceptance: 'accepted' });
+  };
+  env.mount(env.context.ManagerWorkCards, { thread: 'chat' });
+  const button = label => [...env.root.querySelectorAll('button')].find(node => node.textContent.trim() === label);
+  await tick();
+  button('이 세션에 전달').click();
+  await tick();
+  assert.ok(env.status());
+  await env.clock.advance(1000);
+  assert.deepEqual(posts[1], posts[0]);
+  button('허용').click();
+  await tick();
+  assert.ok(env.status());
+  await env.clock.advance(1000);
+  assert.deepEqual(posts[3], posts[2]);
+  assert.deepEqual(JSON.parse(posts[2][1]), { question: 'q1', behavior: 'allow' });
+  assert.equal(env.context.hasPendingSubmissions(), false);
+});
+
+test('manager follow-up keeps its request ID through a restart and an interrupted connection', async t => {
+  const env = setup(t), bodies = [];
+  load(env, 'components/ManagerWork.js', 'ManagerWorkDetail');
+  env.context.fetch = async (url, options) => {
+    if (options.method !== 'POST') return response({ can_send: true, events: [], prompts: [] });
+    bodies.push(options.body);
+    if (bodies.length === 1) return restarting();
+    if (bodies.length === 2) throw new env.window.TypeError('connection closed');
+    return response({ work: { stage: 'delivered' } });
+  };
+  env.mount(env.context.ManagerWorkDetail, { selection: { thread: 'chat', work: { id: 'work', session: 'session' } } });
+  await tick();
+  const input = env.root.querySelector('textarea');
+  input.value = '후속 지시';
+  input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+  await tick();
+  env.root.querySelector('form').dispatchEvent(new env.window.Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  assert.ok(env.status());
+  assert.equal(env.context.hasPendingSubmissions(), true);
+  await env.clock.advance(3000);
+  assert.equal(bodies.length, 3);
+  assert.ok(bodies.every(body => body === bodies[0]));
+  assert.ok(JSON.parse(bodies[0]).request_id);
+  assert.equal(input.value, '');
   assert.equal(env.context.hasPendingSubmissions(), false);
 });
