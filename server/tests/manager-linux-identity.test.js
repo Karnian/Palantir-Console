@@ -104,22 +104,21 @@ for (const code of ['EPERM', 'ENOENT']) {
   });
 }
 
-for (const [file, method, code] of [
-  ['environ', 'readFileSync', 'EACCES'],
-  ['exe', 'readlinkSync', 'EPERM'],
-]) {
-  test(`Linux probes fail closed when a descendant's ${file} is unreadable`, (t) => {
-    const { id, add, probe } = fixture(t);
-    const child = process.pid + 1, intermediate = child + 1;
-    add(child, process.pid);
-    add(intermediate, child, randomUUID());
-    const descendant = add(intermediate + 1, intermediate);
-    failRead(t, method, path.join(descendant, file), code);
-    const failed = { status: 'query_failed', diagnostics: { skippedUnreadable: 0 } };
-    assert.deepEqual(probe.findMarked(id), failed);
-    assert.deepEqual(probe.listMarkedDescendants(id), failed);
+test('Linux probes skip an unreadable ssh descendant and retain confirmed process identities', (t) => {
+  const { id, startTime, add, probe } = fixture(t, { executableName: 'claude' });
+  const root = process.pid + 1, worker = root + 1;
+  add(root, process.pid, id, undefined, 'claude');
+  add(worker, root, id, '/worker', 'worker');
+  const ssh = add(worker + 1, worker, id, '/usr/bin/ssh', 'ssh');
+  failRead(t, 'readFileSync', path.join(ssh, 'environ'), 'EACCES');
+  const diagnostics = { skippedUnreadable: 1 };
+  assert.deepEqual(probe.findMarked(id), {
+    status: 'ok', pids: [{ pid: root, startedAt: startTime }], diagnostics,
   });
-}
+  assert.deepEqual(probe.listMarkedDescendants(id), {
+    status: 'ok', pids: [{ pid: worker, startedAt: startTime }], diagnostics,
+  });
+});
 
 test('Linux probes ignore ENOENT while enumerating and rechecking a vanished process', (t) => {
   const { id, startTime, add, probe } = fixture(t);
@@ -178,31 +177,6 @@ test('Linux recovery returns the live marked process when the original root beco
   assert.deepEqual(probe.findMarked(id), {
     status: 'ok', pids: [{ pid: child, startedAt: startTime }], diagnostics: { skippedUnreadable: 0 },
   });
-});
-
-test('Linux probes fail closed when an unreadable PID is reparented during the scan', (t) => {
-  const { id, add, probe } = fixture(t);
-  const child = process.pid + 1;
-  add(child, process.pid);
-  const moved = child + 1;
-  const dir = add(moved, 1);
-  const stat = path.join(dir, 'stat');
-  const environ = path.join(dir, 'environ');
-  const original = fs.readFileSync;
-  const before = original(stat, 'utf8');
-  const after = before.replace(') S 1 ', `) S ${child} `);
-  t.mock.method(fs, 'readFileSync', (file, ...args) => {
-    if (file === environ) {
-      fs.writeFileSync(stat, after);
-      throw Object.assign(Error('EACCES'), { code: 'EACCES' });
-    }
-    return original(file, ...args);
-  });
-
-  const failed = { status: 'query_failed', diagnostics: { skippedUnreadable: 0 } };
-  assert.deepEqual(probe.findMarked(id), failed);
-  fs.writeFileSync(stat, before);
-  assert.deepEqual(probe.listMarkedDescendants(id), failed);
 });
 
 for (const code of ['EACCES', 'EPERM']) {

@@ -48,15 +48,6 @@ function createLinuxIdentityProbe({
       return absent(err) ? 'mismatch_confirmed' : 'query_failed';
     }
   }
-  function isDescendant({ pid, ppid }, processes) {
-    const visited = new Set([pid]);
-    for (let parent = ppid; parent; parent = processes.get(parent)?.ppid) {
-      if (parent === process.pid) return true;
-      if (visited.has(parent)) throw Error('invalid_process_tree');
-      visited.add(parent);
-    }
-    return false;
-  }
   function hasMarker(dir, id) {
     const marker = 'PALANTIR_OWNED_INCARNATION=';
     const env = fs
@@ -71,41 +62,31 @@ function createLinuxIdentityProbe({
     if (!validId(id)) throw Error('invalid_id');
     const entries = fs.readdirSync(proc).filter((name) => /^\d+$/.test(name));
     if (entries.length > 16384) throw Error('scan_limit');
-    // stat exposes parent PIDs even when Linux denies environ or exe reads.
-    // Include other users in the ancestry map in case a parent changed UID.
-    const processes = new Map();
+    const boot = readBootId();
+    const matches = [];
     for (const name of entries) {
+      const dir = proc + '/' + name;
       try {
         let entry;
         try {
           entry = readStat(Number(name));
         } catch (err) {
           // With hidepid=1, directory ownership can still be read when stat is hidden.
-          if (denied(err) && fs.statSync(proc + '/' + name).uid !== uid) continue;
+          if (denied(err) && fs.statSync(dir).uid !== uid) continue;
           throw err;
         }
-        processes.set(entry.pid, entry);
-      } catch (err) {
-        if (!absent(err)) throw err;
-      }
-    }
-    const boot = readBootId();
-    const matches = [];
-    for (const entry of processes.values()) {
-      if (entry.zombie) continue;
-      const dir = proc + '/' + entry.pid;
-      try {
-        if (fs.statSync(dir).uid !== uid) continue;
+        if (entry.zombie || fs.statSync(dir).uid !== uid) continue;
         try {
           if (!hasMarker(dir, id)) continue;
         } catch (err) {
-          // A descendant or an orphan with the pinned executable's comm could be owned.
-          if (!denied(err) || !pinnedComm || entry.comm === pinnedComm || isDescendant(entry, processes)) throw err;
-          // Verify that the process record used to classify this PID is still current.
+          // An unreadable process with the pinned comm could be the session root.
+          if (!denied(err) || !pinnedComm || entry.comm === pinnedComm) throw err;
           const current = readStat(entry.pid);
-          if (current.startTicks !== entry.startTicks || current.ppid !== entry.ppid || current.comm !== entry.comm) {
-            throw Error('process_changed');
-          }
+          if (current.startTicks !== entry.startTicks) throw Error('process_changed');
+          if (current.comm === pinnedComm) throw err;
+          // Helpers such as ssh that disable dumping cannot be confirmed as owned.
+          // Cleanup never signals them and they may outlive it. Callers can see
+          // how many were skipped in diagnostics.skippedUnreadable.
           diagnostics.skippedUnreadable++;
           continue;
         }
