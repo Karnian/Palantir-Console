@@ -2151,7 +2151,17 @@ function createApp(options = {}) {
   // (→running) any seeded queued rows, hit the P0 spawn guard, and corrupt
   // them to failed/retry. Tests that exercise boot drain pass forceBootDrain.
   const shouldBootDrain = options.forceBootDrain || !process.env.NODE_TEST_CONTEXT;
-  Promise.resolve(lifecycleService.recoverOrphanSessions())
+  const orphanRecovery = lifecycleService.recoverOrphanSessions();
+  const bootRecovery = options.controlSocket
+    ? Promise.all([orphanRecovery, sessionHubService?.bootRecovery]).then(([sessions, hubCleanup]) => {
+      if (sessions.some(session => /(?:^|_)failed$/.test(session.status))) {
+        throw new Error('orphan_recovery_incomplete');
+      }
+      if (hubCleanup && hubCleanup.result !== 'complete') throw new Error('session_hub_cleanup_incomplete');
+      return sessions;
+    })
+    : Promise.resolve(orphanRecovery);
+  bootRecovery
     .then((sessions) => {
       for (const session of sessions) {
         if (['reattached', 'unknown_preserved'].includes(session.status)) ownedRunIds.add(session.runId);

@@ -916,9 +916,10 @@ function createSessionHubService(options = {}) {
     return close();
   }
   function shutdown() { return close({ shutdown: true }); }
-  ensureBootCleanup().catch(() => {});
+  const bootRecovery = ensureBootCleanup();
+  bootRecovery.catch(() => {});
   return { start: () => trackC1(start), message, stop: () => trackC1(stop),
-    close, shutdown,
+    close, shutdown, bootRecovery,
     newThread: () => trackC1(newThread), deleteThread: id => trackC1(() => deleteThread(id)),
     captureHubTurn, recordReturnedKeys, answerBinding, reserveAnswer, completeAnswer,
     listThreads: () => store.list(), messages: (id, query) => store.messages(id, query),

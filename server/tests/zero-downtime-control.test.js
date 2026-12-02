@@ -264,7 +264,7 @@ test('HTTP tracks until finish or abort and excludes all three SSE paths', () =>
   assert.equal(inflight.aborted(), 1);
 });
 
-async function controlledApp(t, extra = {}) {
+async function controlledApp(t, extra = {}, { waitReady = true } = {}) {
   const fx = fixture(t);
   const socketPath = path.join(testDirectory(t), 'control.sock');
   const app = fx.app({ controlSocket: socketPath, ...extra });
@@ -273,7 +273,7 @@ async function controlledApp(t, extra = {}) {
   await once(server, 'listening');
   await app.deployControl.listen(server, app.deployStatusInfo);
   const control = (cmd, fields) => controlRequest(socketPath, cmd, fields);
-  await until(() => app.deployControl.isReady());
+  if (waitReady) await until(() => app.deployControl.isReady());
   return { app, server, control, port: server.address().port };
 }
 
@@ -518,6 +518,44 @@ test('failed orphan recovery leaves the process held and unready', async t => {
   assert.equal(status.state, 'held');
   assert.equal(status.ready, false);
   assert.deepEqual(await controlRequest(socketPath, 'admit', { deployId: 'test' }), { ok: false, error: 'not_ready' });
+});
+
+test('reported orphan recovery failures also prevent admission', async t => {
+  const root = testDirectory(t);
+  const socketPath = path.join(root, 'control.sock');
+  const setup = `
+    const lifecycle = require(${JSON.stringify(require.resolve('../services/lifecycleService'))});
+    const create = lifecycle.createLifecycleService;
+    lifecycle.createLifecycleService = options => ({
+      ...create(options),
+      recoverOrphanSessions: async () => [{ runId: 'stale', status: 'credential_revocation_failed' }],
+    });
+  `;
+  const app = startApp(t, { root, setup, env: { PALANTIR_CONTROL_SOCKET: socketPath } });
+  await app.waitFor(/Orphan session recovery failed: orphan_recovery_incomplete/);
+  await app.waitFor(/Palantir Console running/);
+  assert.equal((await controlRequest(socketPath, 'status')).ready, false);
+  assert.deepEqual(await controlRequest(socketPath, 'admit', { deployId: 'test' }), { ok: false, error: 'not_ready' });
+});
+
+test('a candidate waits for C1 boot cleanup and stays held if it fails', async t => {
+  const c1 = serviceFixture(t);
+  const fsp = require('node:fs/promises');
+  const cleanup = Promise.withResolvers();
+  let pausedCleanup = true;
+  t.after(() => { pausedCleanup = false; cleanup.resolve(undefined); });
+  const { app, control } = await controlledApp(t, { sessionHubServiceOptions: {
+    ...c1.options, store: undefined,
+    fs: { ...fsp, lstat: filename => pausedCleanup && filename === c1.root ? cleanup.promise : fsp.lstat(filename) },
+  } }, { waitReady: false });
+  const id = { deployId: 'test' };
+  assert.equal((await control('status')).ready, false);
+  assert.deepEqual(await control('admit', id), { ok: false, error: 'not_ready' });
+  pausedCleanup = false;
+  cleanup.reject(Object.assign(new Error('cleanup denied'), { code: 'EACCES' }));
+  await assert.rejects(app.sessionHubService.bootRecovery, /cleanup denied/);
+  assert.equal((await control('status')).state, 'held');
+  assert.deepEqual(await control('admit', id), { ok: false, error: 'not_ready' });
 });
 
 test('SIGTERM after commit bounds shutdown even when cleanup never resolves', { timeout: 8000 }, async t => {
