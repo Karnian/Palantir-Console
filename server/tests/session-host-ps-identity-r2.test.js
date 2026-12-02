@@ -5,6 +5,7 @@ const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { randomUUID } = require('node:crypto');
 const { createPlatformIdentityProbe, createPsIdentityProbe } = require('../sessionHost/psIdentity');
+const { nodeForIdentityProbe } = require('./helpers/identity-probe-node');
 const id = '12345678-1234-4abc-8abc-123456789abc';
 const startedAt = 'Sat Oct 24 00:52:00 2026';
 const pinnedPath = '/pinned cli/claude';
@@ -100,6 +101,7 @@ test('R2-03 PID count and total deadline are bounded and diagnostic counts refle
 });
 test('R2 platform probe ignores unrelated multiline argv while identifying a marked child', { timeout: 30000 }, async t => {
   const incarnationId = randomUUID();
+  const pinnedPath = nodeForIdentityProbe(t);
   const children = [];
   t.after(async () => {
     await Promise.all(children.filter(child => child.exitCode === null && child.signalCode === null).map(async child => {
@@ -108,18 +110,19 @@ test('R2 platform probe ignores unrelated multiline argv while identifying a mar
       await exited;
     }));
   });
-  async function launch(source, env) {
-    const child = spawn(process.execPath, ['-e', source], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  async function launch(executable, source, env) {
+    const child = spawn(executable, ['-e', source], { env, stdio: ['ignore', 'pipe', 'pipe'] });
     children.push(child);
     await once(child.stdout, 'data');
     return child;
   }
-  const child = await launch('console.log("ready");setInterval(()=>{},1000);', { PALANTIR_OWNED_INCARNATION: incarnationId });
-  const probe = createPlatformIdentityProbe({ pinnedPath: process.execPath });
+  const child = await launch(pinnedPath, 'console.log("ready");setInterval(()=>{},1000);',
+    { PALANTIR_OWNED_INCARNATION: incarnationId });
+  const probe = createPlatformIdentityProbe({ pinnedPath });
   const control = probe.findMarked(incarnationId);
   assert.equal(control.status, 'ok', 'the platform probe must work before introducing unrelated multiline argv');
   assert.equal(control.pids[0].pid, child.pid);
-  await launch('console.log("ready");\nsetInterval(()=>{},1000);', {});
+  await launch(process.execPath, 'console.log("ready");\nsetInterval(()=>{},1000);', {});
   const found = probe.findMarked(incarnationId);
   assert.equal(found.status, 'ok');
   assert.equal(found.pids[0].pid, child.pid);

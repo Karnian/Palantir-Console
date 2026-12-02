@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { spawn } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 // SDK settings use process HOME (os.homedir), not the subprocess options.env.
 // Each node:test file runs in its own process; change HOME before importing SDK.
@@ -13,6 +14,7 @@ process.env.HOME = home;
 for (const key of ['CLAUDE_CONFIG_DIR', 'CLAUDE_SECURESTORAGE_CONFIG_DIR']) delete process.env[key];
 const sdkPromise = import('@anthropic-ai/claude-agent-sdk');
 const { fixture, until, executablePath, executableSha256 } = require('./helpers/session-host-sdk');
+const { nodeForIdentityProbe } = require('./helpers/identity-probe-node');
 const { createSdkAdapter, capabilityVerdict } = require('../sessionHost/sdkAdapter');
 const { createFakeIdentityProbe } = require('../sessionHost/identity');
 const { createPlatformIdentityProbe } = require('../sessionHost/psIdentity');
@@ -310,9 +312,19 @@ check('SDK capability verdict and argv synchronous/async parity', async () => {
 
 check('SDK platform identity reads actual child and inherited grandchild marker then mismatch', async (t, sdk) => {
   // Linux's /proc/<pid>/exe identifies the Node interpreter of the fake CLI script.
-  const pinnedPath = process.platform === 'linux' ? process.execPath : executablePath;
+  const linux = process.platform === 'linux';
+  const pinnedPath = linux ? nodeForIdentityProbe(t) : executablePath;
   const probe = createPlatformIdentityProbe({ pinnedPath });
-  const f = await fixture(t, sdk, { spawnGrandchild: true }, { identityProbe: probe });
+  const options = { identityProbe: probe };
+  if (linux) {
+    // The adapter still validates the fake script. Run it through the copied
+    // interpreter explicitly so both the child and grandchild use the pin.
+    options.spawn = (command, args, opts) => {
+      assert.equal(command, executablePath);
+      return spawn(pinnedPath, [command, ...args], opts);
+    };
+  }
+  const f = await fixture(t, sdk, { spawnGrandchild: true }, options);
   assert.equal((await f.start()).state, 'done');
   const child = f.processes[0];
   const identity = probe.readStartTime(child.pid);
@@ -320,10 +332,15 @@ check('SDK platform identity reads actual child and inherited grandchild marker 
   assert.equal(probe.check(child.pid, identity.startedAt), 'match');
   const grandchild = await until(() => f.log().find(row => row.type === 'grandchild'), 'grandchild');
   assert.equal(grandchild.marker, f.iid);
+  if (linux) {
+    const found = probe.findMarked(f.iid);
+    assert.equal(found.status, 'ok');
+    assert.deepEqual(found.pids, [{ pid: child.pid, startedAt: identity.startedAt }]);
+  }
   const descendants = probe.listMarkedDescendants(f.iid);
   assert.equal(descendants.status, 'ok');
   assert.ok(descendants.pids.some(row => row.pid === grandchild.pid));
-  // Darwin reports ps query timing. Linux's /proc probe has no diagnostics field.
+  // Darwin reports ps query timing. Linux's /proc probe reports skipped processes.
   if (process.platform === 'darwin') {
     assert.ok(descendants.diagnostics.elapsedMs < 2000, JSON.stringify(descendants.diagnostics));
   }
