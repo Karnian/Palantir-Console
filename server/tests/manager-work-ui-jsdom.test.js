@@ -604,6 +604,24 @@ function scheduledTimers(e) {
   return scheduled;
 }
 
+async function waitFor(condition, description) {
+  const maxTicks = 200;
+  let result = condition();
+  for (let i = 0; !result && i < maxTicks; i++) {
+    await tick();
+    result = condition();
+  }
+  assert.ok(result, `Timed out after ${maxTicks} ticks waiting for ${description}`);
+  return result;
+}
+
+function waitForCardPoll(timers) {
+  return waitFor(
+    () => [...timers.entries()].find(([, timer]) => timer.ms !== 8000),
+    'a work card poll timer (the 8000 ms timer refreshes the list)',
+  );
+}
+
 test('F6 terminal work cards stop polling after a finished summary and after a failure', async (t) => {
   const reads = [];
   const e = setup(t, async (url) => {
@@ -615,22 +633,29 @@ test('F6 terminal work cards stop polling after a finished summary and after a f
   });
   const timers = scheduledTimers(e);
   e.cards();
-  await tick();
+  await waitFor(
+    () => reads.length >= 2 && e.root.textContent.includes('보고서'),
+    'both card reads and the finished summary',
+  );
   assert.equal(reads.length, 2);
   assert.match(e.root.textContent, /보고서/);
   assert.equal([...timers.values()].filter((timer) => timer.ms === 5000).length, 0);
 
   // The list can already contain a terminal uncertainty when the card mounts.
   e.render(null, e.root);
-  await tick();
   let terminalReads = 0;
   const terminal = setup(t, async (url) => {
-    if (url === base) return { work: [{ ...row, provider: 'codex', stage: 'finished', outcome: 'outcome_unknown' }] };
+    if (url === base) return { work: [
+      { ...row, provider: 'codex', stage: 'finished', outcome: 'outcome_unknown' },
+      { ...row, id: 'other', stage: 'delivered' },
+    ] };
+    if (url.endsWith('/other')) return { work: { ...row, id: 'other', stage: 'finished', summary: '다른 작업 결과' } };
     terminalReads++;
     return { work: { ...row, stage: 'finished', outcome: 'outcome_unknown' } };
   });
   terminal.cards();
-  await tick();
+  // The sibling's result shows that the cards' mount effects have run.
+  await waitFor(() => terminal.root.textContent.includes('다른 작업 결과'), 'the sibling card poll result');
   assert.equal(terminalReads, 0);
   assert.match(terminal.root.textContent, /결과 불명/);
   assert.doesNotMatch(terminal.root.textContent, /기기에서 상태를 확인하지 못했습니다/);
@@ -646,14 +671,13 @@ test('review 5 a late Claude receipt replaces the unknown result and stops polli
   });
   const timers = scheduledTimers(e);
   e.cards();
-  await tick();
+  const [id, pending] = await waitForCardPoll(timers);
   assert.equal(reads, 1);
   assert.match(e.root.textContent, /결과 불명/);
-  const [id, pending] = [...timers.entries()].find(([, timer]) => timer.ms === 5000) || [];
-  assert.ok(pending);
+  assert.equal(pending.ms, 5000);
   timers.delete(id);
   await pending.callback();
-  await tick();
+  await waitFor(() => e.root.textContent.includes('늦게 도착한 결과'), 'the late Claude receipt to render');
   assert.equal(reads, 2);
   assert.match(e.root.textContent, /늦게 도착한 결과/);
   assert.doesNotMatch(e.root.textContent, /결과 불명/);
@@ -668,10 +692,9 @@ test('round 4.6 late-result polling uses server age with a skewed browser clock'
   e.window.performance.now = () => now;
   const timers = scheduledTimers(e);
   e.cards();
-  await tick();
   for (const ms of [5000, 10000, 20000, 40000, 60000, 60000]) {
-    const [id, pending] = [...timers.entries()].find(([, timer]) => timer.ms !== 8000) || [];
-    assert.equal(pending?.ms, ms);
+    const [id, pending] = await waitForCardPoll(timers);
+    assert.equal(pending.ms, ms);
     timers.delete(id);
     now += ms;
     await pending.callback();
@@ -686,13 +709,13 @@ test('F6 repeated card errors back off up to 60 seconds', async (t) => {
   });
   const timers = scheduledTimers(e);
   e.cards();
-  await tick();
   for (const ms of [5000, 10000, 20000, 40000, 60000, 60000]) {
-    const [id, pending] = [...timers.entries()].find(([, pending]) => pending.ms !== 8000) || [];
-    assert.equal(pending?.ms, ms);
+    const [id, pending] = await waitForCardPoll(timers);
+    assert.equal(pending.ms, ms);
     timers.delete(id);
     await pending.callback();
   }
+  await waitForCardPoll(timers);
 });
 
 test('F6 earlier history pauses live updates and the latest button resumes at the head', async (t) => {
@@ -703,15 +726,15 @@ test('F6 earlier history pauses live updates and the latest button resumes at th
   });
   const timers = scheduledTimers(e);
   e.detail();
-  await tick();
+  await waitFor(() => timers.size > 0 && e.button('이전 기록'), 'the initial conversation poll and history button');
   assert.equal(timers.size, 1);
   e.button('이전 기록').click();
-  await tick();
+  await waitFor(() => reads.length >= 2, 'the earlier conversation request');
   assert.equal(reads.at(-1), base + '/work/conversation?before=21');
   assert.equal(timers.size, 0);
   assert.match(e.root.textContent, /실시간.*일시 중지/);
   e.button('최신으로').click();
-  await tick();
+  await waitFor(() => timers.size > 0, 'the resumed conversation poll');
   assert.equal(reads.at(-1), base + '/work/conversation');
   assert.equal(timers.size, 1);
 });
