@@ -26,6 +26,18 @@ function providerFor(session, choice) {
   return choice ?? inferred;
 }
 const terminal = new Set(['finished', 'failed']);
+const targetChanges = new Set([
+  'target_changed', 'project_binding_changed', 'project_unavailable', 'invalid_cwd',
+  'incarnation_mismatch', 'session_inactive', 'not_controllable',
+]);
+const isTargetChange = (err) => targetChanges.has(err.code || err.message);
+const approvalScope = (row) => [row.id, row.project_id, row.node_id, row.binding, row.provider];
+const approvalVersion = (row, settingsHash = null) => hash([
+  ...approvalScope(row),
+  settingsHash === null ? ['session', row.session_id, row.incarnation_id] : ['new session', settingsHash],
+  row.instruction,
+]);
+const followupTarget = (row) => hash([...approvalScope(row), row.session_id, row.incarnation_id]);
 function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.now, codexLaunch, codexIdentityProbe,
   inflight = createInflight(), deployControl }) {
   if (
@@ -69,6 +81,25 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     n.ssh_host, n.ssh_user, n.ssh_port, n.exposed_roots, n.node_prefix, n.cordoned, n.reachable, n.last_heartbeat_at, n.can_execute, n.files_only
     FROM projects p JOIN nodes n ON n.id=coalesce(p.node_id,'local') WHERE p.directory IS NOT NULL ORDER BY p.name,p.id`);
   const get = (id) => db.prepare('SELECT * FROM manager_work WHERE id=?').get(id);
+  const approvals = db.prepare('SELECT * FROM manager_work_approvals WHERE work_id=?');
+  const saveApproval = db.prepare(`INSERT INTO manager_work_approvals
+    (work_id,version_hash,actor,approved_at,settings_hash,session_id,incarnation_id) VALUES(?,?,?,?,?,?,?)`);
+  function matchesApproval(row, record) {
+    return record.session_id === row.session_id && record.incarnation_id === row.incarnation_id &&
+      record.version_hash === approvalVersion(row, record.settings_hash);
+  }
+  function review(row) {
+    const record = approvals.get(row.id);
+    return {
+      original_request: row.original_request,
+      assistant_authored: !row.turn_id.startsWith('direct-'),
+      approval: record
+        ? (matchesApproval(row, record) ? record.version_hash : null)
+        : (row.session_id && row.incarnation_id ? approvalVersion(row) : null),
+      approval_recorded: !!record,
+      followup_target: row.session_id ? followupTarget(row) : null,
+    };
+  }
   const list = (thread) =>
     db
       .prepare('SELECT * FROM manager_work WHERE thread_id=? ORDER BY created_at DESC,rowid DESC LIMIT 100')
@@ -195,7 +226,8 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     const id = randomUUID();
     db.prepare(
       `INSERT INTO manager_work (id,thread_id,turn_id,project_id,node_id,binding,directory,project_name,node_name,
-      target,session_id,incarnation_id,instruction,created_at,provider) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      target,session_id,incarnation_id,instruction,created_at,provider,original_request)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
     ).run(
       id,
       handle.thread_id,
@@ -211,7 +243,8 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       spec.incarnation || null,
       spec.instruction,
       clock(),
-      endpoint.provider
+      endpoint.provider,
+      handle.request_text ?? null
     );
     return get(id);
   }
@@ -245,6 +278,21 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     if (!changed.changes) throw error('work_changed');
     return get(row.id);
   };
+  // The new session identity comes from the receipt for the approved start key.
+  const saveStartedTarget = db.transaction((row, receipt) => {
+    const current = get(row.id);
+    const record = approvals.get(row.id);
+    if (!current || current.stage !== 'starting') throw error('work_changed');
+    if (record && (record.settings_hash === null || !matchesApproval(current, record)))
+      throw error('approval_stale');
+    db.prepare("UPDATE manager_work SET stage='ready', session_id=?, incarnation_id=? WHERE id=?")
+      .run(receipt.session, receipt.incarnation, row.id);
+    if (record) {
+      db.prepare('UPDATE manager_work_approvals SET session_id=?,incarnation_id=? WHERE work_id=?')
+        .run(receipt.session, receipt.incarnation, row.id);
+    }
+    return get(row.id);
+  });
   function absorb(row, phase, receipt) {
     if (!receipt) return row;
     if (receipt.deleted) return update(row, 'failed', 'deleted');
@@ -258,13 +306,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       return update(row, 'failed', receipt.reason || receipt.state);
     if (phase === 'start') {
       if (receipt.state === 'done' && receipt.session && receipt.incarnation) {
-        const change = db
-          .prepare(
-            "UPDATE manager_work SET stage='ready', session_id=?, incarnation_id=? WHERE id=? AND stage='starting'"
-          )
-          .run(receipt.session, receipt.incarnation, row.id);
-        if (!change.changes) throw error('work_changed');
-        return get(row.id);
+        return saveStartedTarget(row, receipt);
       }
       return row;
     }
@@ -338,90 +380,123 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
   async function preview(thread, id) {
     const row = rowFor(thread, id);
     active(thread);
-    if (row.session_id || !['proposed', 'starting'].includes(row.stage)) throw error('invalid_stage');
+    if (row.session_id || row.stage !== 'proposed') throw error('invalid_stage');
     const endpoint = await bound(row);
     const settings = await endpoint.call({ op: 'preview' });
     return {
       settings,
-      confirmation: settings.ok ? hash([id, endpoint.binding, settings]) : null,
+      confirmation: settings.ok ? approvalVersion(row, hash(settings)) : null,
+      work: row,
     };
   }
-  async function execute(thread, id, confirmation, checkTurn = () => {}) {
+  async function execute(thread, id, approval, actor) {
     return locked(id, async () => {
       let row = rowFor(thread, id);
       active(thread);
-      if (terminal.has(row.stage) || row.stage === 'delivered') return { work: row };
-      const endpoint = await bound(row);
-      if (endpoint.p.cordoned) throw error('node_cordoned');
+      if (typeof approval !== 'string' || !/^[a-f0-9]{64}$/.test(approval) || !actor)
+        throw error('approval_stale');
+      function verifyRecord(record, current) {
+        if (record.actor !== actor || record.version_hash !== approval || !matchesApproval(current, record))
+          throw error('approval_stale');
+      }
+
+      const recorded = approvals.get(id);
+      if (recorded) verifyRecord(recorded, row);
+      else if (row.session_id && approval !== approvalVersion(row)) throw error('approval_stale');
+      if (terminal.has(row.stage) || row.stage === 'delivered') {
+        if (!recorded || row.outcome === 'approval_stale') throw error('approval_stale');
+        return { work: row };
+      }
+      const endpoint = await bound(row).catch((err) => {
+        if (isTargetChange(err)) throw error('approval_stale');
+        throw err;
+      });
       function checkAdmission() {
         active(thread);
-        checkTurn();
         const p = catalog.all().find((item) => item.id === row.project_id);
-        if (!p || !allowed(p, row.provider) || projectBinding(p, endpoint.directory) !== row.binding)
-          throw error('project_binding_changed');
+        if (!p || !allowed(p, row.provider) || p.node !== row.node_id ||
+            projectBinding(p, endpoint.directory) !== row.binding) throw error('approval_stale');
         if (p.cordoned) throw error('node_cordoned');
         if (p.node !== 'local' && p.last_heartbeat_at && !p.reachable) throw error('node_offline');
       }
       checkAdmission();
-      async function submit(command, stage) {
+
+      const queue = db.transaction((phase, stage, settingsHash) => {
+        const current = rowFor(thread, id);
+        const record = approvals.get(id);
+        if (record) verifyRecord(record, current);
+        else {
+          if (approval !== approvalVersion(current, settingsHash) ||
+              (settingsHash !== null && current.session_id)) throw error('approval_stale');
+          saveApproval.run(id, approval, actor, clock(), settingsHash, current.session_id, current.incarnation_id);
+        }
+        if (approvalVersion(row) !== approvalVersion(current) || row.stage !== current.stage ||
+            row.outcome !== current.outcome) throw error('work_changed');
+        const key = requestKey(current, phase, true);
+        return { key, queued: update(current, stage) };
+      });
+      async function submit(phase, command, stage, settingsHash = null) {
+        checkAdmission();
         const previous = row;
-        row = update(row, stage);
+        const { key, queued } = queue(phase, stage, settingsHash);
+        row = queued;
         try {
-          return await endpoint.call(command);
+          return await endpoint.call({ ...command, key });
         } catch (err) {
+          if (isTargetChange(err)) return { acceptance: 'rejected', code: 'approval_stale' };
           if (err.code === 'invalid_operation') {
-            // The peer explicitly refused the operation, so preserve the previous stage and request key.
+            // The peer declined the operation. Preserve the phase and original key for retry.
             row = update(row, previous.stage, previous.outcome, previous.summary);
             throw err;
           }
-          if (
-            ['target_changed', 'invalid_cwd', 'project_binding_changed', 'invalid_request_key'].includes(
-              err.code
-            )
-          )
-            return { acceptance: 'rejected', code: err.code };
+          if (err.code === 'invalid_request_key') return { acceptance: 'rejected', code: err.code };
           // Reply loss and failure before acceptance look alike. Preserve the key for retry.
           return { acceptance: 'acceptance_unknown' };
         }
       }
+      function absorbSubmission(phase, result) {
+        if (result.code === 'approval_stale' || targetChanges.has(result.code) ||
+            targetChanges.has(result.result?.reason)) {
+          row = update(row, 'failed', 'approval_stale');
+          throw error('approval_stale');
+        }
+        return result.acceptance === 'rejected'
+          ? update(row, 'failed', result.code)
+          : absorb(row, phase, result.result);
+      }
       async function sendPrompt() {
-        checkAdmission();
-        const key = requestKey(row, 'prompt', true);
-        const result = await submit({
+        const result = await submit('prompt', {
           op: 'prompt',
-          key,
           session: row.session_id,
           incarnation: row.incarnation_id,
           instruction: row.instruction,
         }, 'sending');
-        return result.acceptance === 'rejected'
-          ? update(row, 'failed', result.code)
-          : absorb(row, 'prompt', result.result);
+        return absorbSubmission('prompt', result);
       }
       const phase = row.session_id ? 'prompt' : 'start';
       if (['starting', 'sending'].includes(row.stage)) {
+        if (!recorded) throw error('approval_stale');
         const key = requestKey(row, phase);
         const existing = await endpoint.call({ op: 'lookup', key });
         if (existing) {
-          row = absorb(row, phase, existing);
+          verifyRecord(recorded, rowFor(thread, id));
+          row = absorbSubmission(phase, { result: existing });
           return { work: row.stage === 'ready' ? await sendPrompt() : row };
         }
       }
-      if (phase === 'start') {
-        const settings = await endpoint.call({ op: 'preview' });
-        if (!settings.ok || hash([id, endpoint.binding, settings]) !== confirmation)
-          throw error('settings_confirmation_required');
-      }
       if (phase === 'prompt') return { work: await sendPrompt() };
-      checkAdmission();
-      const key = requestKey(row, 'start', true);
-      const result = await submit({ op: 'start', key }, 'starting');
-      if (result.acceptance === 'rejected') return { work: update(row, 'failed', result.code) };
-      row = absorb(row, 'start', result.result);
+      const settings = await endpoint.call({ op: 'preview' });
+      const settingsHash = hash(settings);
+      if (!settings.ok || approval !== approvalVersion(row, settingsHash))
+        throw error('approval_stale');
+      const result = await submit('start', { op: 'start' }, 'starting', settingsHash);
+      row = absorbSubmission('start', result);
       const deadline = Date.now() + initializationDeadlineMs;
       while (result.acceptance === 'accepted' && row.stage === 'starting' && Date.now() < deadline) {
         await delay(endpoint.p.node === 'local' ? 500 : 1500);
-        row = absorb(row, 'start', await endpoint.call({ op: 'lookup', key }));
+        row = absorbSubmission('start', {
+          result: await endpoint.call({ op: 'lookup', key: requestKey(row, 'start') }),
+        });
       }
       return { work: row.stage === 'ready' ? await sendPrompt() : row };
     });
@@ -570,19 +645,26 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
   }
   const eventText = (thread, id, seq) => readEvent(rowFor(thread, id), seq);
   const directEventText = async (project, scope, seq) => readEvent(await directTarget(project, scope, false), seq);
-  async function followup(thread, id, body) {
-    return sendFollowup(thread, rowFor(thread, id), body);
+  async function followup(thread, id, body, actor) {
+    const parent = rowFor(thread, id);
+    if (body.target !== followupTarget(parent)) throw error('approval_stale');
+    return sendFollowup(thread, parent, body, actor);
   }
-  async function directFollowup(thread, project, scope, body) {
+  async function directFollowup(thread, project, scope, body, actor) {
     active(thread);
     const previous = typeof body?.request_id === 'string' && db.prepare(
       'SELECT project_id,session_id,incarnation_id FROM manager_work WHERE thread_id=? AND turn_id=?'
     ).get(thread, 'direct-' + body.request_id);
     const replay = previous && previous.project_id === project &&
       previous.session_id === scope.session && previous.incarnation_id === scope.incarnation;
-    return sendFollowup(thread, await directTarget(project, scope, !replay), body);
+    try {
+      return await sendFollowup(thread, await directTarget(project, scope, !replay), body, actor);
+    } catch (err) {
+      if (isTargetChange(err)) throw error('approval_stale');
+      throw err;
+    }
   }
-  async function sendFollowup(thread, parent, { instruction, request_id }) {
+  async function sendFollowup(thread, parent, { instruction, request_id }, actor) {
     if (
       !parent.session_id ||
       typeof instruction !== 'string' ||
@@ -592,14 +674,18 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       !/^[a-zA-Z0-9_-]{12,100}$/.test(request_id)
     )
       throw error('invalid_request', 400);
-    const endpoint = await bound(parent);
+    const endpoint = await bound(parent).catch((err) => {
+      if (isTargetChange(err)) throw error('approval_stale');
+      throw err;
+    });
     const row = proposal({ thread_id: thread, turn_id: 'direct-' + request_id }, endpoint, {
       project: parent.project_id,
       session: parent.session_id,
       incarnation: parent.incarnation_id,
       instruction,
     });
-    return execute(thread, row.id);
+    // Sending a human-authored follow-up approves the submitted text and the selected target.
+    return execute(thread, row.id, approvalVersion(row), actor);
   }
   const trackWork = (fn, turnArg) => (...args) => {
     return inflight.run('work', () => {
@@ -618,7 +704,8 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     propose: trackWork(propose, 2),
     list,
     inspect: trackWork(inspect, 2),
-    execute: trackWork(execute, 3),
+    execute: trackWork(execute),
+    review,
     preview: trackWork(preview),
     answer: trackWork(answer),
     conversation: trackWork(conversation),

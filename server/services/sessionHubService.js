@@ -147,7 +147,9 @@ function createSessionHubService(options = {}) {
     if (!turn || turn.generation !== generation || turn.user.thread_id !== boundThread) {
       throw fail('turn_not_active');
     }
-    return Object.freeze({ generation, thread_id: boundThread, turn_id: turn.user.turn_id, token });
+    return Object.freeze({
+      generation, thread_id: boundThread, turn_id: turn.user.turn_id, request_text: turn.user.content, token,
+    });
   }
   function currentScope(handle) {
     if (!handle || typeof handle !== 'object' || !token || state !== 'running' || !turn
