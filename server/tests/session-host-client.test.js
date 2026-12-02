@@ -3,7 +3,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { Duplex } = require('node:stream');
 const net = require('node:net');
-const fs = require('node:fs/promises');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { createClient } = require('../sessionHost/launcher');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 function clientHarness(t, reply, lookupResult = { state: 'completed', outcome: 'completed' }, events = []) {
@@ -11,7 +13,9 @@ function clientHarness(t, reply, lookupResult = { state: 'completed', outcome: '
   let boot = 'boot-1';
   let stream;
   const lookups = [];
-  t.mock.method(fs, 'readFile', async () => 'secret');
+  const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-client-'));
+  t.after(() => fs.rmSync(runtimeDir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(runtimeDir, 'capability'), 'secret', { mode: 0o600 });
   t.mock.method(net, 'createConnection', () => {
     stream = new Duplex({ read() {}, write(chunk, encoding, done) {
       const message = JSON.parse(chunk.toString());
@@ -31,7 +35,7 @@ function clientHarness(t, reply, lookupResult = { state: 'completed', outcome: '
     queueMicrotask(() => stream.emit('connect'));
     return stream;
   });
-  const client = createClient({ runtimeDir: '/unused', timeoutMs: 100 });
+  const client = createClient({ runtimeDir, timeoutMs: 100 });
   t.after(() => client.close());
   return { client, lookups, async reboot() { stream.destroy(); await flush(); boot = `boot-${++bootNumber}`; } };
 }

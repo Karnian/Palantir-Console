@@ -2,6 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { createOwnedSessionService } = require('../services/ownedSessionService');
 const { startHost } = require('../sessionHost/hostProcess');
@@ -125,10 +126,11 @@ test('R1 early socket loss stays a failure even when the next GET arrives after 
 test('R1 real launcher client reports a greeted socket loss at disconnect time', async t => {
   const { Duplex } = require('node:stream');
   const net = require('node:net');
-  const promises = require('node:fs/promises');
   const { createClient } = require('../sessionHost/launcher');
   let socket, disconnects = 0;
-  t.mock.method(promises, 'readFile', async () => 'capability');
+  const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-restart-'));
+  t.after(() => fs.rmSync(runtimeDir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(runtimeDir, 'capability'), 'capability', { mode: 0o600 });
   t.mock.method(net, 'createConnection', () => {
     socket = new Duplex({ read() {}, write(chunk, encoding, done) {
       const message = JSON.parse(chunk.toString());
@@ -138,7 +140,7 @@ test('R1 real launcher client reports a greeted socket loss at disconnect time',
     queueMicrotask(() => socket.emit('connect'));
     return socket;
   });
-  const client = createClient({ runtimeDir: '/unused', onDisconnect: () => { disconnects++; } });
+  const client = createClient({ runtimeDir, onDisconnect: () => { disconnects++; } });
   t.after(() => client.close());
   await client.connect(); assert.equal(disconnects, 0);
   const closed = new Promise(resolve => socket.once('close', resolve)); socket.destroy(); await closed;

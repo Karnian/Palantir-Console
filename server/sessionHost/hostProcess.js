@@ -8,7 +8,8 @@ const { inspectHostRuntime } = require('./launcher');
 const { createHostCore } = require('./core');
 const { createProtocol } = require('./protocol');
 
-async function startHost({ runtimeDir, adapter, identityProbe, clock = Date.now, idleMs = 60000, faults, log = code => process.stderr.write(code + '\n') }) {
+async function startHost({ runtimeDir, adapter, identityProbe, clock = Date.now, idleMs = 60000, noIdleExit = false,
+  faults, log = code => process.stderr.write(code + '\n') }) {
   if (process.env.PALANTIR_LEGACY_CLAUDE_CREDENTIAL_ACCESS === '1') {
     throw Object.assign(new Error('legacy_credential_mode'), { code: 'legacy_credential_mode' });
   }
@@ -77,6 +78,7 @@ async function startHost({ runtimeDir, adapter, identityProbe, clock = Date.now,
   async function checkIdle() {
     if (stopped || draining || fatal) return;
     core.tick();
+    if (noIdleExit) return;
     const status = core.activity();
     const pending = [...connections.values()].some(protocol => protocol.pendingCount);
     if (status.activeSessions || status.pendingCommands || pending) { idleSince = null; return; }
