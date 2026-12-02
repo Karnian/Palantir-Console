@@ -256,7 +256,7 @@ function createManagerWorkRouter({ work, hub, postBodyGate }) {
   );
   router.post(
     '/threads/:thread/:id/answer',
-    handle((req) => work.answer(req.params.thread, req.params.id, req.body || {}))
+    handle((req) => work.answer(req.params.thread, req.params.id, req.body || {}, cookieActor))
   );
   router.use((req, res) => res.status(404).json({ error: 'not_found' }));
   router.use((err, req, res, next) => {

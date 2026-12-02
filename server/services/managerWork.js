@@ -3,6 +3,7 @@ const { createInflight } = require('./inflight');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { createHash, randomUUID } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { managerHostCall, error, EVENT_LIMIT } = require('./managerWorkHost');
 const { validateCwd } = require('./ownedSessionService');
 const { redactSecrets } = require('./memorySanitize');
@@ -510,8 +511,31 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       return { work: row.stage === 'ready' ? await sendPrompt() : row };
     });
   }
-  async function answer(thread, id, { question, answer, behavior }) {
+  const readDecision = db.prepare('SELECT * FROM manager_work_decisions WHERE request_key=?');
+  const saveDecision = db.prepare(`INSERT INTO manager_work_decisions
+    (request_key,work_id,session_id,incarnation_id,tool_request_id,decision_json,actor,decided_at)
+    VALUES(?,?,?,?,?,?,?,?)`);
+  const recordDecision = db.transaction((row, question, decision, actor) => {
+    const current = rowFor(row.thread_id, row.id);
+    if (current.stage !== 'delivered' || followupTarget(row) !== followupTarget(current))
+      throw error('question_changed');
+    const promptKey = requestKey(row, 'prompt');
+    const key = requestKey(row, ['answer', question], true);
+    const previous = readDecision.get(key);
+    if (previous) {
+      if (previous.work_id !== row.id || previous.session_id !== row.session_id ||
+          previous.incarnation_id !== row.incarnation_id || previous.tool_request_id !== question ||
+          previous.actor !== actor || !isDeepStrictEqual(JSON.parse(previous.decision_json), decision))
+        throw error('fingerprint_conflict');
+    } else {
+      saveDecision.run(key, row.id, row.session_id, row.incarnation_id, question, JSON.stringify(decision), actor, clock());
+    }
+    return { key, promptKey };
+  });
+
+  async function answer(thread, id, { question, answer, behavior }, actor) {
     return locked(id, async () => {
+      if (!actor) throw error('forbidden', 403);
       const row = rowFor(thread, id);
       active(thread);
       if (
@@ -522,19 +546,20 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
           (!answer || typeof answer !== 'object' || Array.isArray(answer)))
       )
         throw error('invalid_answer', 400);
+      if (behavior !== undefined && !['allow', 'deny'].includes(behavior)) throw error('invalid_decision', 400);
       if (row.stage !== 'delivered') throw error('invalid_stage');
+      const decision = behavior === undefined ? { answer } : { behavior };
       const endpoint = await bound(row);
-      const key = requestKey(row, ['answer', question], true);
       active(thread);
+      const { key, promptKey } = recordDecision(row, question, decision, actor);
       const result = await endpoint.call({
         op: 'answer',
         session: row.session_id,
         incarnation: row.incarnation_id,
         key,
-        promptKey: requestKey(row, 'prompt'),
+        promptKey,
         question,
-        answer,
-        behavior,
+        ...decision,
       });
       if (result.acceptance === 'rejected' || result.result?.state === 'rejected')
         throw error(result.code || result.result.reason || 'answer_rejected');

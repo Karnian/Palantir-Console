@@ -207,9 +207,9 @@ test('session question and followup require original target and idempotent user 
   const { questions } = await work.inspect('thread', row.id);
   assert.equal(questions[0].id, 'question-1');
   const answer = { question: 'question-1', answer: { '언어?': '한국어' } };
-  await work.answer('thread', row.id, answer);
-  await work.answer('thread', row.id, answer);
-  await assert.rejects(work.answer('thread', row.id, { ...answer, answer: { '언어?': 'English' } }), {
+  await work.answer('thread', row.id, answer, cookieActor);
+  await work.answer('thread', row.id, answer, cookieActor);
+  await assert.rejects(work.answer('thread', row.id, { ...answer, answer: { '언어?': 'English' } }, cookieActor), {
     code: 'fingerprint_conflict',
   });
   assert.equal(local.f.adapter.log.decisions.length, 1);
@@ -1243,4 +1243,59 @@ test('legacy retries require fresh approval before first delivery and only recon
   assert.equal(replay.body.work.stage, 'delivered');
   assert.equal(approvalRecord.get(acknowledged.id), undefined);
   assert.equal(submissions.length, 3);
+});
+
+test('work card allow, deny and question answers are recorded before host submission and retain their identity on replay', async t => {
+  const { work, db, local, start } = setup(t);
+  const row = await start('p1');
+  const seen = [];
+  const submit = local.service.submit;
+  local.service.submit = command => {
+    if (['tool_decision', 'question_answer'].includes(command.kind)) {
+      const record = db.prepare('SELECT * FROM manager_work_decisions WHERE request_key=?').get(command.request_key);
+      seen.push({ command, record });
+    }
+    return submit(command);
+  };
+  const api = workApi(work);
+  const endpoint = workBase + '/threads/thread/' + row.id + '/answer';
+  const send = body => human(api.post(endpoint)).send({ ...body, actor: 'claimed_actor' });
+  const decisions = [
+    { question: 'question', answer: { '언어?': '한국어', '형식?': '문서' }, tool: 'AskUserQuestion',
+      input: { questions: [
+        { question: '언어?', options: [{ label: '한국어' }] },
+        { question: '형식?', options: [{ label: '문서' }] },
+      ] } },
+    { question: 'allow', behavior: 'allow', tool: 'Bash', input: {} },
+    { question: 'deny', behavior: 'deny', tool: 'Bash', input: {} },
+  ];
+  for (const { question, tool, input, ...decision } of decisions) {
+    local.f.adapter.toolRequest(row.incarnation_id, question, tool, input);
+    await local.f.settle();
+    const body = { question, ...decision };
+    assert.equal((await api.post(endpoint).set('Authorization', 'Bearer ' + TOKEN).send(body)).status, 403);
+    assert.equal((await send(body)).status, 200);
+    const first = seen.at(-1);
+    assert.ok(first?.record);
+    assert.equal(first.record.work_id, row.id);
+    assert.equal(first.record.session_id, row.session_id);
+    assert.equal(first.record.incarnation_id, row.incarnation_id);
+    assert.equal(first.record.tool_request_id, question);
+    assert.equal(first.record.actor, cookieActor);
+    assert.equal(first.record.decided_at, local.f.time);
+    assert.deepEqual(JSON.parse(first.record.decision_json), decision);
+    assert.deepEqual(first.command.body, decision);
+
+    local.f.advance(1000);
+    const replay = decision.answer ? { question, answer: { '형식?': '문서', '언어?': '한국어' } } : body;
+    assert.equal((await send(replay)).status, 200);
+    assert.deepEqual(seen.at(-1).record, first.record);
+  }
+  const sent = seen.length;
+  const conflict = await send({ question: 'allow', behavior: 'deny' });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.body.error, 'fingerprint_conflict');
+  assert.equal(seen.length, sent);
+  assert.equal(local.f.adapter.log.decisions.length, decisions.length);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM manager_work_decisions').get().n, decisions.length);
 });

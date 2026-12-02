@@ -21,3 +21,14 @@ CREATE TABLE manager_work_approvals (
   CHECK ((session_id IS NULL) = (incarnation_id IS NULL)),
   CHECK (session_id IS NOT NULL OR settings_hash IS NOT NULL)
 );
+
+CREATE TABLE manager_work_decisions (
+  request_key TEXT PRIMARY KEY REFERENCES manager_work_requests(request_key) ON DELETE CASCADE,
+  work_id TEXT NOT NULL REFERENCES manager_work(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL,
+  incarnation_id TEXT NOT NULL,
+  tool_request_id TEXT NOT NULL,
+  decision_json TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  decided_at INTEGER NOT NULL
+);
