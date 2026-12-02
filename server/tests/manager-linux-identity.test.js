@@ -204,3 +204,29 @@ test('Linux probes fail closed when an unreadable PID is reparented during the s
   fs.writeFileSync(stat, before);
   assert.deepEqual(probe.listMarkedDescendants(id), failed);
 });
+
+for (const code of ['EACCES', 'EPERM']) {
+  test(`Linux hidepid tolerates ${code} on stat only for another UID`, (t) => {
+    const { id, startTime, add, probe } = fixture(t);
+    const child = process.pid + 1;
+    add(child, process.pid);
+    const hidden = add(child + 1, 1, randomUUID());
+    const stat = fs.statSync;
+    const uid = stat(hidden).uid;
+    let hiddenUid = uid + 1;
+    t.mock.method(fs, 'statSync', (file, ...args) => {
+      if (file === hidden) return { uid: hiddenUid };
+      return stat(file, ...args);
+    });
+    failRead(t, 'readFileSync', path.join(hidden, 'stat'), code);
+    const diagnostics = { skippedUnreadable: 0 };
+    assert.deepEqual(probe.findMarked(id), {
+      status: 'ok', pids: [{ pid: child, startedAt: startTime }], diagnostics,
+    });
+    assert.deepEqual(probe.listMarkedDescendants(id), { status: 'ok', pids: [], diagnostics });
+
+    hiddenUid = uid;
+    assert.deepEqual(probe.findMarked(id), { status: 'query_failed', diagnostics });
+    assert.deepEqual(probe.listMarkedDescendants(id), { status: 'query_failed', diagnostics });
+  });
+}

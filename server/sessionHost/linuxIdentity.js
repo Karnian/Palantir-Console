@@ -76,7 +76,14 @@ function createLinuxIdentityProbe({
     const processes = new Map();
     for (const name of entries) {
       try {
-        const entry = readStat(Number(name));
+        let entry;
+        try {
+          entry = readStat(Number(name));
+        } catch (err) {
+          // With hidepid=1, directory ownership can still be read when stat is hidden.
+          if (denied(err) && fs.statSync(proc + '/' + name).uid !== uid) continue;
+          throw err;
+        }
         processes.set(entry.pid, entry);
       } catch (err) {
         if (!absent(err)) throw err;
