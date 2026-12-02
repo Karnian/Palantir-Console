@@ -252,21 +252,22 @@ async function ensureHost({ runtimeDir, entry = path.join(__dirname, 'main.js'),
   }
   runtimeDir = inspectHostRuntime(runtimeDir).runtimeDir;
   const deadline = Date.now() + timeoutMs;
+  async function probe(budgetMs) {
+    const client = createClient({ runtimeDir, timeoutMs: budgetMs });
+    try { return await client.connect(); } catch { client.close(); return null; }
+  }
   let launched = false;
   while (Date.now() < deadline) {
-    const client = createClient({ runtimeDir, timeoutMs: Math.max(1, Math.min(250, deadline - Date.now())) });
-    try { await client.connect(); return client; } catch { client.close(); }
+    const client = await probe(Math.max(1, Math.min(250, deadline - Date.now())));
+    if (client) return client;
     if (!launched) {
       if (unit !== undefined) {
         const timeout = deadline - Date.now();
         if (timeout <= 0) break;
         try {
           guard({ command: 'systemctl', source: 'session-host:systemd' });
-          await new Promise((resolve, reject) => {
-            run('systemctl', ['--user', 'start', unit], { shell: false, timeout, killSignal: 'SIGKILL' },
-              error => error ? reject(error) : resolve());
-          });
-        } catch { throw new Error('host_start_timeout'); }
+          run('systemctl', ['--user', 'start', unit], { shell: false, timeout, killSignal: 'SIGKILL' }, () => {});
+        } catch { /* The handshake decides whether the host is available. */ }
       } else {
         const child = launch(process.execPath, [entry, '--runtime-dir', runtimeDir],
           { detached: true, stdio: 'ignore', env: hostEnvironment() });
@@ -275,7 +276,13 @@ async function ensureHost({ runtimeDir, entry = path.join(__dirname, 'main.js'),
       }
       launched = true;
     }
-    await new Promise(resolve => setTimeout(resolve, 15));
+    const pause = Math.min(15, deadline - Date.now());
+    if (pause > 0) await new Promise(resolve => setTimeout(resolve, pause));
+  }
+  if (unit !== undefined && timeoutMs > 0) {
+    // Check once at the polling deadline, with a small budget for filesystem and socket I/O.
+    const client = await probe(Math.min(25, timeoutMs));
+    if (client) return client;
   }
   throw new Error('host_start_timeout');
 }

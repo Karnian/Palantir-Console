@@ -174,6 +174,53 @@ test('systemctl failures and a missing handshake use the existing start timeout'
   assert.equal(calls, 2);
 });
 
+test('a successful handshake wins while systemctl is still running', { timeout: 2000 }, async t => {
+  const runtimeDir = runtime(t);
+  setEnv(t, 'PALANTIR_SESSION_HOST_UNIT', 'palantir-session-host.service');
+  let starting;
+  let finish;
+  let timer;
+  t.after(async () => { clearTimeout(timer); await (await starting)?.stop(); });
+  const client = await ensureHost({ runtimeDir, timeoutMs: 1000, assertSpawnAllowed() {},
+    execFile(_command, _argv, _options, done) {
+      starting = fakeHost({ runtimeDir, noIdleExit: true });
+      finish = done;
+      timer = setTimeout(() => { finish = undefined; done(new Error('late systemctl failure')); }, 500);
+    },
+    spawn: () => assert.fail('unit mode spawned a host'),
+  });
+  t.after(() => client.close());
+  assert.equal(typeof finish, 'function');
+  assert.equal(client.hostBootId, (await starting).hostBootId);
+  clearTimeout(timer);
+  finish(new Error('late systemctl failure'));
+  assert.deepEqual((await client.list()).sessions, []);
+});
+
+test('unit mode probes once more when its polling deadline expires', async t => {
+  const runtimeDir = runtime(t);
+  const host = await fakeHost({ runtimeDir, noIdleExit: true });
+  t.after(() => host.stop());
+  setEnv(t, 'PALANTIR_SESSION_HOST_UNIT', 'palantir-session-host.service');
+  let now = Date.now();
+  const timeoutMs = 100;
+  let started = false;
+  t.mock.method(Date, 'now', () => now);
+  const lstat = fs.promises.lstat;
+  const capability = path.join(runtimeDir, 'capability');
+  t.mock.method(fs.promises, 'lstat', async (file, ...args) => {
+    if (file === capability && !started) throw Object.assign(new Error('not ready'), { code: 'ENOENT' });
+    return lstat(file, ...args);
+  });
+
+  const client = await ensureHost({ runtimeDir, timeoutMs, assertSpawnAllowed() {},
+    execFile(_command, _argv, _options, done) { started = true; now += timeoutMs; done(null); },
+    spawn: () => assert.fail('unit mode spawned a host'),
+  });
+  t.after(() => client.close());
+  assert.equal(client.hostBootId, host.hostBootId);
+});
+
 test('invalid unit names fail before either process runner is called', async t => {
   const runtimeDir = runtime(t);
   const name = 'PALANTIR_SESSION_HOST_UNIT';
