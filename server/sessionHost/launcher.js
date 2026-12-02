@@ -1,15 +1,41 @@
 'use strict';
 const fs = require('node:fs/promises');
+const { constants } = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
 const { spawn, execFile } = require('node:child_process');
 const { isClaudeOAuthTokenValue } = require('../services/authResolver');
 const { assertSpawnAllowed } = require('../utils/spawnGuard');
 const { PROTOCOL_GENERATION: EXPECTED_PROTOCOL_GENERATION } = require('./protocol');
+const MAX_CAPABILITY_BYTES = 1024;
 function hostEnvironment(source = process.env) {
   return Object.fromEntries(Object.entries(source).filter(([key, value]) =>
     !key.startsWith('PALANTIR_') && key !== 'CLAUDE_CODE_OAUTH_TOKEN' &&
     !(key === 'ANTHROPIC_API_KEY' && isClaudeOAuthTokenValue(value))));
+}
+function checkCapabilityFile(stat) {
+  if (!stat.isFile() || stat.size > MAX_CAPABILITY_BYTES) {
+    throw Object.assign(new Error('invalid_host_storage'), { code: 'invalid_host_storage' });
+  }
+}
+async function readCapability(runtimeDir, signal) {
+  const file = path.join(runtimeDir, 'capability');
+  checkCapabilityFile(await fs.lstat(file));
+  signal.throwIfAborted();
+  // Recheck the opened file in case the directory entry changed after lstat.
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    signal.throwIfAborted();
+    const stat = await handle.stat();
+    checkCapabilityFile(stat);
+    signal.throwIfAborted();
+    const buffer = Buffer.alloc(MAX_CAPABILITY_BYTES + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    if (bytesRead !== stat.size) throw Object.assign(new Error('invalid_host_storage'), { code: 'invalid_host_storage' });
+    return buffer.toString('utf8', 0, bytesRead).trim();
+  } finally {
+    await handle.close();
+  }
 }
 function createClient({ runtimeDir, timeoutMs = 2000, onDisconnect = () => {} }) {
   let socket;
@@ -77,15 +103,26 @@ function createClient({ runtimeDir, timeoutMs = 2000, onDisconnect = () => {} })
   async function connect() {
     if (connected) return api;
     if (connecting) return connecting;
-    connecting = (async () => {
-      const capability = (await fs.readFile(path.join(runtimeDir, 'capability'), 'utf8')).trim();
+    const abort = new AbortController();
+    let current;
+    let timer;
+    const expired = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error('handshake_timeout');
+        abort.abort(error);
+        current?.destroy(error);
+        reject(error);
+      }, timeoutMs);
+    });
+    const handshake = (async () => {
+      const capability = await readCapability(runtimeDir, abort.signal);
+      abort.signal.throwIfAborted();
       await new Promise((resolve, reject) => {
         let buffer = '';
         let greeted = false;
-        const current = net.createConnection(path.join(runtimeDir, 'host.sock'));
+        current = net.createConnection(path.join(runtimeDir, 'host.sock'));
         current.setEncoding('utf8');
         socket = current;
-        const timer = setTimeout(() => current.destroy(new Error('handshake_timeout')), timeoutMs);
         current.on('connect', () => current.write(JSON.stringify({ type: 'hello', capability }) + '\n'));
         current.on('data', chunk => {
           buffer += chunk.toString();
@@ -102,7 +139,6 @@ function createClient({ runtimeDir, timeoutMs = 2000, onDisconnect = () => {} })
               bootId = message.host_boot_id;
               protocolGeneration = Number.isInteger(message.protocol_generation) ? message.protocol_generation : undefined;
               connected = true;
-              clearTimeout(timer);
               resolve();
             } else {
               const entry = pending.get(message.id);
@@ -132,7 +168,7 @@ function createClient({ runtimeDir, timeoutMs = 2000, onDisconnect = () => {} })
         });
         current.on('error', error => { if (!greeted) reject(error); });
         current.on('close', () => {
-          clearTimeout(timer);
+          if (socket !== current) return;
           connected = false;
           if (greeted) onDisconnect();
           if (!greeted) reject(new Error('handshake_closed'));
@@ -146,7 +182,8 @@ function createClient({ runtimeDir, timeoutMs = 2000, onDisconnect = () => {} })
       });
       return api;
     })();
-    try { return await connecting; } finally { connecting = null; }
+    connecting = Promise.race([handshake, expired]);
+    try { return await connecting; } finally { clearTimeout(timer); connecting = null; }
   }
   const api = {
     connect,

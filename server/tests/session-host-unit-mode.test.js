@@ -8,7 +8,7 @@ const path = require('node:path');
 const net = require('node:net');
 const { setTimeout: delay } = require('node:timers/promises');
 const { EventEmitter } = require('node:events');
-const { ensureHost, hostEnvironment, EXPECTED_PROTOCOL_GENERATION } = require('../sessionHost/launcher');
+const { createClient, ensureHost, hostEnvironment, EXPECTED_PROTOCOL_GENERATION } = require('../sessionHost/launcher');
 const { PROTOCOL_GENERATION } = require('../sessionHost/protocol');
 const hostProcess = require('../sessionHost/hostProcess');
 const { main } = require('../sessionHost/main');
@@ -78,6 +78,41 @@ test('runtime directory rejects noncanonical spelling and resolves directory ali
   }
 });
 
+test('capability must be a bounded regular file before connecting', async t => {
+  const runtimeDir = runtime(t);
+  const capability = path.join(runtimeDir, 'capability');
+  const target = path.join(runtimeDir, 'source');
+  fs.writeFileSync(target, 'secret');
+  t.mock.method(net, 'createConnection', () => assert.fail('invalid capability reached the socket'));
+  const check = async () => {
+    const client = createClient({ runtimeDir });
+    await assert.rejects(client.connect(), { code: 'invalid_host_storage' });
+    fs.rmSync(capability, { recursive: true });
+  };
+  fs.symlinkSync(target, capability);
+  await check();
+  fs.mkdirSync(capability);
+  await check();
+  fs.writeFileSync(capability, Buffer.alloc(64 * 1024));
+  await check();
+});
+
+test('capability lookup shares the handshake deadline', async t => {
+  const runtimeDir = runtime(t);
+  fs.writeFileSync(path.join(runtimeDir, 'capability'), 'secret');
+  let release;
+  const lookup = new Promise(resolve => { release = resolve; });
+  t.after(() => release({ isFile: () => true, size: 6 }));
+  t.mock.method(fs.promises, 'lstat', () => lookup);
+  const open = t.mock.method(fs.promises, 'open', () => assert.fail('expired lookup opened the capability'));
+  const client = createClient({ runtimeDir, timeoutMs: 25 });
+  t.after(() => client.close());
+  await assert.rejects(client.connect(), { message: 'handshake_timeout' });
+  release({ isFile: () => true, size: 6 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(open.mock.callCount(), 0);
+});
+
 test('unit mode starts through guarded systemctl and retries until an authenticated hello', async t => {
   const runtimeDir = runtime(t);
   const unit = 'palantir-session-host@ocr2.service';
@@ -94,13 +129,13 @@ test('unit mode starts through guarded systemctl and retries until an authentica
     },
     spawn: () => assert.fail('unit mode spawned a host'),
   };
-  const readFile = fs.promises.readFile;
+  const lstat = fs.promises.lstat;
   let readsAfterStart = 0;
-  t.mock.method(fs.promises, 'readFile', async (file, ...args) => {
+  t.mock.method(fs.promises, 'lstat', async (file, ...args) => {
     if (file === path.join(runtimeDir, 'capability') && calls.length && ++readsAfterStart === 2) {
       host = await fakeHost({ runtimeDir, noIdleExit: true });
     }
-    return readFile(file, ...args);
+    return lstat(file, ...args);
   });
 
   const client = await ensureHost(options);
