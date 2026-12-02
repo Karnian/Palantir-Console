@@ -105,11 +105,15 @@ function savePendingFollowup(key, request) {
   }
 }
 
-function settlePendingFollowup(key, request, failedOutcome) {
+function settlePendingFollowup(key, attempt, failedOutcome) {
   try {
-    if (readPendingFollowup(key)?.request_id !== request.request_id) return;
+    const current = readPendingFollowup(key);
+    const sameRequest = current?.request_id === attempt.request_id;
+    if (sameRequest && current.attempt_token !== attempt.attempt_token) return;
+    setSubmissionPending('work:followup:' + attempt.request_id, false);
+    if (!sameRequest) return;
     if (failedOutcome === undefined) window.sessionStorage.removeItem(key);
-    else savePendingFollowup(key, { ...request, failed: true, outcome: failedOutcome });
+    else savePendingFollowup(key, { ...attempt, failed: true, outcome: failedOutcome });
   } catch {
     // Storage can be unavailable or blocked.
   }
@@ -709,21 +713,21 @@ export function ManagerWorkDetail({ selection }) {
     lock.current = true;
     setBusy(true);
     setError('');
-    const request = retry.current ??= { instruction: text, request_id: createClientMessageKey() };
-    const submission = 'work:followup:' + request.request_id;
+    const { instruction, request_id } = retry.current ??= { instruction: text, request_id: createClientMessageKey() };
+    const attempt = { instruction, request_id, attempt_token: createClientMessageKey() };
+    const submission = 'work:followup:' + request_id;
     const controller = new AbortController();
     submissionController.current = controller;
     setSubmissionPending(submission, true);
-    savePendingFollowup(pendingKey, request);
+    savePendingFollowup(pendingKey, attempt);
     try {
-      const { work: receipt } = await post(endpoint('followup'), { ...request, thread }, {
+      const { work: receipt } = await post(endpoint('followup'), { instruction, request_id, thread }, {
         restartRetrySignal: controller.signal, restartRetry: true
       });
       const settled = ['failed', 'delivered', 'finished'].includes(receipt.stage);
       if (settled) {
-        setSubmissionPending(submission, false);
         const failedOutcome = receipt.stage === 'failed' && !mounted.current ? (receipt.outcome ?? null) : undefined;
-        settlePendingFollowup(pendingKey, request, failedOutcome);
+        settlePendingFollowup(pendingKey, attempt, failedOutcome);
       }
       if (!mounted.current) return;
       if (receipt.stage === 'failed') {
@@ -745,8 +749,7 @@ export function ManagerWorkDetail({ selection }) {
       const rejected = !checking && err.status >= 400 && err.status < 500 &&
         typeof err.data?.error === 'string' && !isTransport(err);
       if (rejected) {
-        setSubmissionPending(submission, false);
-        settlePendingFollowup(pendingKey, request, mounted.current ? undefined : err.data.error);
+        settlePendingFollowup(pendingKey, attempt, mounted.current ? undefined : err.data.error);
       }
       if (!mounted.current) return;
       if (rejected) retry.current = null;

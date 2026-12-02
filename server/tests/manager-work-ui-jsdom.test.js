@@ -190,6 +190,52 @@ test('round 4.5 a failure received with the detail closed restores an editable d
   assert.equal(e.window.sessionStorage.length, 0);
 });
 
+for (const outcome of ['409', 'delivered', 'failed']) {
+  test(`a late follow-up ${outcome} cannot settle a newer attempt with the same request ID`, async t => {
+    const first = Promise.withResolvers();
+    const second = Promise.withResolvers();
+    const posts = [];
+    const e = setup(t, async (url, opts) => {
+      if (!opts) return conversation;
+      posts.push(JSON.parse(opts.body));
+      if (posts.length === 1) return first.promise;
+      if (posts.length === 2) return second.promise;
+      return { work: { stage: 'delivered' } };
+    });
+    e.detail();
+    await tick();
+    e.input('확인 중인 후속 작업');
+    await tick();
+    await e.submit();
+    const storage = e.window.sessionStorage;
+    const key = storage.key(0);
+    const original = JSON.parse(storage.getItem(key));
+    e.render(null, e.root);
+    e.detail();
+    await tick();
+    await e.submit();
+    const current = JSON.parse(storage.getItem(key));
+    assert.deepEqual(posts, [posts[0], posts[0]]);
+    if (outcome === '409') first.reject(failure('request_conflict'));
+    else first.resolve({ work: { stage: outcome, outcome: 'session_busy' } });
+    await tick();
+    assert.deepEqual(JSON.parse(storage.getItem(key)), current);
+    assert.equal(e.context.hasPendingSubmissions(), true);
+    assert.ok(current.attempt_token);
+    assert.notEqual(current.attempt_token, original.attempt_token);
+    assert.equal(Object.hasOwn(posts[0], 'attempt_token'), false);
+    second.resolve({ work: { stage: 'sending' } });
+    await tick();
+    e.render(null, e.root);
+    e.detail();
+    await tick();
+    assert.ok(e.button('같은 요청 다시 확인'));
+    await e.submit();
+    assert.deepEqual(posts, [posts[0], posts[0], posts[0]]);
+    assert.equal(storage.getItem(key), null);
+  });
+}
+
 test('F2 Claude settings preview lists the settings and warnings and requires checkbox consent', async (t) => {
   const settings = { ok: true, hooks: [{ event: 'PermissionRequest', paths: ['/hook-settings'] }],
     mcp_servers: [{ name: 'files-mcp', paths: ['/mcp-settings'] }], source_paths: ['/settings-source'],
