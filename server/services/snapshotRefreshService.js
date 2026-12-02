@@ -10,6 +10,7 @@ const { acquireSnapshotRefreshLock } = require('../utils/snapshotRefreshLock');
 const { parseSnapshotTargets } = require('./snapshotTargets');
 const { prepareSnapshotCli, runSnapshotCli, reapCliRun, cancelCliRun } = require('./snapshotCliRunner');
 const fail = (code, status = 400) => Object.assign(new Error(code), { code, status });
+const expectedMachineId = target => target.machineId ?? target.expectedId;
 
 function integer(raw, fallback, minimum) {
   if (raw === undefined) return fallback;
@@ -30,11 +31,13 @@ function createSnapshotRefreshService(options = {}) {
     intervalMs = integer(env.PALANTIR_SNAPSHOT_REFRESH_MS, 300000, 0);
     timeoutMs = integer(env.PALANTIR_SNAPSHOT_TIMEOUT_MS, 120000, 1);
   } catch (err) {
-    code = err.code || 'snapshot_targets_invalid'; targets = [];
+    code = err.code || 'snapshot_targets_invalid';
     (options.warn || console.warn)(code);
   }
   const registry = options.registry;
-  const configured = observe.on && !code;
+  registry?.setConfiguredTargets(targets);
+  const configValid = !code;
+  const configured = observe.on && configValid;
   let enabled = configured && (targets.length > 0 || !!registry);
   let releaseLock;
   if (enabled) {
@@ -51,7 +54,7 @@ function createSnapshotRefreshService(options = {}) {
   code ||= !observe.on ? 'observe_off' : !targets.length && !registry ? 'snapshot_targets_unset' : null;
   const makeEntry = target => ({ target, running: false, last_success_at: null, last_attempt_at: null,
     last_result: null, locked: false, task: null, run: null, failedPgid: null });
-  let entries = targets.map(makeEntry);
+  let entries = configValid ? targets.map(makeEntry) : [];
   const retired = new Set();
   let closed = false; let shutdownPromise; let timer;
   function reconcile() {
@@ -59,7 +62,8 @@ function createSnapshotRefreshService(options = {}) {
     const old = new Map(entries.map(entry => [entry.target.name, entry]));
     entries = registry.list(targets).map(target => {
       const entry = old.get(target.name);
-      if (entry && entry.target.generation === target.generation && entry.target.remoteNode === target.remoteNode) {
+      if (entry && entry.target.generation === target.generation && entry.target.remoteNode === target.remoteNode &&
+        entry.target.remotePathPrefix === target.remotePathPrefix && entry.target.invalid === target.invalid) {
         old.delete(target.name);
         entry.target = target;
         return entry;
@@ -81,6 +85,7 @@ function createSnapshotRefreshService(options = {}) {
       closed, auto_interval_ms: enabled && entries.length ? intervalMs : 0,
       targets: entries.map(entry => ({ name: entry.target.name, machine_id: entry.target.machineId,
         ...(entry.target.node ? { node_id: entry.target.node, display_name: entry.target.displayName } : {}),
+        ...(entry.target.invalid ? { invalid: entry.target.invalid } : {}),
         running: entry.running, last_success_at: entry.last_success_at, last_attempt_at: entry.last_attempt_at,
         last_result: entry.last_result ? { ...entry.last_result } : null, locked: entry.locked })) };
   }
@@ -120,7 +125,8 @@ function createSnapshotRefreshService(options = {}) {
   function argumentsFor(target, dir) {
     const argv = target.kind === 'ssh' ? ['remote', '--host', target.host] : [];
     if (target.port) argv.push('--port', String(target.port));
-    if (target.remoteNode) argv.push('--remote-node', target.remoteNode);
+    if (target.remotePathPrefix) argv.push('--remote-path-prefix', target.remotePathPrefix);
+    else if (target.remoteNode) argv.push('--remote-node', target.remoteNode);
     argv.push('snapshot', '--out-dir', dir);
     if (target.label) argv.push('--label', target.label);
     if (target.orcaBin) argv.push('--orca-bin', target.orcaBin);
@@ -131,8 +137,9 @@ function createSnapshotRefreshService(options = {}) {
     let dir;
     let validating = false;
     const target = run.target;
+    const expectedId = expectedMachineId(target);
     try {
-      if (target.invalid) return { code: 'invalid_connection' };
+      if (target.invalid) return { code: target.invalid };
       if (run.cancelled || closed || (target.generation && !registry.current(target, targets))) return { code: 'cancelled' };
       const cli = prepareSnapshotCli({ ...options, env, source: 'snapshot-refresh:cli' });
       dir = staging(entry); run.dir = dir;
@@ -146,7 +153,7 @@ function createSnapshotRefreshService(options = {}) {
       const output = batch.snapshots[0];
       if (!output.ok) {
         // Store rejects filename/id disagreements too; inspect only its bounded, policy-valid candidate.
-        if (output.reason === 'policy_violation' && output.bytes <= store.STORE_LIMITS.fileBytes) {
+        if (expectedId != null && output.reason === 'policy_violation' && output.bytes <= store.STORE_LIMITS.fileBytes) {
           const filename = path.join(dir, `${output.machineId}.json`);
           const fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
           try {
@@ -156,7 +163,7 @@ function createSnapshotRefreshService(options = {}) {
               const raw = Buffer.alloc(size);
               fs.readSync(fd, raw, 0, size, 0);
               const candidate = JSON.parse(raw.toString('utf8'));
-              if (validateSnapshot(candidate).ok && candidate.machine.id !== entry.target.machineId) {
+              if (validateSnapshot(candidate).ok && candidate.machine.id !== expectedId) {
                 return { code: 'machine_mismatch' };
               }
             }
@@ -165,14 +172,18 @@ function createSnapshotRefreshService(options = {}) {
         return { code: 'invalid_output' };
       }
       const machineId = output.snapshot.machine.id;
-      if (target.machineId && machineId !== target.machineId) return { code: 'machine_mismatch' };
+      if (expectedId != null && machineId !== expectedId) return { code: 'machine_mismatch' };
       if (run.cancelled || closed) return { code: run.cancelled || 'cancelled' };
       if (fs.realpathSync(observe.root) !== observe.root) return { code: 'invalid_output' };
       const source = path.join(dir, `${machineId}.json`);
       const dest = path.join(observe.root, `${machineId}.json`);
-      const install = () => { fs.chmodSync(source, 0o600); fs.renameSync(source, dest); };
+      const install = () => {
+        fs.chmodSync(source, 0o600);
+        fs.renameSync(source, dest);
+      };
       if (target.generation)
         return { code: registry.publish(target, machineId, targets, fs.existsSync(dest), install) };
+      if (registry && !registry.current(target, targets)) return { code: 'target_changed' };
       install();
       return { code: 'ok' };
     } catch (err) {
@@ -190,11 +201,18 @@ function createSnapshotRefreshService(options = {}) {
   const cancel = cancelCliRun;
   function start(entry) {
     if (entry.running || entry.locked || closed) return entry.task;
-    if (entry.target.node && [...retired].some(old => old.target.node === entry.target.node && (old.running || old.locked))) {
+    const target = entry.target;
+    const machineId = expectedMachineId(target);
+    if (!target.invalid && [...entries, ...retired].some(old => {
+      if (old === entry || !(old.running || old.locked)) return false;
+      const collecting = old.run?.target || old.target;
+      return !collecting.invalid && ((target.node && collecting.node === target.node) ||
+        (machineId && (expectedMachineId(collecting) === machineId || expectedMachineId(old.target) === machineId)));
+    })) {
       entry.last_result = { code: 'previous_collection_pending' };
       return;
     }
-    const run = { target: entry.target, cancelled: null, pgid: null };
+    const run = { target, cancelled: null, pgid: null };
     run.cancellation = new Promise(resolve => { run.resolveCancellation = resolve; });
     entry.running = true; entry.run = run; entry.last_attempt_at = new Date().toISOString();
     entry.task = Promise.resolve().then(() => execute(entry, run)).then(result => {

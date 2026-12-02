@@ -3266,3 +3266,110 @@ test('a newly registered machine can be selected and collected before its first 
   assert.deepEqual(requests,[{ targets:['fleet-test'] }]);
   assert.equal(env.root.querySelector('a[href="#resources/nodes"]').textContent, '기기 등록·관리');
 });
+
+for (const [kind, machine, targetName] of [['manual', 'alpha', null], ['configured', 'beta', 'codev2']]) {
+  test(`a selected ${kind} machine waits for refresh status and uses the available target scope`, async t => {
+    const env = setup(t), statusRequest = deferred(), requests = [];
+    const { alpha, beta } = fixture(t);
+    const snapshots = [alpha, beta];
+    const entries = snapshots.map(snapshot => ({ machine_id: snapshot.machine.id, generated_at: snapshot.generated_at }));
+    const status = { enabled: true, targets: [{ name: 'codev2', machine_id: 'beta' }] };
+    env.context.fetch = async (url, options = {}) => {
+      if (url.endsWith('/refresh')) {
+        requests.push(JSON.parse(options.body));
+        return response(status, 202);
+      }
+      return statusRequest.promise;
+    };
+    env.render(env.h(env.context.SnapshotRefreshControls, {
+      load: { entries, snapshots }, selectedMachine: machine, now: Date.parse(alpha.generated_at),
+    }), env.root);
+    await flushEffects();
+    const button = env.root.querySelector('.session-hub-snapshot-line button');
+    assert.equal(button.disabled, true);
+    button.click();
+    await flushEffects();
+    assert.deepEqual(requests, []);
+    statusRequest.resolve(response(status));
+    await flushEffects();
+    assert.equal(button.disabled, false);
+    assert.equal(button.title, targetName ? targetName + ' 스냅샷 새로 만들기' : '전체 스냅샷 새로 만들기');
+    assert.equal(button.getAttribute('aria-label'), targetName ? '새로 만들기' : '전체 스냅샷 새로 만들기');
+    button.click();
+    await flushEffects();
+    assert.deepEqual(requests, [targetName ? { targets: [targetName] } : {}]);
+  });
+}
+
+for (const [code, validation] of [
+  ['invalid_node_prefix', { invalid: 'invalid_node_prefix' }],
+  ['invalid_connection', { last_result: { code: 'invalid_connection' } }],
+]) test(`a selected Fleet node with ${code} refreshes only its configured fallback`, async t => {
+  const env = setup(t), requests = [];
+  const { alpha } = fixture(t);
+  const status = { enabled: true, targets: [
+    { name: 'fleet-lab', node_id: 'lab', display_name: '작업실', machine_id: 'alpha', ...validation },
+    { name: 'configured', machine_id: 'alpha' },
+    { name: 'other', machine_id: 'beta' },
+  ] };
+  env.context.fetch = async (url, options = {}) => {
+    if (url.endsWith('/refresh')) requests.push(JSON.parse(options.body));
+    return response(status, url.endsWith('/refresh') ? 202 : 200);
+  };
+  env.render(env.h(env.context.SessionHubSidebar, { data: {
+    load: { entries: [{ machine_id: 'alpha', generated_at: alpha.generated_at }], snapshots: [alpha], failures: [], rev: REV },
+    cards: [], now: Date.parse(alpha.generated_at), reload() {},
+  } }), env.root);
+  await flushEffects(); await flushEffects();
+  env.root.querySelector('[aria-label="머신, 머신"]').click();
+  await flushEffects();
+  [...env.root.querySelectorAll('[role="option"]')].find(item => item.textContent === '작업실').click();
+  await flushEffects();
+  const button = env.root.querySelector('.session-hub-snapshot-line button');
+  assert.equal(button.disabled, false);
+  button.click();
+  await flushEffects();
+  assert.deepEqual(requests, [{ targets: ['configured'] }]);
+  assert.equal(button.title, 'configured 스냅샷 새로 만들기');
+});
+
+for (const [description, selection, device] of [
+  ['files-only machine', { selectedMachine: 'alpha' }, { node_id: 'readonly', machine_id: 'alpha', reason: 'execution_disabled' }],
+  ['execution-disabled node', { selectedNode: 'offline' }, { node_id: 'offline', machine_id: null, reason: 'execution_disabled' }],
+  ['local alias', { selectedMachine: 'fleet/alias' }, { node_id: 'alias', machine_id: null, reason: 'local_alias' }],
+]) test(`a selected ${description} disables snapshot refresh without posting for all targets`, async t => {
+  const env = setup(t), requests = [];
+  const { alpha } = fixture(t);
+  const status = { enabled: true, targets: [{ name: 'codev2', machine_id: 'beta' }], inactive_devices: [device] };
+  env.context.fetch = async (url, options = {}) => {
+    if (url.endsWith('/refresh')) requests.push(JSON.parse(options.body));
+    return response(status, url.endsWith('/refresh') ? 202 : 200);
+  };
+  env.render(env.h(env.context.SnapshotRefreshControls, {
+    ...selection, load: { entries: [{ machine_id: 'alpha', generated_at: alpha.generated_at }], snapshots: [alpha] },
+    now: Date.parse(alpha.generated_at),
+  }), env.root);
+  await flushEffects(); await flushEffects();
+  const button = env.root.querySelector('.session-hub-snapshot-line button');
+  button.click();
+  await flushEffects();
+  assert.deepEqual({ disabled: button.disabled, title: button.title, requests },
+    { disabled: true, title: '이 기기는 수집 대상이 아님', requests: [] });
+});
+
+for (const [code, label] of [
+  ['invalid_node_prefix', 'Node 경로 접두사 설정 확인'],
+  ['machine_unlinked', "기존 스냅샷이 이 기기에 연결되지 않음 — 기기 화면에서 '기존 스냅샷 연결'"],
+]) {
+  test(`snapshot refresh shows specific guidance for ${code}`, async t => {
+    const env = setup(t);
+    env.context.fetch = async () => response({ enabled: true,
+      targets: [{ name: 'codev2', last_result: { code } }] });
+    env.render(env.h(env.context.SnapshotRefreshControls, {
+      load: { entries: [], snapshots: [] },
+    }), env.root);
+    await flushEffects();
+    await flushEffects();
+    assert.equal(env.root.querySelector('[role="status"]').textContent, 'codev2 · ' + label);
+  });
+}
