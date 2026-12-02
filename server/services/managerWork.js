@@ -2,12 +2,21 @@
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { createHash, randomUUID } = require('node:crypto');
-const { managerHostCall, error } = require('./managerWorkHost');
+const { managerHostCall, error, EVENT_LIMIT } = require('./managerWorkHost');
 const { validateCwd } = require('./ownedSessionService');
 const { redactSecrets } = require('./memorySanitize');
+const credentialKey = /pass(word)?|passwd|pwd|secret|token|api[-_]?key|authorization|cookie|credential|private[-_]?key/i;
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const { initializationDeadlineMs } = require('../sessionHost/pin');
 const { createManagerCodexHost } = require('./managerCodexHost');
+
+// The same operator can read raw text via owned-session chunks and conversation previews.
+// Redaction here is best-effort. Keep free-text heuristics in the shared redactor.
+function redactEventValue(key, value) {
+  if (credentialKey.test(key)) return '[REDACTED]';
+  return typeof value === 'string' ? redactSecrets(value).text : value;
+}
+
 function providerFor(session, choice) {
   if (session != null && typeof session !== 'string') throw error('invalid_request', 400);
   const inferred = session?.startsWith('cx_') ? 'codex' : 'claude';
@@ -16,7 +25,7 @@ function providerFor(session, choice) {
   return choice ?? inferred;
 }
 const terminal = new Set(['finished', 'failed']);
-function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.now, codexLaunch }) {
+function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.now, codexLaunch, codexIdentityProbe }) {
   if (
     !peers ||
     typeof peers !== 'object' ||
@@ -51,6 +60,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     nodeService,
     clock,
     launch: codexLaunch,
+    identityProbe: codexIdentityProbe,
   });
   const catalog = db.prepare(`SELECT p.id, p.name, p.directory, n.id AS node, n.name AS machine, n.kind,
     n.ssh_host, n.ssh_user, n.ssh_port, n.exposed_roots, n.node_prefix, n.cordoned, n.reachable, n.last_heartbeat_at, n.can_execute, n.files_only
@@ -117,7 +127,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
           ? codex.call({ binding, directory, p }, data)
           : executor
             ? executor.managerWork(peers[p.node], { ...data, directory })
-            : managerHostCall(owned, { ...data, directory }),
+            : managerHostCall(owned, { ...data, directory }, { clock }),
     };
   }
   async function bound(row) {
@@ -212,6 +222,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       throw error('invalid_request', 400);
     const endpoint = await resolve(spec.project, providerFor(spec.session, spec.provider));
     if (listedBinding !== endpoint.binding) throw error('project_binding_changed');
+    if (endpoint.p.cordoned) throw error('node_cordoned');
     if (spec.session) {
       const rows = await endpoint.call({ op: 'sessions' });
       if (
@@ -226,8 +237,8 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
   }
   const update = (row, stage, outcome = null, summary = null) => {
     const changed = db
-      .prepare('UPDATE manager_work SET stage=?,outcome=?,summary=? WHERE id=? AND stage=?')
-      .run(stage, outcome, summary, row.id, row.stage);
+      .prepare('UPDATE manager_work SET stage=?,outcome=?,summary=? WHERE id=? AND stage=? AND outcome IS ?')
+      .run(stage, outcome, summary, row.id, row.stage, row.outcome);
     if (!changed.changes) throw error('work_changed');
     return get(row.id);
   };
@@ -256,12 +267,14 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     }
     if (receipt.incarnation && receipt.incarnation !== row.incarnation_id) throw error('target_changed');
     if (receipt.outcome || receipt.state === 'completed') {
-      return update(
+      const next = update(
         row,
         receipt.outcome === 'errored' ? 'failed' : 'finished',
         receipt.outcome || receipt.state,
         receipt.summary ? redactSecrets(receipt.summary).text : null
       );
+      if (next.outcome === 'outcome_unknown') next.outcome_unknown_age_ms = receipt.outcome_unknown_age_ms;
+      return next;
     }
     return update(row, 'delivered', receipt.state);
   }
@@ -357,7 +370,7 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
             )
           )
             return { acceptance: 'rejected', code: err.code };
-          // Reply loss and failure before acceptance look alike. Preserve the key for lookup.
+          // Reply loss and failure before acceptance look alike. Preserve the key for retry.
           return { acceptance: 'acceptance_unknown' };
         }
       }
@@ -446,19 +459,43 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       before,
     });
   }
-  async function directTarget(project, { binding, session, incarnation }, writable = true) {
+  async function resolveWorkTurn(thread, id, actor, confirmation) {
+    return locked(id, async () => {
+      const row = rowFor(thread, id);
+      if (row.provider !== 'codex' || !row.session_id ||
+          !['sending', 'delivered', 'finished'].includes(row.stage)) throw error('invalid_stage');
+      const endpoint = await bound(row);
+      await endpoint.call({
+        op: 'resolve',
+        session: row.session_id,
+        incarnation: row.incarnation_id,
+        key: requestKey(row, 'prompt'),
+        actor,
+        ...confirmation,
+      });
+      return get(id);
+    });
+  }
+  async function directEndpoint(project, { binding, session }) {
     const endpoint = await resolve(project, providerFor(session));
     if (endpoint.binding !== binding) throw error('project_binding_changed');
-    const listed = await endpoint.call({ op: 'sessions' });
-    if (
-      !listed.some(
+    return endpoint;
+  }
+  async function directTarget(project, scope, writable = true) {
+    const { binding, session, incarnation } = scope;
+    const endpoint = await directEndpoint(project, scope);
+    if (endpoint.provider === 'codex') {
+      const status = await endpoint.call({ op: 'session', session, incarnation });
+      if (writable && !status.can_send) throw error('target_changed');
+    } else {
+      const listed = await endpoint.call({ op: 'sessions' });
+      if (!listed.some(
         (item) =>
           item.session === session &&
           item.incarnation === incarnation &&
           (!writable || item.state === 'alive')
-      )
-    )
-      throw error('target_changed');
+      )) throw error('target_changed');
+    }
     return {
       project_id: project,
       session_id: session,
@@ -467,14 +504,64 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     };
   }
   async function directConversation(project, scope, before) {
-    const target = await directTarget(project, scope, false);
-    return (await bound(target)).call({
+    const endpoint = providerFor(scope.session) === 'codex'
+      ? await directEndpoint(project, scope)
+      : await bound(await directTarget(project, scope, false));
+    return endpoint.call({
       op: 'conversation',
-      session: target.session_id,
-      incarnation: target.incarnation_id,
+      session: scope.session,
+      incarnation: scope.incarnation,
       before,
     });
   }
+  async function resolveDirectTurn(project, scope, seq, actor, confirmation) {
+    if (providerFor(scope.session) !== 'codex') throw error('invalid_stage');
+    if (!Number.isSafeInteger(seq) || seq < 1) throw error('invalid_request', 400);
+    const endpoint = await directEndpoint(project, scope);
+    return endpoint.call({
+      op: 'resolve',
+      session: scope.session,
+      incarnation: scope.incarnation,
+      seq,
+      actor,
+      ...confirmation,
+    });
+  }
+  async function readEvent(row, seq) {
+    if (!row.session_id) throw error('invalid_stage');
+    if (providerFor(row.session_id, row.provider) !== 'claude') throw error('event_not_found', 404);
+    const endpoint = await bound(row);
+    let offset = 0;
+    let total;
+    let text = '';
+    do {
+      const chunk = await endpoint.call({
+        op: 'chunk',
+        session: row.session_id,
+        incarnation: row.incarnation_id,
+        seq,
+        offset,
+      });
+      total ??= chunk.total_bytes;
+      if (total > EVENT_LIMIT) throw error('event_too_large', 413);
+      if (!Number.isSafeInteger(total) || total < 1 || chunk.total_bytes !== total ||
+          chunk.offset !== offset || typeof chunk.data !== 'string' || !chunk.data.length)
+        throw error('invalid_chunk');
+      offset += Buffer.byteLength(chunk.data);
+      if (offset > total || chunk.done !== (offset === total)) throw error('invalid_chunk');
+      text += chunk.data;
+    } while (offset < total);
+    // Redact after assembly so a secret split across parts is still matched. Preserve the event JSON.
+    try {
+      text = JSON.stringify(JSON.parse(text, redactEventValue));
+    } catch {
+      throw error('invalid_chunk');
+    }
+    if (Buffer.byteLength(text) > EVENT_LIMIT) throw error('event_too_large', 413);
+    return { text };
+  }
+  const eventText = (thread, id, seq) => readEvent(rowFor(thread, id), seq);
+  const directEventText = async (project, scope, seq) => readEvent(await directTarget(project, scope, false), seq);
   async function followup(thread, id, body) {
     return sendFollowup(thread, rowFor(thread, id), body);
   }
@@ -512,6 +599,8 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     sessions,
     directConversation,
     directFollowup,
+    directEventText,
+    resolveDirectTurn,
     propose,
     list,
     inspect,
@@ -520,6 +609,8 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
     answer,
     conversation,
     followup,
+    eventText,
+    resolveWorkTurn,
   };
 }
 module.exports = { createManagerWork };

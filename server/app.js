@@ -2403,7 +2403,7 @@ function createApp(options = {}) {
     // disposeSession() itself calling app.shutdown) so every phase runs once.
     if (_shuttingDown) return Promise.resolve();
     _shuttingDown = true;
-    managerWork?.shutdown();
+    const managerWorkShutdown = managerWork?.shutdown();
     const ownedShutdown = ownedSessionService.shutdown();
     const hubShutdown = sessionHubService?.shutdown();
     const snapshotShutdown = snapshotRefreshService.shutdown();
@@ -2416,6 +2416,7 @@ function createApp(options = {}) {
     let admitted = [];
     try { admitted = lifecycleService.closeAdmission() || []; }
     catch (err) { console.warn('[app.shutdown] admission close failed:', err && err.message); }
+    if (managerWorkShutdown) admitted = [...admitted, managerWorkShutdown];
 
     if (admitted.length > 0) {
       _shutdownPromise = _settleWithCap(admitted, 5000, 'worker admission drain')

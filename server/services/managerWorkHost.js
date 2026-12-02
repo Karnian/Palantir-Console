@@ -2,8 +2,9 @@
 const path = require('node:path');
 const { validateCwd } = require('./ownedSessionService');
 const error = (code, status = 409) => Object.assign(new Error(code), { code, status });
+const EVENT_LIMIT = 256 * 1024;
 
-function receipt(row) {
+function receipt(row, clock) {
   if (!row || row.found === false) return null;
   let summary = null,
     outcome = row.outcome || null;
@@ -12,7 +13,6 @@ function receipt(row) {
       const result = JSON.parse(row.result_json);
       summary = result.result_preview || null;
       if (
-        row.state === 'completed' &&
         outcome === 'outcome_unknown' &&
         typeof result.is_error === 'boolean'
       ) {
@@ -30,11 +30,13 @@ function receipt(row) {
     session: row.session_id,
     incarnation: row.incarnation_id,
     summary,
+    ...(outcome === 'outcome_unknown' && Number.isSafeInteger(row.updated_at)
+      ? { outcome_unknown_age_ms: Math.max(0, clock() - row.updated_at) } : {}),
   };
 }
 
 // This is also the complete interface of the SSH peer. The local host remains the authority on requests.
-async function managerHostCall(service, request) {
+async function managerHostCall(service, request, { clock = Date.now } = {}) {
   const { op, directory, session, incarnation, key } = request;
   const cwd = validateCwd(directory);
   if (cwd !== directory) throw error('project_binding_changed');
@@ -61,7 +63,7 @@ async function managerHostCall(service, request) {
   if (op === 'lookup') {
     const value = await service.lookup(key);
     if (value.host !== 'running') throw error('host_unreachable', 503);
-    return receipt(value.result);
+    return receipt(value.result, clock);
   }
   if (op === 'start') return accept({ kind: 'start', cwd, confirmed_settings: true, request_key: key });
   const value = await service.snapshot(session);
@@ -76,6 +78,29 @@ async function managerHostCall(service, request) {
   const execution = state.incarnations.find((item) => item.id === incarnation);
   if (!execution) throw error('target_changed');
   const current = state.session.state === 'active' && state.current_incarnation_id === incarnation;
+  if (op === 'chunk') {
+    const { seq, offset } = request;
+    if (!Number.isSafeInteger(seq) || seq < 1 || seq === Number.MAX_SAFE_INTEGER ||
+        !Number.isSafeInteger(offset) || offset < 0 || offset >= EVENT_LIMIT)
+      throw error('invalid_request', 400);
+    const page = await service.transcript(session, seq + 1, 1);
+    if (page.host !== 'running') throw error('host_unreachable', 503);
+    const event = page.events[0];
+    if (event?.seq !== seq || event.incarnation_id !== incarnation || !event.truncated)
+      throw error('event_not_found', 404);
+    if (event.bytes > EVENT_LIMIT) throw error('event_too_large', 413);
+    const chunk = await service.chunk(session, 'event', seq, offset);
+    if (chunk.host !== 'running') throw error('host_unreachable', 503);
+    if (!chunk.found) throw error('event_not_found', 404);
+    if (chunk.total_bytes > EVENT_LIMIT) throw error('event_too_large', 413);
+    const result = { offset, data: chunk.data, done: chunk.done, total_bytes: chunk.total_bytes };
+    // Leave room for SSH's JSON envelope, including escaped control characters.
+    if (Buffer.byteLength(JSON.stringify(result)) <= 240 * 1024) return result;
+    const bytes = Buffer.from(result.data);
+    let end = 32 * 1024;
+    while ((bytes[end] & 0xc0) === 0x80) end--;
+    return { ...result, data: bytes.subarray(0, end).toString('utf8'), done: false };
+  }
   if (op === 'conversation') {
     const page = await service.transcript(session, request.before, 16);
     if (page.host !== 'running') throw error('host_unreachable', 503);
@@ -92,6 +117,7 @@ async function managerHostCall(service, request) {
           truncated: d.body_truncated,
           at: d.created_at,
           state: d.state,
+          message_uuid: d.message_uuid,
         })),
     };
   }
@@ -125,7 +151,7 @@ async function managerHostCall(service, request) {
         q.truncated = false;
       }
     }
-    return { receipt: receipt(delivery), questions };
+    return { receipt: receipt(delivery, clock), questions };
   }
   if (op === 'prompt')
     return accept({
@@ -146,8 +172,8 @@ async function managerHostCall(service, request) {
     if (decision && !['allow', 'deny'].includes(request.behavior)) throw error('invalid_decision', 400);
     const prior = await service.lookup(key);
     if (prior.host !== 'running') throw error('host_unreachable', 503);
-    if (!receipt(prior.result)) {
-      const detail = await managerHostCall(service, { ...request, op: 'detail', key: request.promptKey });
+    if (!receipt(prior.result, clock)) {
+      const detail = await managerHostCall(service, { ...request, op: 'detail', key: request.promptKey }, { clock });
       const card = detail.questions.find((q) => q.id === request.question);
       if (!card || card.truncated || (card.tool === 'AskUserQuestion') === decision)
         throw error('question_changed');
@@ -162,7 +188,7 @@ async function managerHostCall(service, request) {
   throw error('invalid_operation', 400);
   async function accept(command) {
     const r = await service.submit(command);
-    return { acceptance: r.acceptance, code: r.code, result: receipt(r.result) };
+    return { acceptance: r.acceptance, code: r.code, result: receipt(r.result, clock) };
   }
 }
-module.exports = { managerHostCall, error };
+module.exports = { managerHostCall, error, EVENT_LIMIT };
