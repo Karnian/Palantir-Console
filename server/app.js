@@ -1897,12 +1897,12 @@ function createApp(options = {}) {
   });
 
   // Middleware
-  const deployGate = createRequestGate(control, isSessionHubBrokerRequest, req => {
+  const deployGate = options.controlSocket ? createRequestGate(control, isSessionHubBrokerRequest, req => {
     const header = req.headers.authorization;
     if (!header?.startsWith('Bearer ')) throw new Error('turn_not_active');
     sessionHubService.captureHubTurn(header.slice(7));
-  });
-  if (options.controlSocket) app.use(deployGate);
+  }) : undefined;
+  if (deployGate) app.use(deployGate);
   // Spec §5.2: gate before auth and body parsing, even for malformed POST bodies.
   const hubOffGate = createSessionHubOffGate(sessionHubActive);
   app.use('/api/session-hub', (req, res, next) => {
@@ -2026,13 +2026,13 @@ function createApp(options = {}) {
   });
   app.use('/api', auth);
   // A request body may have started arriving before drain began.
-  if (options.controlSocket) app.use(deployGate);
+  if (deployGate) app.use(deployGate);
   const ownedSessionService = options.ownedSessionService || createOwnedSessionService({
     runtimeDir: resolveSessionHostRuntimeDir(), ...options.ownedSessionServiceOptions, inflight, deployControl: control,
   });
   app.ownedSessionService = ownedSessionService;
-  app.use('/api/owned-sessions', createOwnedSessionsRouter({ service: ownedSessionService }));
-  app.use('/api/session-hub/snapshots', createSnapshotRefreshRouter({ service: snapshotRefreshService }));
+  app.use('/api/owned-sessions', createOwnedSessionsRouter({ service: ownedSessionService, postBodyGate: deployGate }));
+  app.use('/api/session-hub/snapshots', createSnapshotRefreshRouter({ service: snapshotRefreshService, postBodyGate: deployGate }));
   let managerWork;
   if (sessionHubService) {
     if (managerWorkEnabled) {
@@ -2041,17 +2041,17 @@ function createApp(options = {}) {
       try {
         const peers = options.managerWorkPeers ?? JSON.parse(process.env.PALANTIR_MANAGER_PEERS || '{}');
         managerWork = createManagerWork({ db, nodeService, owned: ownedSessionService, peers, inflight, deployControl: control });
-        app.use('/api/session-hub/work', createManagerWorkRouter({ work: managerWork, hub: sessionHubService }));
+        app.use('/api/session-hub/work', createManagerWorkRouter({ work: managerWork, hub: sessionHubService, postBodyGate: deployGate }));
       } catch (err) {
         if (!options.controlSocket || !(err instanceof SyntaxError || err.code === 'invalid_manager_peers')) throw err;
         bootConfigValid = false;
         console.warn('[boot] invalid_manager_peers');
       }
     }
-    app.use('/api/session-hub/chat', createSessionHubChatRouter({ service: sessionHubService }));
+    app.use('/api/session-hub/chat', createSessionHubChatRouter({ service: sessionHubService, postBodyGate: deployGate }));
     app.use('/api/session-hub/memory', createSessionHubMemoryRouter({
       memory: assistantMemory, service: sessionHubService, provider: sessionHubTokenProvider,
-      clock: options.sessionHubClock,
+      clock: options.sessionHubClock, postBodyGate: deployGate,
     }));
   }
   app.use('/api/session-hub', createSessionHubRouter({
@@ -2061,7 +2061,7 @@ function createApp(options = {}) {
   }));
   app.use('/api/session-hub', sessionHubErrorHandler);
   app.use('/api/observe', createObserveRouter({ state: observeState, store: options.observeSnapshotStore,
-    answers: sessionAnswers, answerService: answerQueryService, parseJson, deployControl: control }));
+    answers: sessionAnswers, answerService: answerQueryService, parseJson, deployControl: control, postBodyGate: deployGate }));
   app.use('/api/observe', observeErrorHandler);
   app.use('/api/agent-context', createAgentContextRouter({
     goalFeatureActive,

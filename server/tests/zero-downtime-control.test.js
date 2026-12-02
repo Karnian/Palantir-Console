@@ -658,6 +658,59 @@ function getResponse(port, url) {
   return { req, response: response.promise, finished: finished.promise };
 }
 
+test('bodies that finish after commit cannot submit SH1 work or change C1 memory', { timeout: 8000 }, async t => {
+  const writes = [];
+  const { app, server, port, control } = await controlledApp(t, {
+    ownedSessionService: {
+      submit: async input => { writes.push(input); return { acceptance: 'accepted' }; },
+      shutdown: async () => {},
+    },
+  });
+  app.assistantMemory.add = input => { writes.push(input); return {}; };
+  const id = { deployId: 'slow-body' };
+  await control('admit', id);
+
+  const reads = new Map();
+  server.prependListener('request', req => {
+    const entered = reads.get(req.url);
+    if (entered) req.once('data', entered.resolve);
+  });
+  function startPost(pathname, value) {
+    const body = JSON.stringify(value);
+    const entered = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    reads.set(pathname, entered);
+    const req = http.request({ host: '127.0.0.1', port, path: pathname, method: 'POST', agent: false,
+      headers: { cookie: COOKIE, origin: `http://127.0.0.1:${port}`,
+        'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+    }, res => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', chunk => { text += chunk; });
+      res.on('error', response.reject);
+      res.on('end', () => response.resolve({ status: res.statusCode, body: JSON.parse(text) }));
+    });
+    req.on('error', response.reject);
+    t.after(() => req.destroy());
+    req.write(body.slice(0, 3));
+    return { entered: entered.promise, response: response.promise, finish: () => req.end(body.slice(3)) };
+  }
+  const posts = [
+    startPost('/api/owned-sessions/start', { confirmed_settings: true, request_key: 'fixture', cwd: '/work' }),
+    startPost('/api/session-hub/memory', { text: 'fixture' }),
+  ];
+  await Promise.all(posts.map(post => post.entered));
+  assert.equal((await control('status')).inflight.http, 2);
+  await control('drain', { ...id, deadlineMs: Date.now() + 5000 });
+  const committing = control('commit', id);
+  await until(() => app.deployControl.currentState() === 'committed');
+  posts.forEach(post => post.finish());
+  const results = await Promise.all(posts.map(post => post.response));
+  assert.equal((await committing).committed, true);
+  assert.deepEqual(results, posts.map(() => ({ status: 503, body: restartingBody })));
+  assert.deepEqual(writes, []);
+});
+
 for (const abort of [false, true]) {
   test(`commit closes listener and streams and ${abort ? 'aborts HTTP at 5s' : 'waits for a response'}`, async t => {
     const { app, server, port, control } = await controlledApp(t);

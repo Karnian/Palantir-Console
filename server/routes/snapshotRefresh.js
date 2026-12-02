@@ -3,10 +3,11 @@
 const express = require('express');
 const { requireSessionHubCookie } = require('./sessionHubChat');
 
-function createSnapshotRefreshRouter({ service }) {
+function createSnapshotRefreshRouter({ service, postBodyGate }) {
   const router = express.Router();
   router.use(requireSessionHubCookie);
   router.use(express.json({ limit: '4kb', strict: true }));
+  if (postBodyGate) router.use(postBodyGate);
   router.get('/status', (req, res) => res.json(service.state()));
   router.post('/refresh', (req, res, next) => {
     try {

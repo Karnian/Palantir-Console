@@ -13,7 +13,7 @@ const sshTransportErrors = new Set([
   'MCP_WRAPPER_RUNTIME_UNAVAILABLE',
 ]);
 
-function createManagerWorkRouter({ work, hub }) {
+function createManagerWorkRouter({ work, hub, postBodyGate }) {
   const router = express.Router();
   const resolutionConsent = (req) => ({
     remoteStoppedConfirmed: req.body?.remote_stopped_confirmed === true,
@@ -73,6 +73,7 @@ function createManagerWorkRouter({ work, hub }) {
   });
   // An 8000-byte instruction can occupy up to 48000 bytes after JSON escaping.
   router.use(express.json({ limit: 65536 }));
+  if (postBodyGate) router.use(postBodyGate);
   router.get(
     '/targets',
     handle(async (req) => {

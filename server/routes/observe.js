@@ -42,7 +42,7 @@ function requireResult(result) {
   return result;
 }
 
-function createObserveRouter({ state, store = snapshotStore, answers = true, answerService, parseJson, deployControl }) {
+function createObserveRouter({ state, store = snapshotStore, answers = true, answerService, parseJson, deployControl, postBodyGate }) {
   const router = express.Router();
   router.use(function observeCookieOnly(req, res, next) {
     if (Object.hasOwn(req.headers, 'authorization') || req.auth?.method !== 'cookie') {
@@ -54,6 +54,7 @@ function createObserveRouter({ state, store = snapshotStore, answers = true, ans
     if (/^\/answers\/?$/i.test(req.path)) return next();
     return parseJson(req, res, next);
   });
+  if (postBodyGate) router.use(postBodyGate);
   router.all('/answers', asyncHandler(async function answersQuery(req, res) {
     res.set('Cache-Control', 'no-store');
     if (req.auth?.method !== 'cookie') throw new ForbiddenError('cookie auth required');
