@@ -6,13 +6,17 @@ export function createClientMessageKey() {
 }
 
 // Logical submissions can outlive one HTTP attempt while their receipt is unknown.
-const pendingSubmissions = new Set();
+const pendingSubmissions = new Map();
 
-export function setSubmissionPending(key, pending) {
-  if (pending) pendingSubmissions.add(key);
+export function setSubmissionPending(key, pending, beforeReload) {
+  if (pending) pendingSubmissions.set(key, beforeReload);
   else pendingSubmissions.delete(key);
 }
 
 export function hasPendingSubmissions() {
   return pendingSubmissions.size > 0;
+}
+
+export function persistPendingSubmissions() {
+  for (const beforeReload of pendingSubmissions.values()) beforeReload?.();
 }

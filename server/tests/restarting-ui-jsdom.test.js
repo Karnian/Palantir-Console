@@ -9,6 +9,7 @@ const { createPreactEnv, flushEffects, transformComponentSource } = require('./h
 
 const app = path.join(__dirname, '../public/app');
 const notice = '배포 중입니다. 잠시 뒤 같은 요청으로 다시 시도합니다';
+const c1DraftStorageKey = 'palantir.c1.pending-draft.v1';
 const response = (data, status = 200) => ({ status, ok: status === 200, json: async () => data });
 const restarting = () => response({ error: 'restarting', reason: 'restarting' }, 503);
 const snapshot = (epoch, version = 0, state = 'running') => ({
@@ -176,12 +177,11 @@ for (const ending of ['unmount', 'navigation']) test(ending + ' aborts a retry w
   assert.equal(requests.length, 1);
 });
 
-test('an epoch change preserves an in-flight C1 draft and resends after the new C1 is running', async t => {
+test('an epoch change preserves an in-flight C1 draft and reuses the key on manual resend', async t => {
   const env = setup(t), requests = [];
   loadChat(env);
   let state = snapshot('old'), releaseOld, releaseNew;
   env.context.fetch = async (url, options) => {
-    if (url === '/api/health') return response({ control: 'held' });
     if (!url.endsWith('/message')) return response(state);
     requests.push(options);
     return new Promise(resolve => {
@@ -197,17 +197,21 @@ test('an epoch change preserves an in-flight C1 draft and resends after the new 
   await tick();
   assert.equal(input.value, '보존할 질문');
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].signal.aborted, false);
+  assert.equal(requests[0].signal.aborted, true);
   assert.equal(env.context.hasPendingSubmissions(), true);
   state = snapshot('new', 1);
   env.streams[1].emit('snapshot', state);
   await tick();
-  assert.equal(requests.length, 2);
-  assert.equal(requests[1].body, requests[0].body);
+  assert.equal(requests.length, 1);
   releaseOld(response(snapshot('old', 99)));
   await tick();
   assert.equal(input.value, '보존할 질문');
   assert.equal(env.context.hasPendingSubmissions(), true);
+  assert.match(env.root.querySelector('.session-hub-note[role="status"]').textContent, /다시 보내 주세요/);
+  env.root.querySelector('button[type=submit]').click();
+  await tick();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].body, requests[0].body);
   releaseNew(response(snapshot('new', 2)));
   await tick();
   assert.equal(input.value, '');
@@ -275,6 +279,28 @@ test('a C1 restarting frame recreates the stream and refetches the snapshot', as
   assert.deepEqual(reads, Array(2).fill('/api/session-hub/chat/state'));
 });
 
+test('a C1 restarting frame leaves keyed retry active while the epoch is unchanged', async t => {
+  const env = setup(t), posts = [];
+  loadChat(env);
+  env.context.fetch = async (url, options) => {
+    if (!url.endsWith('/message')) return response(snapshot('old'));
+    posts.push(options);
+    return posts.length <= 2 ? restarting() : response(snapshot('old', 1));
+  };
+  env.mount(env.context.SessionHubChat);
+  await tick();
+  const input = await sendChat(env, '같은 서버에서 다시 시도할 질문');
+  env.streams[0].emit('restarting', { reason: 'restarting' });
+  await env.clock.advance(1000);
+  assert.equal(env.streams.length, 2);
+  assert.equal(posts[0].signal.aborted, false);
+  assert.equal(input.disabled, true);
+  await env.clock.advance(2000);
+  assert.equal(posts.length, 3);
+  assert.ok(posts.every(post => post.body === posts[0].body));
+  assert.equal(input.value, '');
+});
+
 test('an owned restarting frame refreshes state and transcript while keeping a keyed submission', async t => {
   const env = setup(t), reads = [], posts = [];
   for (const name of ['format', 'state', 'client', 'pending', 'useOwnedSessions']) env.loadComponent('owned/' + name);
@@ -318,35 +344,101 @@ test('an owned restarting frame refreshes state and transcript while keeping a k
   assert.equal(env.context.hasPendingSubmissions(), false);
 });
 
-test('a new idle C1 waits for admission, starts once, and then resends the pending request', async t => {
+test('forced boot reload saves the pending C1 draft and key for a manual resend', async t => {
   const env = setup(t), posts = [];
   loadChat(env);
-  let state = snapshot('old'), control = 'held', settleOld;
+  load(env, 'lib/hooks/sse.js', 'useSSE', 'location');
+  const App = () => {
+    env.context.useSSE({});
+    return env.h(env.context.SessionHubChat);
+  };
+  let state = snapshot('old'), settleOld;
   env.context.fetch = async (url, options) => {
-    if (url === '/api/health') return response({ control });
-    if (options.method === 'POST') posts.push([url, options.body]);
-    if (url.endsWith('/start')) state = snapshot('new', 1);
-    if (url.endsWith('/message') && state.epoch === 'old') {
-      return new Promise(resolve => { settleOld = resolve; });
-    }
+    if (!url.endsWith('/message')) return response(state);
+    posts.push(options.body);
+    if (posts.length === 1) return new Promise(resolve => { settleOld = resolve; });
     return response(state);
   };
-  env.mount(env.context.SessionHubChat);
+  let savedAtReload;
+  env.context.reloadLocation.reload = () => {
+    savedAtReload = env.window.sessionStorage.getItem(c1DraftStorageKey);
+    env.reloads.push(env.context.Date.now());
+  };
+  env.mount(App);
   await tick();
-  const input = await sendChat(env, '배포 후 이어서 보낼 질문');
-  state = snapshot('new', 0, 'idle');
-  env.streams[0].emit('restarting', { reason: 'restarting' });
-  await env.clock.advance(1000);
-  assert.equal(posts.length, 1);
-  assert.equal(input.value, '배포 후 이어서 보낼 질문');
-  control = 'accepting';
-  await env.clock.advance(1000);
-  assert.deepEqual(posts.map(([url]) => url.split('/').at(-1)), ['message', 'start', 'message']);
-  assert.equal(posts[2][1], posts[0][1]);
+  const events = env.streams.find(stream => stream.url === '/api/events');
+  const chat = env.streams.find(stream => stream.url === '/api/session-hub/chat/stream');
+  events.emit('server_session', { bootId: 'old' });
+  const draft = '새로고침 후 다시 보낼 질문';
+  await sendChat(env, draft);
+  state = snapshot('new');
+  chat.emit('snapshot', state);
+  events.emit('server_session', { bootId: 'new' });
   settleOld(response(snapshot('old', 10)));
   await tick();
+  await env.clock.advance(1000);
+  assert.equal(posts.length, 1);
+  assert.deepEqual(env.reloads, []);
+  assert.equal(env.window.sessionStorage.getItem(c1DraftStorageKey), null);
+  env.context.Date.now = () => 120000;
+  await env.clock.advance(1000);
+  assert.deepEqual(env.reloads, [120000]);
+  assert.deepEqual(JSON.parse(savedAtReload), JSON.parse(posts[0]));
+
+  env.mount();
+  env.mount(App);
+  await tick();
+  const input = env.root.querySelector('textarea');
+  assert.equal(input.value, draft);
+  assert.equal(posts.length, 1);
+  assert.match(env.root.querySelector('.session-hub-note[role="status"]').textContent, /다시 보내 주세요/);
+  env.root.querySelector('button[type=submit]').click();
+  await tick();
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1], posts[0]);
   assert.equal(input.value, '');
   assert.equal(env.context.hasPendingSubmissions(), false);
+  assert.equal(env.window.sessionStorage.getItem(c1DraftStorageKey), null);
+});
+
+test('a forced reload also retains a C1 draft waiting for its initial start', async t => {
+  const env = setup(t), posts = [];
+  loadChat(env);
+  load(env, 'lib/hooks/sse.js', 'useSSE', 'location');
+  const App = () => {
+    env.context.useSSE({});
+    return env.h(env.context.SessionHubChat);
+  };
+  let state = snapshot('old', 0, 'idle'), releaseStart;
+  env.context.fetch = async (url, options) => {
+    if (url.endsWith('/start') && state.epoch === 'old') {
+      return new Promise(resolve => { releaseStart = resolve; });
+    }
+    if (url.endsWith('/message')) posts.push(JSON.parse(options.body));
+    return response(state);
+  };
+  env.mount(App);
+  await tick();
+  const events = env.streams.find(stream => stream.url === '/api/events');
+  events.emit('server_session', { bootId: 'old' });
+  await sendChat(env, '시작 대기 중인 초안');
+  assert.deepEqual(posts, []);
+  events.emit('server_session', { bootId: 'new' });
+  env.context.Date.now = () => 120000;
+  await env.clock.advance(1000);
+  const saved = JSON.parse(env.window.sessionStorage.getItem(c1DraftStorageKey));
+  assert.equal(saved.text, '시작 대기 중인 초안');
+  assert.match(saved.request_id, /\w/);
+  assert.deepEqual(env.reloads, [120000]);
+  env.mount();
+  releaseStart(response(snapshot('old', 1)));
+  state = snapshot('new');
+  env.mount(App);
+  await tick();
+  assert.deepEqual(posts, []);
+  env.root.querySelector('button[type=submit]').click();
+  await tick();
+  assert.deepEqual(posts, [saved]);
 });
 
 test('manager proposal send and answer replay their existing work and question identities', async t => {

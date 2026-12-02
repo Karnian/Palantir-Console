@@ -68,31 +68,37 @@ function redirectToLogin() {
 export async function apiFetch(url, opts = {}) {
   // Only callers with a stable, server-enforced request key opt in. The
   // serialized body and all other fetch options are reused for each attempt.
-  const { restartRetry, trackSubmission = true, ...fetchOptions } = opts;
+  const { restartRetry, ...fetchOptions } = opts;
   const method = (opts.method || 'GET').toUpperCase();
-  const submission = trackSubmission && !['GET', 'HEAD', 'OPTIONS'].includes(method) ? Symbol() : null;
+  const submission = !['GET', 'HEAD', 'OPTIONS'].includes(method) ? Symbol() : null;
   if (submission) setSubmissionPending(submission, true);
   const retryController = restartRetry ? new AbortController() : null;
   const parentSignal = opts.signal;
-  const abort = () => retryController.abort(parentSignal?.reason);
-  const budget = restartRetry?.budget ?? { waited: 0, delay: 1000 };
-  let hideNotice;
+  const abortOnNavigation = () => retryController.abort();
+  let waited = 0, nextDelay = 1000;
+  let hideNotice, unlinkParent;
   if (retryController) {
-    if (parentSignal?.aborted) abort();
-    else parentSignal?.addEventListener('abort', abort, { once: true });
-    window.addEventListener('hashchange', abort);
-    window.addEventListener('pagehide', abort);
-    fetchOptions.signal = retryController.signal;
+    const navigationSignal = retryController.signal;
+    fetchOptions.signal = navigationSignal;
+    if (parentSignal) {
+      const Signal = navigationSignal.constructor;
+      // Keep the caller's signal linked through response handoff to its view.
+      if (typeof Signal.any === 'function') {
+        fetchOptions.signal = Signal.any([parentSignal, navigationSignal]);
+      } else {
+        const abortFromParent = () => retryController.abort(parentSignal.reason);
+        if (parentSignal.aborted) abortFromParent();
+        else {
+          parentSignal.addEventListener('abort', abortFromParent, { once: true });
+          unlinkParent = () => parentSignal.removeEventListener('abort', abortFromParent);
+        }
+      }
+    }
+    window.addEventListener('hashchange', abortOnNavigation);
+    window.addEventListener('pagehide', abortOnNavigation);
   }
   const signal = fetchOptions.signal;
   try {
-    const waitRemaining = (budget.retryAt ?? 0) - Date.now();
-    if (waitRemaining > 0 && retryController) {
-      signal.throwIfAborted();
-      hideNotice = showRestarting();
-      await waitForRetry(waitRemaining, signal);
-    }
-    if (restartRetry?.canRetry?.() === false) throw new DOMException('Superseded request', 'AbortError');
     for (;;) {
       signal?.throwIfAborted();
       try {
@@ -100,29 +106,26 @@ export async function apiFetch(url, opts = {}) {
       } catch (error) {
         // Once a keyed chain encounters drain, keep its budget through a
         // transport interruption during the handoff as well.
-        const interruptedHandoff = restartRetry && budget.waited > 0 && error instanceof TypeError;
-        if (signal?.aborted || (!isRestarting(error) && !interruptedHandoff)
-            || restartRetry?.canRetry?.() === false) throw error;
+        const interruptedHandoff = restartRetry && waited > 0 && error instanceof TypeError;
+        if (signal?.aborted || (!isRestarting(error) && !interruptedHandoff)) throw error;
         hideNotice ??= showRestarting();
-        if (!restartRetry || budget.waited >= 60000) {
+        if (!restartRetry || waited >= 60000) {
           setTimeout(hideNotice, 5000);
           hideNotice = null;
           throw error;
         }
-        const delay = Math.min(budget.delay, 60000 - budget.waited);
-        budget.retryAt = Date.now() + delay;
-        budget.waited += delay;
-        budget.delay = Math.min(budget.delay * 2, 8000);
+        const delay = Math.min(nextDelay, 60000 - waited);
+        waited += delay;
+        nextDelay = Math.min(nextDelay * 2, 8000);
         await waitForRetry(delay, signal);
-        if (restartRetry.canRetry?.() === false) throw error;
       }
     }
   } finally {
     hideNotice?.();
     if (retryController) {
-      parentSignal?.removeEventListener('abort', abort);
-      window.removeEventListener('hashchange', abort);
-      window.removeEventListener('pagehide', abort);
+      unlinkParent?.();
+      window.removeEventListener('hashchange', abortOnNavigation);
+      window.removeEventListener('pagehide', abortOnNavigation);
     }
     if (submission) setSubmissionPending(submission, false);
   }

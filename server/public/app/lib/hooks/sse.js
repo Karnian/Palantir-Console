@@ -11,7 +11,7 @@
 
 import { useState, useEffect, useRef } from '../../../vendor/hooks.module.js';
 import { RESTART_RECONNECT_MS } from '../api.js';
-import { hasPendingSubmissions } from '../clientMessageKey.js';
+import { hasPendingSubmissions, persistPendingSubmissions } from '../clientMessageKey.js';
 
 export const sseBroker = (() => {
   const subs = new Map(); // channel -> Set<callback>
@@ -88,8 +88,11 @@ export function useSSE(listeners, refreshSnapshot) {
       reloadScheduled = true;
       const deadline = Date.now() + 120000;
       const check = () => {
-        if (!hasPendingSubmissions() || Date.now() >= deadline) location.reload();
-        else reloadTimer = setTimeout(check, 1000);
+        if (!hasPendingSubmissions()) location.reload();
+        else if (Date.now() >= deadline) {
+          persistPendingSubmissions();
+          location.reload();
+        } else reloadTimer = setTimeout(check, 1000);
       };
       check();
     };
