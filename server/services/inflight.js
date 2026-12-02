@@ -1,10 +1,12 @@
 'use strict';
 
-const WORK_KINDS = Object.freeze(['c1', 'work', 'codex_turn', 'owned', 'snapshot', 'answer']);
+const WORK_KINDS = Object.freeze(['c1', 'work', 'codex_turn', 'owned', 'snapshot', 'answer',
+  'agent_runs', 'schedules', 'reaping']);
 const SSE_PATHS = new Set(['/api/events', '/api/session-hub/chat/stream', '/api/owned-sessions/stream']);
 
 function createInflight() {
   const counts = Object.fromEntries([...WORK_KINDS, 'http'].map(kind => [kind, 0]));
+  const observed = new Map();
   let aborted = 0;
   const responses = new Map();
   const streams = new Set();
@@ -82,7 +84,17 @@ function createInflight() {
     }
   }
 
-  return { track, run, http, endStreams, waitForHttp, counts: () => ({ ...counts }), aborted: () => aborted };
+  function observe(kind, readCount) {
+    observed.set(kind, readCount);
+  }
+
+  function snapshot() {
+    const result = { ...counts };
+    for (const [kind, readCount] of observed) result[kind] += readCount();
+    return result;
+  }
+
+  return { track, run, observe, http, endStreams, waitForHttp, counts: snapshot, aborted: () => aborted };
 }
 
 module.exports = { createInflight, WORK_KINDS };

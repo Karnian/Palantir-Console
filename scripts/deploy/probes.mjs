@@ -4,7 +4,8 @@ import net from 'node:net';
 import path from 'node:path';
 import { fail } from './common.mjs';
 
-export const WORK_KINDS = ['c1', 'work', 'codex_turn', 'owned', 'snapshot', 'answer'];
+export const WORK_KINDS = ['c1', 'work', 'codex_turn', 'owned', 'snapshot', 'answer',
+  'agent_runs', 'schedules', 'reaping'];
 
 async function jsonLine(socketPath, request, timeoutMs) {
   return new Promise((resolve, reject) => {

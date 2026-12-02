@@ -1337,6 +1337,21 @@ function createApp(options = {}) {
     cancelPendingForRun(...args) { return questionService.cancelPendingForRun(...args); },
   };
   const runService = createRunService(db, eventBus, questionServiceFacade);
+  const ownedRunIds = new Set();
+  if (options.controlSocket) {
+    const activeStatuses = new Set(['running', 'queued', 'materializing']);
+    eventBus.subscribe(event => {
+      const run = event.channel === 'run:status' && event.data?.run;
+      if (!run?.id) return;
+      if (activeStatuses.has(run.status)) ownedRunIds.add(run.id);
+      else ownedRunIds.delete(run.id);
+    });
+    const activeRuns = db.prepare(`
+      SELECT count(*) AS count FROM runs
+      WHERE status IN ('running','queued','materializing') AND id IN (SELECT value FROM json_each(?))
+    `);
+    inflight.observe('agent_runs', () => activeRuns.get(JSON.stringify([...ownedRunIds])).count);
+  }
   questionService = createQuestionService(db, eventBus, {
     runService,
     onRunCreated(run) {
@@ -1614,6 +1629,7 @@ function createApp(options = {}) {
     nodeService,
     verifyCheckService,
     runService,
+    canStartWork: () => control.acceptsWork(),
     eventBus,
     intervalMs: options.operatorSchedulerIntervalMs
       ?? (Number.parseInt(process.env.PALANTIR_OPERATOR_SCHEDULER_INTERVAL_MS, 10) || 20000),
@@ -1627,6 +1643,12 @@ function createApp(options = {}) {
   const operatorSchedulerEnabled = options.operatorSchedulerEnabled
     ?? (!process.env.NODE_TEST_CONTEXT && process.env.PALANTIR_OPERATOR_SCHEDULER !== '0');
   let operatorSchedulerStarted = false;
+  if (options.controlSocket) {
+    const activeInvocations = db.prepare(
+      "SELECT count(*) AS count FROM operator_invocations WHERE status IN ('claimed','delivering','running')"
+    );
+    inflight.observe('schedules', () => Math.max(activeInvocations.get().count, Number(Boolean(operatorScheduler.awaitDrain()))));
+  }
   if (operatorSchedulerEnabled) control.onAdmission(() => {
     operatorSchedulerStarted = Boolean(operatorScheduler.start());
   });
@@ -2126,6 +2148,9 @@ function createApp(options = {}) {
   const shouldBootDrain = options.forceBootDrain || !process.env.NODE_TEST_CONTEXT;
   Promise.resolve(lifecycleService.recoverOrphanSessions())
     .then((sessions) => {
+      for (const session of sessions) {
+        if (['reattached', 'unknown_preserved'].includes(session.status)) ownedRunIds.add(session.runId);
+      }
       if (sessions.length > 0) {
         console.log(`[app] Recovered ${sessions.length} orphan session(s)`);
       }

@@ -13,7 +13,8 @@ const newSha = 'b'.repeat(40);
 const token = 'private-env-token-fixture';
 const socketUnit = 'palantir-console.socket';
 const serviceUnit = 'palantir-console.service';
-const counts = { c1: 0, work: 0, codex_turn: 0, owned: 0, snapshot: 0, answer: 0, http: 0 };
+const counts = { c1: 0, work: 0, codex_turn: 0, owned: 0, snapshot: 0, answer: 0,
+  agent_runs: 0, schedules: 0, reaping: 0, http: 0 };
 const services = { agentApi: false, operatorScheduler: false, memoryDistillScheduler: false, owned: { protocol_generation: 1 } };
 const deployArgs = ['deploy', newSha, '--foreground'];
 const unit = (...argv) => ['systemctl', '--user', ...argv];
@@ -385,6 +386,15 @@ test('Codex alone may use the extended deadline', async t => {
   f.old.inflight.codex_turn = 1;
   assert.equal((await f.cli([...deployArgs, '--codex-wait', '1'], { pollMs: 100 })).result, 'drain_deadline');
   assert.deepEqual(f.events.find(event => event[1] === 'drain').at(-1), ['deadlineMs', 101_000]);
+});
+
+test('legacy runs, schedules and retained process groups block deploy commit', async t => {
+  for (const kind of ['agent_runs', 'schedules', 'reaping']) {
+    const f = await fixture(t);
+    f.old.inflight[kind] = 1;
+    assert.equal((await f.cli()).result, 'drain_deadline', kind);
+    assert.ok(!ops(f).includes('commit'), kind);
+  }
 });
 
 test('commit not_idle restores symlink before cancelling and never restarts', async t => {

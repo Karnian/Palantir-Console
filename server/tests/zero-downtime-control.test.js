@@ -340,6 +340,67 @@ test('status reflects which services have actually started and schedulers wait f
   assert.equal(active.services.memoryDistill, true);
 });
 
+test('commit waits for owned legacy runs and delivering schedules', async t => {
+  const database = createDatabase(':memory:');
+  const { db } = database;
+  database.migrate();
+  // A row from a previous boot is not owned until this process adopts or claims it.
+  db.exec("INSERT INTO runs(id,status,is_manager,conversation_id) VALUES ('stale','queued',0,'worker:stale')");
+  const { app, control } = await controlledApp(t, { database, sessionHubActive: false });
+  const id = { deployId: 'legacy' };
+  await control('admit', id);
+  db.exec("INSERT INTO operator_profiles(id,name) VALUES ('op_legacy','Legacy'); " +
+    "INSERT INTO operator_instances(id,profile_id) VALUES ('oi_legacy','op_legacy')");
+  db.exec(`INSERT INTO operator_invocations
+    (id,operator_instance_id,source,prompt_snapshot,scheduled_for,status,run_after)
+    VALUES ('oinv_legacy','oi_legacy','manual_run_now','task','now','delivering','now')`);
+  db.exec("INSERT INTO agent_profiles(id,name,type,command) VALUES ('worker','Worker','codex','fixture')");
+  const task = app.services.taskService.createTask({ title: 'Task' });
+  const worker = app.services.runService.createRun({ task_id: task.id, agent_profile_id: 'worker' });
+  const manager = app.services.runService.createRun({
+    is_manager: true, manager_layer: 'top', conversation_id: 'top', manager_adapter: 'codex',
+  });
+  app.services.runService.updateRunStatus(manager.id, 'running', { force: true });
+  await control('drain', { ...id, deadlineMs: Date.now() + 5000 });
+  let counts = (await control('status')).inflight;
+  assert.equal(counts.agent_runs, 2);
+  assert.equal(counts.schedules, 1);
+  assert.deepEqual(await control('commit', id), { ok: false, error: 'not_idle' });
+  for (const run of [worker, manager]) app.services.runService.updateRunStatus(run.id, 'completed', { force: true });
+  counts = (await control('status')).inflight;
+  assert.equal(counts.agent_runs, 0);
+  assert.deepEqual(await control('commit', id), { ok: false, error: 'not_idle' });
+  db.exec("UPDATE operator_invocations SET status='completed' WHERE id='oinv_legacy'");
+  assert.equal((await control('commit', id)).committed, true);
+});
+
+test('a retained snapshot PGID remains tracked after its task settles', async t => {
+  const inflight = createInflight();
+  const fx = fixture(t);
+  const child = Object.assign(fakeChild(), { pid: 43210 });
+  const started = Promise.withResolvers();
+  let alive = true;
+  const service = createSnapshotRefreshService({ inflight, observeState: fx.state,
+    env: { PALANTIR_SNAPSHOT_REFRESH_MS: '0',
+      PALANTIR_SNAPSHOT_TARGETS: '[{"name":"alpha","machineId":"alpha","kind":"local"}]' },
+    scriptPath: path.join(__dirname, 'fixtures/bin/fake-snapshot-refresh.cjs'),
+    spawn() { started.resolve(); return child; },
+    reapOptions: { termMs: 1, reapMs: 5, pollMs: 1, kill() {
+      throw Object.assign(new Error('fixture'), { code: alive ? 'EPERM' : 'ESRCH' });
+    } },
+  });
+  t.after(() => { alive = false; return service.shutdown(); });
+  service.refresh();
+  await started.promise;
+  child.emit('exit', 7);
+  await service.settled();
+  assert.equal(inflight.counts().snapshot, 0);
+  assert.equal(inflight.counts().reaping, 1);
+  alive = false;
+  await service.shutdown();
+  assert.equal(inflight.counts().reaping, 0);
+});
+
 test('index reports control metadata, enforces socket permissions and waits for explicit admission', async t => {
   const root = testDirectory(t);
   const socketPath = path.join(root, 'run', 'control.sock');

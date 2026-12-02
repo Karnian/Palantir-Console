@@ -221,9 +221,16 @@ function createSnapshotRefreshService(options = {}) {
     const release = inflight.track('snapshot');
     entry.task = Promise.resolve().then(() => execute(entry, run)).then(result => {
       entry.last_result = result;
-      if (entry.locked) entry.failedPgid = run.pgid;
       if (result.code === 'ok') entry.last_success_at = new Date().toISOString();
-    }).finally(() => { entry.running = false; entry.run = null; release(); });
+    }).finally(() => {
+      if (entry.locked && run.pgid) {
+        entry.failedPgid = run.pgid;
+        entry.releaseReaping = inflight.track('reaping');
+      }
+      entry.running = false;
+      entry.run = null;
+      release();
+    });
     return entry.task;
   }
   function refresh(names) {
@@ -247,6 +254,7 @@ function createSnapshotRefreshService(options = {}) {
       const cleanup = await Promise.allSettled(all.filter(entry => entry.locked).map(async entry => {
         await reapProcessGroup(entry.failedPgid, options.reapOptions);
         entry.failedPgid = null;
+        entry.releaseReaping?.();
       }));
       if (cleanup.some(result => result.status === 'rejected')) throw fail('reap_failed', 503);
       releaseLock?.(); releaseLock = null;

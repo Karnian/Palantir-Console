@@ -60,7 +60,7 @@ function createAnswerQueryService(options = {}) {
       return Object.fromEntries(FIELDS.map(key => [key, envelope[key]]));
     } catch (error) {
       if (error.code === 'reap_failed' || run.reaping && await run.reaping.then(() => false, () => true)) {
-        locked.set(machineId, run.pgid);
+        locked.set(machineId, { pgid: run.pgid, release: run.pgid ? inflight.track('reaping') : null });
         (options.warn || console.warn)('reap_failed');
       }
       return status('unavailable', 'exec_failed');
@@ -117,7 +117,10 @@ function createAnswerQueryService(options = {}) {
     // Await local group reaping, but not cooling: remote readers finish under
     // their own deadline within the bound above, with no server-side timer to drain.
     shutdownPromise = Promise.allSettled([...active.values()].map(entry => entry.task)).then(async () => {
-      const results = await Promise.allSettled([...locked.values()].map(pgid => reapProcessGroup(pgid, options.reapOptions)));
+      const results = await Promise.allSettled([...locked.values()].map(async ({ pgid, release }) => {
+        await reapProcessGroup(pgid, options.reapOptions);
+        release?.();
+      }));
       if (results.some(result => result.status === 'rejected')) throw fail('reap_failed', 503);
     });
     return shutdownPromise;
