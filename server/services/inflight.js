@@ -14,6 +14,7 @@ function createInflight() {
   const responses = new Map();
   const streams = new Set();
   let httpIdle;
+  let draining = false;
   let closingStreams = false;
 
   function track(kind) {
@@ -72,6 +73,7 @@ function createInflight() {
       res.once('finish', () => streams.delete(res));
       return next();
     }
+    if (draining) res.setHeader('Connection', 'close');
     const release = track('http');
     const settle = (interrupted) => {
       if (!responses.delete(res)) return;
@@ -83,6 +85,15 @@ function createInflight() {
     res.once('finish', () => settle(false));
     res.once('close', () => settle(true));
     next();
+  }
+
+  function setDraining(value) {
+    draining = value;
+    if (draining) {
+      for (const res of responses.keys()) {
+        if (!res.headersSent) res.setHeader('Connection', 'close');
+      }
+    }
   }
 
   function endStreams() {
@@ -127,7 +138,8 @@ function createInflight() {
     return result;
   }
 
-  return { track, run, observe, retainProcessGroup, http, endStreams, waitForHttp, counts: snapshot, aborted: () => aborted };
+  return { track, run, observe, retainProcessGroup, http, setDraining, endStreams, waitForHttp, counts: snapshot,
+    aborted: () => aborted };
 }
 
 module.exports = { createInflight, WORK_KINDS };

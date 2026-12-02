@@ -5,6 +5,7 @@ const { EventEmitter, once } = require('node:events');
 const { PassThrough } = require('node:stream');
 const fs = require('node:fs');
 const http = require('node:http');
+const net = require('node:net');
 const path = require('node:path');
 const { createInflight } = require('../services/inflight');
 const { createDatabase } = require('../db/database');
@@ -749,6 +750,74 @@ test('bodies that finish after commit cannot submit SH1 work or change C1 memory
   assert.equal((await committing).committed, true);
   assert.deepEqual(results, posts.map(() => ({ status: 503, body: restartingBody })));
   assert.deepEqual(writes, []);
+});
+
+test('drain retires HTTP keep-alive and restores it when canceled', async t => {
+  const { app, server, port, control } = await controlledApp(t);
+  const id = { deployId: 'keep-alive' };
+  const agent = new http.Agent({ keepAlive: true });
+  t.after(() => agent.destroy());
+  const get = (pathname = '/api/health') => new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port, path: pathname, agent, headers: { cookie: COOKIE } }, resolve)
+      .on('error', reject);
+  });
+  const headers = async response => {
+    response.resume();
+    await once(response, 'end');
+    return response.headers;
+  };
+  await control('admit', id);
+  const defaultTimeout = server.keepAliveTimeout;
+  assert.equal((await headers(await get())).connection, 'keep-alive');
+
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  app.get('/test-drain-headers', async (req, res) => {
+    entered.resolve();
+    await release.promise;
+    res.end('done');
+  });
+  const pending = get('/test-drain-headers');
+  await entered.promise;
+  const drain = await control('drain', { ...id, deadlineMs: Date.now() + 5000 });
+  release.resolve();
+  assert.deepEqual(drain, { ok: true });
+  assert.ok(server.keepAliveTimeout < defaultTimeout);
+  assert.equal((await headers(await pending)).connection, 'close');
+  assert.equal((await headers(await get())).connection, 'close');
+  const stream = await get('/api/events');
+  try {
+    assert.equal(stream.statusCode, 200);
+    assert.equal(stream.headers.connection, 'keep-alive');
+  } finally { stream.destroy(); }
+
+  assert.deepEqual(await control('cancel', id), { ok: true });
+  assert.equal(server.keepAliveTimeout, defaultTimeout);
+  assert.equal((await headers(await get())).connection, 'keep-alive');
+});
+
+test('commit serves HTTP headers in transit on an already accepted socket', async t => {
+  const { server, port, control } = await controlledApp(t);
+  const id = { deployId: 'headers-in-transit' };
+  await control('admit', id);
+  await control('drain', { ...id, deadlineMs: Date.now() + 5000 });
+
+  const accepted = once(server, 'connection');
+  const socket = net.createConnection({ host: '127.0.0.1', port });
+  t.after(() => socket.destroy());
+  let response = '';
+  socket.setEncoding('utf8');
+  socket.on('data', chunk => { response += chunk; });
+  const finished = once(socket, 'close');
+  await accepted;
+
+  const committing = control('commit', id);
+  await until(() => !server.listening);
+  if (!socket.destroyed) socket.write('GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n');
+  await finished;
+  assert.match(response, /^HTTP\/1\.1 200 /);
+  assert.match(response, /\r\nConnection: close\r\n/i);
+  assert.equal((await committing).aborted, 0);
 });
 
 for (const abort of [false, true]) {

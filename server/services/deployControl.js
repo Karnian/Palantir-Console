@@ -7,6 +7,8 @@ const Database = require('better-sqlite3');
 const { WORK_KINDS } = require('./inflight');
 
 const MAX_TIMER_MS = 2_147_483_647;
+const DRAIN_KEEP_ALIVE_MS = 250;
+const COMMIT_HTTP_TIMEOUT_MS = 5000;
 const DEPLOY_ID = /^[a-zA-Z0-9-]{1,80}$/;
 const failure = error => ({ ok: false, error });
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -98,12 +100,19 @@ function createDeployControl({ socketPath, inflight }) {
   let deadlineMs;
   let controlServer;
   let httpServer;
+  let keepAliveTimeout;
+  let keepAliveTimeoutBuffer;
   let commitResult;
   let metadata;
   const admissionCallbacks = [];
 
   function accepting(id = null) {
     clearTimeout(drainTimer);
+    if (state === 'draining') {
+      inflight.setDraining(false);
+      httpServer.keepAliveTimeout = keepAliveTimeout;
+      if (keepAliveTimeoutBuffer !== undefined) httpServer.keepAliveTimeoutBuffer = keepAliveTimeoutBuffer;
+    }
     state = 'accepting';
     deployId = id;
     deadlineMs = undefined;
@@ -143,10 +152,18 @@ function createDeployControl({ socketPath, inflight }) {
   }
 
   async function commit() {
-    httpServer.close();
+    // HTTP Server.close() destroys sockets whose request headers have yet to
+    // arrive. Stop accepting first and let already accepted requests reach HTTP.
+    let timer;
+    const grace = new Promise(resolve => { timer = setTimeout(resolve, DRAIN_KEEP_ALIVE_MS); });
+    const closed = new Promise(resolve => net.Server.prototype.close.call(httpServer, resolve));
     const closedAt = Date.now();
+    const started = performance.now();
     inflight.endStreams();
-    await inflight.waitForHttp(5000);
+    await Promise.race([grace, closed]);
+    clearTimeout(timer);
+    httpServer.close();
+    await inflight.waitForHttp(Math.max(0, COMMIT_HTTP_TIMEOUT_MS - (performance.now() - started)));
     httpServer.closeIdleConnections();
     return { committed: true, aborted: inflight.aborted(), closedAt };
   }
@@ -175,6 +192,11 @@ function createDeployControl({ socketPath, inflight }) {
         return failure('invalid_deadline');
       }
       state = 'draining';
+      inflight.setDraining(true);
+      keepAliveTimeout = httpServer.keepAliveTimeout;
+      keepAliveTimeoutBuffer = httpServer.keepAliveTimeoutBuffer;
+      httpServer.keepAliveTimeout = Math.min(keepAliveTimeout || DRAIN_KEEP_ALIVE_MS, DRAIN_KEEP_ALIVE_MS);
+      if (keepAliveTimeoutBuffer !== undefined) httpServer.keepAliveTimeoutBuffer = 0;
       deployId = id;
       deadlineMs = request.deadlineMs;
       drainTimer = setTimeout(() => accepting(), delay);
