@@ -15,8 +15,10 @@ const PROCESS_READS = [
   /^\/api\/(?:usage|owned-sessions)(?:\/|$)/i,
   /^\/api\/(?:agents(?:\/[^/]+(?:\/usage)?)?|fs|nodes\/[^/]+\/usage)$/i,
   /^\/api\/(?:manager\/(?:status|output)|runs\/[^/]+\/(?:diff|output))$/i,
-  /^\/api\/(?:observe\/answers|session-hub\/answers(?:\/|$))/i,
-  /^\/api\/session-hub\/work\/(?:targets|projects\/[^/]+\/sessions(?:\/|$)|threads\/[^/]+\/[^/]+(?:\/|$))/i,
+  // Conversation probes can dispose a dead remote Manager and run remote cleanup.
+  /^\/api\/conversations\/(?:top|(?:pm|operator)(?::|%3a)[^/]+)(?:\/events)?$/i,
+  /^\/api\/(?:observe\/answers$|session-hub\/answers(?:\/|$))/i,
+  /^\/api\/session-hub\/work\/(?:targets$|projects\/[^/]+\/sessions(?:\/|$)|threads\/[^/]+\/[^/]+(?:\/|$))/i,
 ];
 
 function restarting(res) {
