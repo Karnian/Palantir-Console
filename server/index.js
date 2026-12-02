@@ -1,3 +1,38 @@
+const listenMode = process.env.PALANTIR_LISTEN_MODE === 'socket' ? 'socket' : 'direct';
+let expectedListen;
+if (listenMode === 'socket') {
+  if (process.env.LISTEN_PID !== String(process.pid)
+    || process.env.LISTEN_FDS !== '1'
+    || process.env.LISTEN_FDNAMES !== 'palantir-http') {
+    console.error('[boot] invalid_socket_activation');
+    process.exit(1);
+  }
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith('LISTEN_')) delete process.env[key];
+  }
+  const { SocketAddress } = require('node:net');
+  expectedListen = SocketAddress.parse(process.env.PALANTIR_EXPECT_LISTEN ?? '');
+  if (!expectedListen?.port) {
+    console.error('[boot] invalid_expected_listen_address');
+    process.exit(1);
+  }
+  // Exercise the same spawn path as app children. Node may reuse descriptor
+  // 3 in the child, so check whether it is a socket instead of requiring EBADF.
+  const { spawnSync } = require('node:child_process');
+  const probe = spawnSync(process.execPath, ['-e', `
+    try {
+      if (require('node:fs').fstatSync(3).isSocket()) process.exit(1);
+    } catch (error) {
+      if (error.code !== 'EBADF') process.exit(1);
+    }
+  `], { stdio: 'ignore', timeout: 3000 });
+  if (probe.status !== 0) {
+    console.error('[boot] socket_activation_fd_inherited');
+    process.exit(1);
+  }
+}
+
+
 const {
   prepareActorTokenEnvironment,
   resolveDotEnvPath,
@@ -74,14 +109,24 @@ if (hasAuth && process.env.PALANTIR_AGENT_PROCESS_ISOLATION !== 'verified') {
 const bootInfo = app.bootInfo || {};
 console.log(`[boot] packageVersion=${bootInfo.packageVersion || 'null'} gitSha=${bootInfo.gitSha || 'null'} startedAt=${bootInfo.startedAt || 'null'} bootId=${bootInfo.bootId || 'null'}`);
 
-const server = app.listen(port, host, () => {
-  const display = host === '0.0.0.0' || host === '::' ? 'localhost' : host;
-  console.log(`Palantir Console running at http://${display}:${port}`);
-});
+const server = expectedListen ? app.listen({ fd: 3, backlog: 128 }) : app.listen(port, host);
 server.on('error', (err) => {
   const code = err?.code || err?.message || 'UNKNOWN';
   console.error(`[boot] listen failed on ${host}:${port}: ${code}`);
   process.exit(1);
+});
+server.once('listening', () => {
+  if (expectedListen) {
+    const actual = server.address();
+    if (actual?.address !== expectedListen.address || actual.port !== expectedListen.port) {
+      console.error('[boot] socket_activation_address_mismatch');
+      process.exit(1);
+    }
+  }
+  const address = server.address();
+  const display = ['0.0.0.0', '::'].includes(address.address) ? 'localhost'
+    : address.family === 'IPv6' ? `[${address.address}]` : address.address;
+  console.log(`Palantir Console running at http://${display}:${address.port}`);
 });
 
 // Graceful shutdown: wire OS signals to app.shutdown() which disposes
