@@ -664,6 +664,7 @@ test('endpoint: existing health, global auth and SSE behavior is identical on an
 
 test('store: fixed status table covers every public read failure', () => {
   assert.deepEqual(ERROR_STATUS, {
+    restarting: 503,
     observe_off: 404, snapshot_changed: 409, invalid_machine_id: 400, not_found: 404, not_regular: 422, symlink: 422,
     identity_mismatch: 422, too_large: 413, total_limit: 413, parse_error: 422, policy_violation: 422,
     observe_root_changed: 503, read_error: 503, route_not_found: 404,
