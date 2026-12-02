@@ -726,10 +726,11 @@ export function ManagerWorkDetail({ selection }) {
     lock.current = true;
     setBusy(true);
     setError('');
-    const { instruction, request_id, target } = retry.current ??= {
-      instruction: text, request_id: createClientMessageKey(), target: work.followup_target,
-    };
-    const attempt = { instruction, request_id, target, attempt_token: createClientMessageKey() };
+    const request = retry.current ?? { instruction: text, request_id: createClientMessageKey() };
+    const { instruction, request_id } = request;
+    const target = request.target ?? work.followup_target;
+    retry.current = { instruction, request_id, target };
+    const attempt = { ...retry.current, attempt_token: createClientMessageKey() };
     const submission = 'work:followup:' + request_id;
     const controller = new AbortController();
     submissionController.current = controller;

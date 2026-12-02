@@ -1012,7 +1012,7 @@ test('B2 rejects a truncated event from another incarnation in the same Claude s
 });
 
 test('F1 retry after transport loss before acceptance delivers once with the original key', async (t) => {
-  const { work, peer, remote, start } = setup(t);
+  const { work, db, peer, remote, start } = setup(t);
   const parent = await start('p2');
   const { body: { work: card } } = await human(workApi(work).get(workBase + '/threads/thread/' + parent.id));
   assert.equal(card.project_id, parent.project_id);
@@ -1041,8 +1041,11 @@ test('F1 retry after transport loss before acceptance delivers once with the ori
     code: 'request_conflict',
   });
 
+  // Simulate a pending delivery created before migration 102.
+  db.prepare('DELETE FROM manager_work_approvals WHERE work_id=?').run(first.work.id);
   const retry = await work.followup('thread', parent.id, body, cookieActor);
   assert.equal(retry.work.id, first.work.id);
+  assert.equal(db.prepare('SELECT actor FROM manager_work_approvals WHERE work_id=?').get(first.work.id).actor, cookieActor);
   assert.equal(retry.work.stage, 'delivered');
   const scope = { binding: parent.binding, session: parent.session_id, incarnation: parent.incarnation_id };
   assert.equal((await work.directFollowup('thread', 'p2', scope, body, cookieActor)).work.stage, 'delivered');
@@ -1179,6 +1182,9 @@ test('direct human first prompt records cookie approval and preserves it on the 
   assert.equal(approval[0].incarnation_id, incarnation);
   assert.equal((await human(api.post(address)).send(body)).body.work.id, first.body.work.id);
   assert.deepEqual(getApprovals(), approval);
+  db.prepare('DELETE FROM manager_work_approvals WHERE work_id=?').run(first.body.work.id);
+  assert.equal((await human(api.post(address)).send(body)).body.work.id, first.body.work.id);
+  assert.deepEqual(getApprovals(), []);
   assert.equal(local.f.adapter.log.received.length, 1);
 });
 

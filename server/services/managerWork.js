@@ -404,7 +404,8 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       if (recorded) verifyRecord(recorded, row);
       else if (row.session_id && approval !== approvalVersion(row)) throw error('approval_stale');
       if (terminal.has(row.stage) || row.stage === 'delivered') {
-        if (!recorded || row.outcome === 'approval_stale') throw error('approval_stale');
+        if ((!recorded && !row.session_id) || row.outcome === 'approval_stale') throw error('approval_stale');
+        // Legacy receipts can be returned without attributing a past send to today's operator.
         return { work: row };
       }
       const endpoint = await bound(row).catch((err) => {
@@ -475,11 +476,15 @@ function createManagerWork({ db, nodeService, owned, peers = {}, clock = Date.no
       }
       const phase = row.session_id ? 'prompt' : 'start';
       if (['starting', 'sending'].includes(row.stage)) {
-        if (!recorded) throw error('approval_stale');
+        // An interrupted legacy start has no confirmed settings to recover from.
+        if (phase === 'start' && !recorded) throw error('approval_stale');
         const key = requestKey(row, phase);
         const existing = await endpoint.call({ op: 'lookup', key });
         if (existing) {
-          verifyRecord(recorded, rowFor(thread, id));
+          const current = rowFor(thread, id);
+          if (recorded) verifyRecord(recorded, current);
+          else if (approval !== approvalVersion(current)) throw error('approval_stale');
+          if (row.stage !== current.stage) throw error('work_changed');
           row = absorbSubmission(phase, { result: existing });
           return { work: row.stage === 'ready' ? await sendPrompt() : row };
         }
