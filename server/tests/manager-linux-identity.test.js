@@ -137,6 +137,49 @@ test('Linux probes ignore ENOENT while enumerating and rechecking a vanished pro
   assert.deepEqual(probe.listMarkedDescendants(id), { status: 'ok', pids: [], diagnostics });
 });
 
+test('Linux recovery uses the verified parent after a marked intermediary exits', (t) => {
+  const { id, startTime, add, probe } = fixture(t);
+  const subreaper = process.pid + 1, worker = subreaper + 1, adopted = worker + 1;
+  add(subreaper, 1);
+  const workerStat = path.join(add(worker, subreaper, id, '/worker'), 'stat');
+  const adoptedStat = path.join(add(adopted, worker, id, '/task'), 'stat');
+  let workerReads = 0, adoptedReads = 0;
+  failRead(t, 'readFileSync', workerStat, 'ENOENT', () => ++workerReads >= 2);
+  const read = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    const stat = read(file, ...args);
+    return file === adoptedStat && ++adoptedReads >= 2
+      ? stat.replace(`) S ${worker} `, `) S ${subreaper} `) : stat;
+  });
+
+  const diagnostics = { skippedUnreadable: 0 };
+  assert.deepEqual(probe.findMarked(id), {
+    status: 'ok', pids: [{ pid: subreaper, startedAt: startTime }], diagnostics,
+  });
+  assert.deepEqual(probe.listMarkedDescendants(id), {
+    status: 'ok', pids: [{ pid: adopted, startedAt: startTime }], diagnostics,
+  });
+});
+
+test('Linux recovery returns the live marked process when the original root becomes a zombie', (t) => {
+  const { id, startTime, add, probe } = fixture(t);
+  const root = process.pid + 1, child = root + 1;
+  const rootStat = path.join(add(root, 1), 'stat');
+  const childStat = path.join(add(child, root), 'stat');
+  const read = fs.readFileSync;
+  let rootReads = 0, childReads = 0;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    const stat = read(file, ...args);
+    if (file === rootStat && ++rootReads >= 2) return stat.replace(') S 1 ', ') Z 1 ');
+    if (file === childStat && ++childReads >= 2) return stat.replace(`) S ${root} `, ') S 1 ');
+    return stat;
+  });
+
+  assert.deepEqual(probe.findMarked(id), {
+    status: 'ok', pids: [{ pid: child, startedAt: startTime }], diagnostics: { skippedUnreadable: 0 },
+  });
+});
+
 test('Linux probes fail closed when an unreadable PID is reparented during the scan', (t) => {
   const { id, add, probe } = fixture(t);
   const child = process.pid + 1;

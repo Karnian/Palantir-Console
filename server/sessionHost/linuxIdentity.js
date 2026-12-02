@@ -109,9 +109,11 @@ function createLinuxIdentityProbe({
           // The marker matched, so even a missing executable leaves identity unresolved.
           throw Error('executable_unreadable');
         }
-        const startedAt = boot + '/' + entry.startTicks;
-        if (startTime(entry.pid) !== startedAt) throw Error('process_changed');
-        matches.push({ pid: entry.pid, ppid: entry.ppid, startedAt, exe });
+        const verified = readStat(entry.pid);
+        if (verified.startTicks !== entry.startTicks || readBootId() !== boot) throw Error('process_changed');
+        if (verified.zombie) continue;
+        // A marked child may have been reparented since the first stat read.
+        matches.push({ pid: verified.pid, ppid: verified.ppid, startedAt: boot + '/' + verified.startTicks, exe });
       } catch (err) {
         if (!absent(err)) throw err;
       }
