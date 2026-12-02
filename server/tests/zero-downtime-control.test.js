@@ -340,6 +340,26 @@ test('status reflects which services have actually started and schedulers wait f
   assert.equal(active.services.memoryDistill, true);
 });
 
+test('a held boot defers legacy Manager resume and snapshot timer registration', async t => {
+  const { createRunService } = require('../services/runService');
+  const database = createDatabase(':memory:');
+  database.migrate();
+  const previous = createRunService(database.db);
+  const stale = previous.createRun({ is_manager: true, manager_layer: 'top', conversation_id: 'top' });
+  previous.updateRunStatus(stale.id, 'running', { force: true });
+  let timers = 0;
+  const { app, control } = await controlledApp(t, { database, snapshotRefreshServiceOptions: {
+    env: { PALANTIR_SNAPSHOT_TARGETS: '[{"name":"alpha","machineId":"alpha","kind":"local"}]' },
+    setInterval() { timers++; return { unref() {} }; },
+    clearInterval() {},
+  } });
+  assert.equal(app.services.runService.getRun(stale.id).status, 'running');
+  assert.equal(timers, 0);
+  assert.deepEqual(await control('admit', { deployId: 'start' }), { ok: true });
+  assert.equal(app.services.runService.getRun(stale.id).status, 'stopped');
+  assert.equal(timers, 1);
+});
+
 test('commit waits for owned legacy runs and delivering schedules', async t => {
   const database = createDatabase(':memory:');
   const { db } = database;

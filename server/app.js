@@ -1303,26 +1303,31 @@ function createApp(options = {}) {
   // L2 P1b: user-scoped Master memory (governed top-K retrieval). Injected into
   // conversationService for Top-manager user-payload prepend + the /api/master-memory router.
   const masterMemoryService = createMasterMemoryService(db, eventBus);
-  const masterMemoryDecayScheduler = startMasterMemoryDecayScheduler({ masterMemoryService });
+  let masterMemoryDecayScheduler = null;
+  control.onAdmission(() => {
+    masterMemoryDecayScheduler = startMasterMemoryDecayScheduler({ masterMemoryService });
+  });
   const xprojectScanEnabled = options.masterMemoryXprojectScanEnabled
     ?? (process.env.PALANTIR_MASTER_XPROJECT_SCAN !== '0');
-  const masterMemoryXprojectScanner = xprojectScanEnabled
-    ? startMasterMemoryXprojectScanner({
+  let masterMemoryXprojectScanner = {
+    disabled: true,
+    tick: () => null,
+    schedule: () => false,
+    stop() {},
+    clearInterval() {},
+    get interval() { return null; },
+    get timer() { return null; },
+  };
+  if (xprojectScanEnabled) control.onAdmission(() => {
+    masterMemoryXprojectScanner = startMasterMemoryXprojectScanner({
       masterMemoryService,
       eventBus,
       intervalMs: options.masterMemoryXprojectScanIntervalMs ?? process.env.PALANTIR_MASTER_XPROJECT_SCAN_INTERVAL_MS,
       debounceMs: options.masterMemoryXprojectScanDebounceMs ?? process.env.PALANTIR_MASTER_XPROJECT_SCAN_DEBOUNCE_MS,
       limit: options.masterMemoryXprojectScanLimit,
-    })
-    : {
-      disabled: true,
-      tick: () => null,
-      schedule: () => false,
-      stop() {},
-      clearInterval() {},
-      get interval() { return null; },
-      get timer() { return null; },
-    };
+    });
+  });
+
   // Phase 10B: Worker Preset service. Created before taskService so that
   // taskService can validate preferred_preset_id at the service layer (D2c).
   const presetService = createPresetService(db, {
@@ -1803,7 +1808,7 @@ function createApp(options = {}) {
   let nodeHeartbeatService = null;
   {
     const heartbeatEnabled = options.fleetHeartbeatEnabled ?? (process.env.PALANTIR_FLEET_HEARTBEAT === '1');
-    if (heartbeatEnabled) {
+    if (heartbeatEnabled) control.onAdmission(() => {
       try {
         const intervalMs = options.fleetHeartbeatIntervalMs
           ?? (Number.parseInt(process.env.PALANTIR_FLEET_HEARTBEAT_INTERVAL_MS, 10) || 30000);
@@ -1825,7 +1830,7 @@ function createApp(options = {}) {
       } catch (err) {
         console.warn(`[node-heartbeat] failed to start scheduler: ${err && err.message}`);
       }
-    }
+    });
   }
 
   // Operator P-B2c-2: folder-less specialist spawn service. flag-gated + UNROUTED
@@ -2107,7 +2112,7 @@ function createApp(options = {}) {
   app.use('/api/agents', createAgentsRouter({ agentProfileService, providerRegistry, authResolverOpts }));
   app.use('/api/events', createEventsRouter({ eventBus }));
   app.use('/api/claude-sessions', createClaudeSessionsRouter());
-  app.use('/api/manager', createManagerRouter({ runService, streamJsonEngine, managerAdapterFactory, managerRegistry, conversationService, eventBus, projectService, projectBriefService, agentProfileService, operatorProfileService, operatorCleanupService, operatorSpawnService, skillPackService, nodeService, operatorInstanceService, modelPolicyService, isSpecialistAvailable, authResolverOpts, actorTokens: actorTokenPolicy, managerCapabilityTokenService, managerApiEndpoints, goalFeatureActive }));
+  app.use('/api/manager', createManagerRouter({ runService, streamJsonEngine, managerAdapterFactory, managerRegistry, conversationService, eventBus, projectService, projectBriefService, agentProfileService, operatorProfileService, operatorCleanupService, operatorSpawnService, skillPackService, nodeService, operatorInstanceService, modelPolicyService, isSpecialistAvailable, authResolverOpts, actorTokens: actorTokenPolicy, managerCapabilityTokenService, managerApiEndpoints, goalFeatureActive, onAdmission: control.onAdmission }));
   app.use('/api/conversations', createConversationsRouter({ conversationService, runService }));
   // Operator P-B2c-3: specialist entry. Mounted ONLY when the feature is enabled
   // (specialistService is null unless PALANTIR_OPERATOR_SPECIALIST=1 + a backend),
@@ -2140,7 +2145,7 @@ function createApp(options = {}) {
   // never got cleaned. Reversing keeps a single cleanup authority (the
   // run:ended subscriber) instead of duplicating teardown logic in the
   // recovery path (Codex-agreed option A).
-  lifecycleService.startMonitoring();
+  control.onAdmission(() => lifecycleService.startMonitoring());
   // Boot drain restarts queued worker runs after a restart. Skip under the
   // node test runner by default: createApp() in tests would otherwise claim
   // (→running) any seeded queued rows, hit the P0 spawn guard, and corrupt
@@ -2181,67 +2186,69 @@ function createApp(options = {}) {
   // redrive undelivered outbox effects (goal:verdict/exhausted/error) and repair
   // missed retry-child wakeups. No-op when no goal runs exist. Gated with boot
   // drain so the node test runner doesn't settle/spawn seeded rows.
-  if (shouldBootDrain && typeof lifecycleService.sweepGoalVerdicts === 'function') {
-    try {
-      const { swept, reconciled } = lifecycleService.sweepGoalVerdicts();
-      if (swept > 0 || reconciled > 0) {
-        console.log(`[app] Goal verdict sweep: settled ${swept}, reconciled ${reconciled}`);
-      }
-    } catch (err) {
-      console.warn(`[app] Goal verdict sweep failed: ${err.message}`);
-    }
-  }
-  // G2b §5k-1: boot re-harvest of retained 'captured' remote deliverable
-  // workspaces (a transient bundle failure kept the workspace instead of losing
-  // the artifact). Re-attempts the bundle WITHOUT re-review; on success bundles +
-  // reclaims the remote workspace. Gated + fire-and-forget (never blocks boot).
-  if (shouldBootDrain && harvestService && typeof harvestService.reharvestRemoteDeliverable === 'function') {
-    try {
-      const captured = runService.listCapturedDeliverableRuns();
-      if (captured.length > 0) {
-        console.log(`[app] Re-harvesting ${captured.length} retained deliverable workspace(s)`);
-        for (const r of captured) {
-          Promise.resolve(harvestService.reharvestRemoteDeliverable(r)).catch((err) => {
-            console.warn(`[app] Deliverable re-harvest failed for run ${r.id}: ${err.message}`);
-          });
-        }
-      }
-    } catch (err) { console.warn(`[app] Deliverable re-harvest scan failed: ${err.message}`); }
-  }
-  // G4a: Gate 2 review re-drive. Boot once + a MANDATORY periodic timer so a
-  // runtime send-failure (marker absent, claim released) is re-dispatched within
-  // one interval — boot-only recovery would leave it stuck until restart (codex
-  // plan-review BLOCKER). Gated off the node test runner (like the other sweeps);
-  // tests drive pmAutoReview.reviewSweep() directly. Timer is unref'd + cleared in
-  // shutdown.
-  // INVARIANT (codex diff-review SERIOUS): Palantir Console runs as a SINGLE
-  // server process. The _reviewInFlight claim + this scheduler are per-process;
-  // two live createApp() instances on the same DB could each pass their own Set
-  // and double-send before either marker is written. Running two writers against
-  // one DB is unsupported — the durable marker still bounds it to at-most one
-  // duplicate. Revisit if this ever runs multi-process/clustered.
   let gate2ReviewSweepTimer = null;
-  if (shouldBootDrain && pmAutoReview && typeof pmAutoReview.reviewSweep === 'function') {
-    try { pmAutoReview.reviewSweep(); } catch (err) { console.warn(`[app] Gate 2 review boot sweep failed: ${err.message}`); }
-    if (!process.env.NODE_TEST_CONTEXT) {
-      gate2ReviewSweepTimer = setInterval(() => {
-        try { pmAutoReview.reviewSweep(); } catch (err) { console.warn(`[app] Gate 2 review periodic sweep failed: ${err.message}`); }
-      }, 60000);
-      if (typeof gate2ReviewSweepTimer.unref === 'function') gate2ReviewSweepTimer.unref();
-    }
-  }
-  // P0b-1: cleanupStaleTerminalWorktrees is async now — fire-and-forget with
-  // observability (a bare call would compare a Promise to 0 and never log,
-  // and a rejection would be unhandled — Codex P0b-1 review, SERIOUS).
-  Promise.resolve(lifecycleService.cleanupStaleTerminalWorktrees())
-    .then((staleWorktrees) => {
-      if (staleWorktrees > 0) {
-        console.log(`[app] Cleaned ${staleWorktrees} stale terminal worktree(s)`);
+  control.onAdmission(() => {
+    if (shouldBootDrain && typeof lifecycleService.sweepGoalVerdicts === 'function') {
+      try {
+        const { swept, reconciled } = lifecycleService.sweepGoalVerdicts();
+        if (swept > 0 || reconciled > 0) {
+          console.log(`[app] Goal verdict sweep: settled ${swept}, reconciled ${reconciled}`);
+        }
+      } catch (err) {
+        console.warn(`[app] Goal verdict sweep failed: ${err.message}`);
       }
-    })
-    .catch((err) => {
-      console.warn(`[app] Stale terminal worktree cleanup failed: ${err.message}`);
-    });
+    }
+    // G2b §5k-1: boot re-harvest of retained 'captured' remote deliverable
+    // workspaces (a transient bundle failure kept the workspace instead of losing
+    // the artifact). Re-attempts the bundle WITHOUT re-review; on success bundles +
+    // reclaims the remote workspace. Gated + fire-and-forget (never blocks boot).
+    if (shouldBootDrain && harvestService && typeof harvestService.reharvestRemoteDeliverable === 'function') {
+      try {
+        const captured = runService.listCapturedDeliverableRuns();
+        if (captured.length > 0) {
+          console.log(`[app] Re-harvesting ${captured.length} retained deliverable workspace(s)`);
+          for (const r of captured) {
+            Promise.resolve(harvestService.reharvestRemoteDeliverable(r)).catch((err) => {
+              console.warn(`[app] Deliverable re-harvest failed for run ${r.id}: ${err.message}`);
+            });
+          }
+        }
+      } catch (err) { console.warn(`[app] Deliverable re-harvest scan failed: ${err.message}`); }
+    }
+    // G4a: Gate 2 review re-drive. Boot once + a MANDATORY periodic timer so a
+    // runtime send-failure (marker absent, claim released) is re-dispatched within
+    // one interval — boot-only recovery would leave it stuck until restart (codex
+    // plan-review BLOCKER). Gated off the node test runner (like the other sweeps);
+    // tests drive pmAutoReview.reviewSweep() directly. Timer is unref'd + cleared in
+    // shutdown.
+    // INVARIANT (codex diff-review SERIOUS): Palantir Console runs as a SINGLE
+    // server process. The _reviewInFlight claim + this scheduler are per-process;
+    // two live createApp() instances on the same DB could each pass their own Set
+    // and double-send before either marker is written. Running two writers against
+    // one DB is unsupported — the durable marker still bounds it to at-most one
+    // duplicate. Revisit if this ever runs multi-process/clustered.
+    if (shouldBootDrain && pmAutoReview && typeof pmAutoReview.reviewSweep === 'function') {
+      try { pmAutoReview.reviewSweep(); } catch (err) { console.warn(`[app] Gate 2 review boot sweep failed: ${err.message}`); }
+      if (!process.env.NODE_TEST_CONTEXT) {
+        gate2ReviewSweepTimer = setInterval(() => {
+          try { pmAutoReview.reviewSweep(); } catch (err) { console.warn(`[app] Gate 2 review periodic sweep failed: ${err.message}`); }
+        }, 60000);
+        if (typeof gate2ReviewSweepTimer.unref === 'function') gate2ReviewSweepTimer.unref();
+      }
+    }
+    // P0b-1: cleanupStaleTerminalWorktrees is async now — fire-and-forget with
+    // observability (a bare call would compare a Promise to 0 and never log,
+    // and a rejection would be unhandled — Codex P0b-1 review, SERIOUS).
+    Promise.resolve(lifecycleService.cleanupStaleTerminalWorktrees())
+      .then((staleWorktrees) => {
+        if (staleWorktrees > 0) {
+          console.log(`[app] Cleaned ${staleWorktrees} stale terminal worktree(s)`);
+        }
+      })
+      .catch((err) => {
+        console.warn(`[app] Stale terminal worktree cleanup failed: ${err.message}`);
+      });
+  });
   // Skill Packs: clean up orphan MCP config files from previous runs
   const mcpCleaned = lifecycleService.cleanupOrphanMcpConfigs();
   if (mcpCleaned > 0) {
@@ -2308,8 +2315,8 @@ function createApp(options = {}) {
     masterMemoryService, // L2 P1b: test seam for seeding/asserting Master memory
     compositionLedger, // A2-3a: test seam for asserting composition ledger entries
     memoryComposer, // S5-LEDGER: test seam — composer is the sole injection path
-    masterMemoryDecayScheduler,
-    masterMemoryXprojectScanner,
+    get masterMemoryDecayScheduler() { return masterMemoryDecayScheduler; },
+    get masterMemoryXprojectScanner() { return masterMemoryXprojectScanner; },
     composerFailureCounter, // Phase 0b: compose()-returned-null counter (diagnostic seam)
     specialistService, // Operator P-B2c-2: null unless PALANTIR_OPERATOR_SPECIALIST=1 (unrouted)
     operatorProfileService, // Operator Profile entity (PF-1)

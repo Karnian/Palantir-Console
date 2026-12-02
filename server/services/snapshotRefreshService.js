@@ -261,13 +261,16 @@ function createSnapshotRefreshService(options = {}) {
     });
     return shutdownPromise;
   }
-  if (enabled && intervalMs) {
+  function startTimer() {
+    if (closed || !enabled || !intervalMs) return;
     timer = (options.setInterval || setInterval)(() => {
       reconcile();
       if (!closed) for (const entry of entries) start(entry);
     }, intervalMs);
     timer.unref?.();
   }
+  if (options.deployControl) options.deployControl.onAdmission(startTimer);
+  else startTimer();
   return { state, refresh, shutdown, configValid, started: enabled, settled: () => Promise.allSettled([...entries, ...retired].map(entry => entry.task)) };
 }
 
