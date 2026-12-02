@@ -3,10 +3,10 @@
 const path = require('node:path');
 const { managerHostCall } = require('../server/services/managerWorkHost');
 const { createOwnedSessionService, resolveSessionHostRuntimeDir } = require('../server/services/ownedSessionService');
-async function main() {
+async function main(input = process.stdin) {
   const chunks = [];
   let size = 0;
-  for await (const chunk of process.stdin) {
+  for await (const chunk of input) {
     size += chunk.length;
     if (size > 65536) throw new Error('invalid_request');
     chunks.push(chunk);
@@ -20,9 +20,10 @@ async function main() {
     await service.shutdown();
   }
 }
-main().then(
+if (require.main === module) main().then(
   (value) => process.stdout.write(JSON.stringify({ value })),
   (err) => {
     process.stdout.write(JSON.stringify({ error: err.code || 'peer_unavailable' }));
   }
 );
+module.exports = { main };

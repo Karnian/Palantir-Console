@@ -8,6 +8,7 @@ const path = require('node:path');
 const net = require('node:net');
 const { setTimeout: delay } = require('node:timers/promises');
 const { EventEmitter } = require('node:events');
+const { Readable } = require('node:stream');
 const { createClient, ensureHost, hostEnvironment, EXPECTED_PROTOCOL_GENERATION } = require('../sessionHost/launcher');
 const { PROTOCOL_GENERATION } = require('../sessionHost/protocol');
 const hostProcess = require('../sessionHost/hostProcess');
@@ -41,6 +42,7 @@ function fakeHost(options) {
 test('runtime directory keeps both defaults and validates the environment override', async t => {
   const name = 'PALANTIR_SESSION_HOST_RUNTIME_DIR';
   setEnv(t, name, undefined);
+  setEnv(t, 'HOME', runtime(t));
   const peerDefault = path.join(__dirname, '../../runtime/session-host');
   let selected;
   const createClient = ({ runtimeDir }) => { selected = runtimeDir; return { close() {} }; };
@@ -60,6 +62,45 @@ test('runtime directory keeps both defaults and validates the environment overri
     assert.throws(() => createOwnedSessionService({ createClient }), { code: 'invalid_session_host_runtime_dir' });
     assert.throws(() => resolveSessionHostRuntimeDir(peerDefault), { code: 'invalid_session_host_runtime_dir' });
   }
+});
+
+test('app and SSH peer share the home configuration and give the environment precedence', async t => {
+  const name = 'PALANTIR_SESSION_HOST_RUNTIME_DIR';
+  const home = runtime(t);
+  setEnv(t, 'HOME', home);
+  setEnv(t, name, undefined);
+  const settings = path.join(home, '.config/palantir/session-host.json');
+  fs.mkdirSync(path.dirname(settings), { recursive: true });
+  const configured = runtime(t);
+  const alias = path.join(home, 'alias');
+  fs.symlinkSync(configured, alias);
+  fs.writeFileSync(settings, JSON.stringify({ runtimeDir: alias }));
+
+  const launcher = require('../sessionHost/launcher');
+  let selected;
+  t.mock.method(launcher, 'createClient', ({ runtimeDir }) => {
+    selected = runtimeDir;
+    return { async connect() {}, close() {}, async list() { return { sessions: [] }; } };
+  });
+  const fixture = require('./helpers/session-hub-fixture.cjs').fixture(t);
+  const app = () => fixture.app({ sessionHubActive: false });
+  app();
+  assert.equal(selected, configured);
+
+  const { main: peer } = require('../../scripts/manager-peer.cjs');
+  const request = { op: 'sessions', directory: fs.realpathSync(process.cwd()) };
+  const connectPeer = async () => assert.deepEqual(await peer(Readable.from([Buffer.from(JSON.stringify(request))])), []);
+  await connectPeer();
+  assert.equal(selected, configured);
+
+  fs.writeFileSync(settings, JSON.stringify({ runtimeDir: `${configured}/..` }));
+  assert.throws(() => resolveSessionHostRuntimeDir(), { code: 'invalid_session_host_runtime_dir' });
+  const override = runtime(t);
+  process.env[name] = override;
+  app();
+  assert.equal(selected, override);
+  await connectPeer();
+  assert.equal(selected, override);
 });
 
 test('runtime directory rejects noncanonical spelling and resolves directory aliases', t => {
