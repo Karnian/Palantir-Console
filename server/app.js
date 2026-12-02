@@ -1197,7 +1197,7 @@ function createApp(options = {}) {
 
   // SQLite database
   const dbPath = options.dbPath || process.env.PALANTIR_DB || path.join(__dirname, 'palantir.db');
-  const { db, migrate, close: closeDb } = createDatabase(dbPath);
+  const { db, migrate, close: closeDb } = options.database ?? createDatabase(dbPath);
   migrate();
   const registry = require('./services/fleetSnapshotRegistry').createFleetSnapshotRegistry(db);
   const observeState = Object.freeze({ ...sealedObserve, hiddenMachines: registry.hidden, machineLabels: registry.labels });

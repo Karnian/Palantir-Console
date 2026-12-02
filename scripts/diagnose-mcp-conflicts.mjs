@@ -108,7 +108,7 @@ if (!fs.existsSync(dbPath)) {
   die(`palantir.db not found at ${dbPath}. Start the server once to migrate the schema, or pass --db.`);
 }
 
-const { createDatabase } = require(path.join(repoRoot, 'server/db/database.js'));
+const Database = require('better-sqlite3');
 const {
   scanCodexUserConfigAliases,
   resolveCodexUserConfigPath,
@@ -122,11 +122,9 @@ try {
   die(`cannot read Codex user config: ${err.message}`);
 }
 
-let db, close;
+let db;
 try {
-  const opened = createDatabase(dbPath);
-  db = opened.db;
-  close = opened.close;
+  db = new Database(dbPath, { readonly: true, fileMustExist: true });
   // Do NOT run migrate() here — this diagnostic is read-only. A missing
   // required table is surfaced as a fatal error by assertTable() below;
   // it is NOT silently equated with "no presets yet".
@@ -265,7 +263,7 @@ if (jsonOut) {
   process.stdout.write(lines.join('\n') + '\n');
 }
 
-try { close(); } catch { /* ignore */ }
+try { db.close(); } catch { /* ignore */ }
 
 // Use process.exitCode + natural termination so piped output (CI capture,
 // tee, logging) isn't truncated by an abrupt process.exit().

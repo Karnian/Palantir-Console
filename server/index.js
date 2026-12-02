@@ -57,6 +57,7 @@ if (!process.env.PALANTIR_SKIP_DOTENV) {
 }
 
 const { createApp } = require('./app');
+const { openOwnedDatabase } = require('./db/database');
 const { bootstrapClaudeAuthFromEnv } = require('./services/authResolver');
 const { cleanupStaleTmuxStartupArtifacts } = require('./services/executionEngine');
 
@@ -75,10 +76,19 @@ if (staleTmuxArtifacts.prompts || staleTmuxArtifacts.capabilities) {
 }
 
 const port = process.env.PORT || 4177;
-const app = createApp(buildActorTokenAppOptions({
-  env: process.env,
-  actorTokenBootstrap,
-}));
+let database;
+let app;
+try {
+  database = openOwnedDatabase(process.env.PALANTIR_DB || require('node:path').join(__dirname, 'palantir.db'));
+  app = createApp({
+    ...buildActorTokenAppOptions({ env: process.env, actorTokenBootstrap }),
+    database,
+  });
+} catch (err) {
+  database?.close();
+  console.error('[boot]', err);
+  process.exit(1);
+}
 
 // Bind policy (PR1 / NEW-S1 + P0-1): do NOT expose an unauthenticated
 // console to the network. Default to loopback. Allow 0.0.0.0 only when:
