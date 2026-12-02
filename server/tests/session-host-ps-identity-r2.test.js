@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { randomUUID } = require('node:crypto');
-const { createPsIdentityProbe } = require('../sessionHost/psIdentity');
+const { createPlatformIdentityProbe, createPsIdentityProbe } = require('../sessionHost/psIdentity');
 const id = '12345678-1234-4abc-8abc-123456789abc';
 const startedAt = 'Sat Oct 24 00:52:00 2026';
 const pinnedPath = '/pinned cli/claude';
@@ -98,7 +98,7 @@ test('R2-03 PID count and total deadline are bounded and diagnostic counts refle
   assert.deepEqual(timedOut.diagnostics, { elapsedMs: 12, queryCount: 3 });
   assert.deepEqual(state.calls.slice(-3).map(call => call.timeout), [10, 6, 2]);
 });
-test('R2 real ps ignores unrelated multiline argv while identifying a marked child', { timeout: 30000 }, async t => {
+test('R2 platform probe ignores unrelated multiline argv while identifying a marked child', { timeout: 30000 }, async t => {
   const incarnationId = randomUUID();
   const children = [];
   t.after(async () => {
@@ -115,9 +115,9 @@ test('R2 real ps ignores unrelated multiline argv while identifying a marked chi
     return child;
   }
   const child = await launch('console.log("ready");setInterval(()=>{},1000);', { PALANTIR_OWNED_INCARNATION: incarnationId });
-  const probe = createPsIdentityProbe({ pinnedPath: process.execPath });
+  const probe = createPlatformIdentityProbe({ pinnedPath: process.execPath });
   const control = probe.findMarked(incarnationId);
-  assert.equal(control.status, 'ok', 'real ps control must pass before introducing unrelated multiline argv');
+  assert.equal(control.status, 'ok', 'the platform probe must work before introducing unrelated multiline argv');
   assert.equal(control.pids[0].pid, child.pid);
   await launch('console.log("ready");\nsetInterval(()=>{},1000);', {});
   const found = probe.findMarked(incarnationId);

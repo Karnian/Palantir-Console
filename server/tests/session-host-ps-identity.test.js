@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
-const { createPsIdentityProbe } = require('../sessionHost/psIdentity');
+const { createPlatformIdentityProbe, createPsIdentityProbe } = require('../sessionHost/psIdentity');
 function identities(result) {
   assert.equal(typeof result.diagnostics.elapsedMs, 'number');
   assert.equal(typeof result.diagnostics.queryCount, 'number');
@@ -85,7 +85,7 @@ test('no matching token succeeds empty and surviving tools remain visible after 
   assert.deepEqual(identities(probe.findMarked(id)), { status: 'ok', pids: [] });
   assert.deepEqual(identities(probe.listMarkedDescendants(id)), { status: 'ok', pids: [] });
 });
-test('real ps identifies marked child and grandchild then confirms exit', { timeout: 30000 }, async t => {
+test('platform probe identifies marked child and grandchild then confirms exit', { timeout: 30000 }, async t => {
   const id = require('node:crypto').randomUUID();
   const source = `const {spawn}=require('node:child_process');
     const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});
@@ -98,17 +98,21 @@ test('real ps identifies marked child and grandchild then confirms exit', { time
   t.after(() => { child.kill(); if (grandchild) { try { process.kill(grandchild); } catch {} } });
   const [data] = await once(child.stdout, 'data');
   grandchild = Number(String(data).trim());
-  const probe = createPsIdentityProbe({ pinnedPath: process.execPath });
+  const probe = createPlatformIdentityProbe({ pinnedPath: process.execPath });
   const found = probe.findMarked(id);
-  assert.equal(found.status, 'ok', 'real /bin/ps must be available; sandbox EPERM requires host rerun');
+  assert.equal(found.status, 'ok', 'the platform probe must be able to inspect real processes');
   assert.equal(found.pids[0].pid, child.pid);
-  assert.ok(found.diagnostics.elapsedMs < 2000, JSON.stringify(found.diagnostics));
   const identity = found.pids[0];
   assert.equal(probe.check(identity.pid, identity.startedAt), 'match');
   const descendants = probe.listMarkedDescendants(id);
   assert.equal(descendants.status, 'ok');
   assert.deepEqual(descendants.pids.map(row => row.pid), [grandchild]);
-  assert.ok(descendants.diagnostics.elapsedMs < 2000, JSON.stringify(descendants.diagnostics));
+  // Darwin's ps probe reports query timing. Linux's /proc probe has no diagnostics field.
+  if (process.platform === 'darwin') {
+    for (const { diagnostics } of [found, descendants]) {
+      assert.ok(diagnostics.elapsedMs < 2000, JSON.stringify(diagnostics));
+    }
+  }
   const exited = once(child, 'exit');
   child.kill();
   await exited;

@@ -15,7 +15,7 @@ const sdkPromise = import('@anthropic-ai/claude-agent-sdk');
 const { fixture, until, executablePath, executableSha256 } = require('./helpers/session-host-sdk');
 const { createSdkAdapter, capabilityVerdict } = require('../sessionHost/sdkAdapter');
 const { createFakeIdentityProbe } = require('../sessionHost/identity');
-const { createPsIdentityProbe } = require('../sessionHost/psIdentity');
+const { createPlatformIdentityProbe } = require('../sessionHost/psIdentity');
 const { checkSpawnOptions, checkSpawnOptionsSync } = require('../sessionHost/argvCheck');
 const pin = require('../sessionHost/pin');
 test.after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -308,9 +308,10 @@ check('SDK capability verdict and argv synchronous/async parity', async () => {
   assert.equal(/bypassPermissions|allowDangerouslySkipPermissions/.test(source), false);
 });
 
-check('SDK real ps identity reads actual child and inherited grandchild marker then mismatch', async (t, sdk) => {
-  require('node:child_process').execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(process.pid)]);
-  const probe = createPsIdentityProbe({ pinnedPath: executablePath });
+check('SDK platform identity reads actual child and inherited grandchild marker then mismatch', async (t, sdk) => {
+  // Linux's /proc/<pid>/exe identifies the Node interpreter of the fake CLI script.
+  const pinnedPath = process.platform === 'linux' ? process.execPath : executablePath;
+  const probe = createPlatformIdentityProbe({ pinnedPath });
   const f = await fixture(t, sdk, { spawnGrandchild: true }, { identityProbe: probe });
   assert.equal((await f.start()).state, 'done');
   const child = f.processes[0];
@@ -322,8 +323,13 @@ check('SDK real ps identity reads actual child and inherited grandchild marker t
   const descendants = probe.listMarkedDescendants(f.iid);
   assert.equal(descendants.status, 'ok');
   assert.ok(descendants.pids.some(row => row.pid === grandchild.pid));
-  assert.ok(descendants.diagnostics.elapsedMs < 2000, JSON.stringify(descendants.diagnostics));
-  await f.exit();
+  // Darwin reports ps query timing. Linux's /proc probe has no diagnostics field.
+  if (process.platform === 'darwin') {
+    assert.ok(descendants.diagnostics.elapsedMs < 2000, JSON.stringify(descendants.diagnostics));
+  }
+  // Let the fake CLI reap its grandchild even when the system's PID 1 cannot.
+  f.adapter.signal(f.iid, 'SIGTERM');
+  await until(() => f.adapter.facts(f.iid).exited, 'child exit');
   assert.equal(probe.check(child.pid, identity.startedAt), 'mismatch_confirmed');
 });
 
