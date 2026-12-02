@@ -1,6 +1,7 @@
 'use strict';
 const { createInflight } = require('./inflight');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const Database = require('better-sqlite3');
 const launcher = require('../sessionHost/launcher');
@@ -11,8 +12,27 @@ const MAX_BODY_BYTES = 512 * 1024;
 const KINDS = new Set(['start', 'prompt', 'tool_decision', 'question_answer', 'interrupt', 'stop', 'resume', 'close', 'handoff', 'delete']);
 const DELIVERY_KINDS = new Set(['prompt', 'tool_decision', 'question_answer', 'interrupt']);
 const failure = (code, status = 400) => Object.assign(new Error(code), { code, status });
+// The app and SSH peer prefer the environment, then ~/.config/palantir/session-host.json
+// ({ "runtimeDir": "/absolute/path" }), then their respective checkout defaults.
 function resolveSessionHostRuntimeDir(fallback = path.resolve(process.cwd(), 'runtime', 'session-host')) {
-  const configured = process.env.PALANTIR_SESSION_HOST_RUNTIME_DIR ?? fallback;
+  let configured = process.env.PALANTIR_SESSION_HOST_RUNTIME_DIR;
+  if (configured === undefined) {
+    let contents;
+    try {
+      const file = path.join(os.homedir(), '.config', 'palantir', 'session-host.json');
+      contents = fs.readFileSync(file, 'utf8');
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        console.warn('[owned-session] Using the default runtime directory because ~/.config/palantir/session-host.json could not be read.');
+      }
+      return fallback;
+    }
+    try {
+      configured = JSON.parse(contents)?.runtimeDir;
+    } catch {
+      throw failure('invalid_session_host_runtime_dir');
+    }
+  }
   if (typeof configured !== 'string' || !path.isAbsolute(configured) || /\p{Cc}/u.test(configured) ||
       path.normalize(configured) !== configured || configured.split(path.sep).includes('..') ||
       (configured.endsWith(path.sep) && configured !== path.parse(configured).root)) {

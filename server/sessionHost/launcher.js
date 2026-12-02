@@ -1,15 +1,42 @@
 'use strict';
 const fs = require('node:fs/promises');
+const { constants } = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
 const { spawn, execFile } = require('node:child_process');
 const { isClaudeOAuthTokenValue } = require('../services/authResolver');
 const { assertSpawnAllowed } = require('../utils/spawnGuard');
 const { PROTOCOL_GENERATION: EXPECTED_PROTOCOL_GENERATION } = require('./protocol');
+const MAX_CAPABILITY_BYTES = 1024;
+const SYSTEMCTL_ENV_KEYS = ['HOME', 'PATH', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'USER'];
 function hostEnvironment(source = process.env) {
   return Object.fromEntries(Object.entries(source).filter(([key, value]) =>
     !key.startsWith('PALANTIR_') && key !== 'CLAUDE_CODE_OAUTH_TOKEN' &&
     !(key === 'ANTHROPIC_API_KEY' && isClaudeOAuthTokenValue(value))));
+}
+function checkCapabilityFile(stat) {
+  if (!stat.isFile() || stat.size > MAX_CAPABILITY_BYTES) {
+    throw Object.assign(new Error('invalid_host_storage'), { code: 'invalid_host_storage' });
+  }
+}
+async function readCapability(runtimeDir, signal) {
+  const file = path.join(runtimeDir, 'capability');
+  checkCapabilityFile(await fs.lstat(file));
+  signal.throwIfAborted();
+  // Recheck the opened file in case the directory entry changed after lstat.
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    signal.throwIfAborted();
+    const stat = await handle.stat();
+    checkCapabilityFile(stat);
+    signal.throwIfAborted();
+    const buffer = Buffer.alloc(MAX_CAPABILITY_BYTES + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    if (bytesRead !== stat.size) throw Object.assign(new Error('invalid_host_storage'), { code: 'invalid_host_storage' });
+    return buffer.toString('utf8', 0, bytesRead).trim();
+  } finally {
+    await handle.close();
+  }
 }
 function createClient({ runtimeDir, timeoutMs = 2000, onDisconnect = () => {} }) {
   let socket;
@@ -77,15 +104,26 @@ function createClient({ runtimeDir, timeoutMs = 2000, onDisconnect = () => {} })
   async function connect() {
     if (connected) return api;
     if (connecting) return connecting;
-    connecting = (async () => {
-      const capability = (await fs.readFile(path.join(runtimeDir, 'capability'), 'utf8')).trim();
+    const abort = new AbortController();
+    let current;
+    let timer;
+    const expired = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error('handshake_timeout');
+        abort.abort(error);
+        current?.destroy(error);
+        reject(error);
+      }, timeoutMs);
+    });
+    const handshake = (async () => {
+      const capability = await readCapability(runtimeDir, abort.signal);
+      abort.signal.throwIfAborted();
       await new Promise((resolve, reject) => {
         let buffer = '';
         let greeted = false;
-        const current = net.createConnection(path.join(runtimeDir, 'host.sock'));
+        current = net.createConnection(path.join(runtimeDir, 'host.sock'));
         current.setEncoding('utf8');
         socket = current;
-        const timer = setTimeout(() => current.destroy(new Error('handshake_timeout')), timeoutMs);
         current.on('connect', () => current.write(JSON.stringify({ type: 'hello', capability }) + '\n'));
         current.on('data', chunk => {
           buffer += chunk.toString();
@@ -100,9 +138,9 @@ function createClient({ runtimeDir, timeoutMs = 2000, onDisconnect = () => {} })
               greeted = true;
               bootChanged = bootId !== undefined && bootId !== message.host_boot_id;
               bootId = message.host_boot_id;
-              protocolGeneration = Number.isInteger(message.protocol_generation) ? message.protocol_generation : undefined;
+              const generation = message.protocol_generation;
+              protocolGeneration = Number.isSafeInteger(generation) && generation > 0 ? generation : undefined;
               connected = true;
-              clearTimeout(timer);
               resolve();
             } else {
               const entry = pending.get(message.id);
@@ -132,7 +170,7 @@ function createClient({ runtimeDir, timeoutMs = 2000, onDisconnect = () => {} })
         });
         current.on('error', error => { if (!greeted) reject(error); });
         current.on('close', () => {
-          clearTimeout(timer);
+          if (socket !== current) return;
           connected = false;
           if (greeted) onDisconnect();
           if (!greeted) reject(new Error('handshake_closed'));
@@ -146,7 +184,8 @@ function createClient({ runtimeDir, timeoutMs = 2000, onDisconnect = () => {} })
       });
       return api;
     })();
-    try { return await connecting; } finally { connecting = null; }
+    connecting = Promise.race([handshake, expired]);
+    try { return await connecting; } finally { clearTimeout(timer); connecting = null; }
   }
   const api = {
     connect,
@@ -210,26 +249,32 @@ async function ensureHost({ runtimeDir, entry = path.join(__dirname, 'main.js'),
     throw Object.assign(new Error('legacy_credential_mode'), { code: 'legacy_credential_mode' });
   }
   const unit = process.env.PALANTIR_SESSION_HOST_UNIT;
-  if (unit !== undefined && !/^[A-Za-z0-9@._-]+\.service$/.test(unit)) {
+  if (unit !== undefined && !/^(?!-)[A-Za-z0-9@._-]+\.service$/.test(unit)) {
     throw Object.assign(new Error('invalid_session_host_unit'), { code: 'invalid_session_host_unit' });
   }
   runtimeDir = inspectHostRuntime(runtimeDir).runtimeDir;
   const deadline = Date.now() + timeoutMs;
+  async function probe(budgetMs) {
+    const client = createClient({ runtimeDir, timeoutMs: budgetMs });
+    try { return await client.connect(); } catch { client.close(); return null; }
+  }
   let launched = false;
   while (Date.now() < deadline) {
-    const client = createClient({ runtimeDir, timeoutMs: Math.max(1, Math.min(250, deadline - Date.now())) });
-    try { await client.connect(); return client; } catch { client.close(); }
+    const client = await probe(Math.max(1, Math.min(250, deadline - Date.now())));
+    if (client) return client;
     if (!launched) {
       if (unit !== undefined) {
         const timeout = deadline - Date.now();
         if (timeout <= 0) break;
         try {
           guard({ command: 'systemctl', source: 'session-host:systemd' });
-          await new Promise((resolve, reject) => {
-            run('systemctl', ['--user', 'start', unit], { shell: false, timeout, killSignal: 'SIGKILL' },
-              error => error ? reject(error) : resolve());
-          });
-        } catch { throw new Error('host_start_timeout'); }
+          const env = {};
+          for (const key of SYSTEMCTL_ENV_KEYS) {
+            const value = process.env[key];
+            if (value !== undefined) env[key] = value;
+          }
+          run('systemctl', ['--user', 'start', '--', unit], { shell: false, timeout, killSignal: 'SIGKILL', env }, () => {});
+        } catch { /* The handshake decides whether the host is available. */ }
       } else {
         const child = launch(process.execPath, [entry, '--runtime-dir', runtimeDir],
           { detached: true, stdio: 'ignore', env: hostEnvironment() });
@@ -238,7 +283,13 @@ async function ensureHost({ runtimeDir, entry = path.join(__dirname, 'main.js'),
       }
       launched = true;
     }
-    await new Promise(resolve => setTimeout(resolve, 15));
+    const pause = Math.min(15, deadline - Date.now());
+    if (pause > 0) await new Promise(resolve => setTimeout(resolve, pause));
+  }
+  if (unit !== undefined && timeoutMs > 0) {
+    // Check once at the polling deadline, with a small budget for filesystem and socket I/O.
+    const client = await probe(Math.min(25, timeoutMs));
+    if (client) return client;
   }
   throw new Error('host_start_timeout');
 }
