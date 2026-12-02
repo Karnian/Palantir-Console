@@ -158,6 +158,11 @@ test('unit mode starts through guarded systemctl and retries until an authentica
   const runtimeDir = runtime(t);
   const unit = 'palantir-session-host@ocr2.service';
   setEnv(t, 'PALANTIR_SESSION_HOST_UNIT', unit);
+  const systemctlEnv = { HOME: '/home/palantir', PATH: '/usr/bin:/bin', XDG_RUNTIME_DIR: '/run/user/1000',
+    DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus', USER: 'palantir' };
+  for (const [key, value] of Object.entries(systemctlEnv)) setEnv(t, key, value);
+  setEnv(t, 'PALANTIR_TOKEN', 'fixture-only');
+  setEnv(t, 'EXTRA_SETTING', 'fixture-only');
   const calls = [];
   const timeoutMs = 1000;
   let host;
@@ -185,6 +190,7 @@ test('unit mode starts through guarded systemctl and retries until an authentica
     [['guard', 'systemctl'], ['exec', 'systemctl', ['--user', 'start', '--', unit]]]);
   const execOptions = calls[1][3];
   assert.equal(execOptions.shell, false);
+  assert.deepEqual(execOptions.env, systemctlEnv);
   assert.ok(execOptions.timeout > 0 && execOptions.timeout <= timeoutMs);
   assert.equal(client.hostBootId, host.hostBootId);
   assert.equal(PROTOCOL_GENERATION, 1);

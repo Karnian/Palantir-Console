@@ -8,6 +8,7 @@ const { isClaudeOAuthTokenValue } = require('../services/authResolver');
 const { assertSpawnAllowed } = require('../utils/spawnGuard');
 const { PROTOCOL_GENERATION: EXPECTED_PROTOCOL_GENERATION } = require('./protocol');
 const MAX_CAPABILITY_BYTES = 1024;
+const SYSTEMCTL_ENV_KEYS = ['HOME', 'PATH', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'USER'];
 function hostEnvironment(source = process.env) {
   return Object.fromEntries(Object.entries(source).filter(([key, value]) =>
     !key.startsWith('PALANTIR_') && key !== 'CLAUDE_CODE_OAUTH_TOKEN' &&
@@ -266,7 +267,12 @@ async function ensureHost({ runtimeDir, entry = path.join(__dirname, 'main.js'),
         if (timeout <= 0) break;
         try {
           guard({ command: 'systemctl', source: 'session-host:systemd' });
-          run('systemctl', ['--user', 'start', '--', unit], { shell: false, timeout, killSignal: 'SIGKILL' }, () => {});
+          const env = {};
+          for (const key of SYSTEMCTL_ENV_KEYS) {
+            const value = process.env[key];
+            if (value !== undefined) env[key] = value;
+          }
+          run('systemctl', ['--user', 'start', '--', unit], { shell: false, timeout, killSignal: 'SIGKILL', env }, () => {});
         } catch { /* The handshake decides whether the host is available. */ }
       } else {
         const child = launch(process.execPath, [entry, '--runtime-dir', runtimeDir],
